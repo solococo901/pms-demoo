@@ -33,6 +33,7 @@ const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 import Link from "next/link";
 import { STATUS_LABELS, STATUS_STYLES } from "@/components/ReservationBar";
 import AlertDialog from "@/components/AlertDialog";
+import ConfirmDialog from "@/components/ConfirmDialog";
 import { DatePicker } from "@/components/DatePicker";
 import { IconDownload, IconFileText, IconPrinter, IconReceipt, IconSearch, IconSliders } from "@/components/icons";
 import {
@@ -115,6 +116,11 @@ export default function ReservationsPage() {
   const [detailActivity, setDetailActivity] = useState<AuditLog[]>([]);
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
   const [alertMsg, setAlertMsg] = useState<string | null>(null);
+// Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
+  const [confirmReq, setConfirmReq] = useState<{ message: string; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
+  function askConfirm(message: string, confirmLabel = "Xác nhận") {
+    return new Promise<boolean>((resolve) => setConfirmReq({ message, confirmLabel, resolve }));
+  }
   const statusMenuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!statusMenuOpen) return;
@@ -167,7 +173,8 @@ export default function ReservationsPage() {
   const detailRoom = detail && detail.roomNumbers.length > 0 ? catalog.rooms.find((x) => x.number === detail.roomNumbers[0]) : undefined;
   const detailNights = detail ? nightsOf(detail) : 0;
   const detailExtras = detail ? folioItems.filter((f) => f.reservationId === detail.id) : [];
-  const extrasTotal = detailExtras.reduce((a, f) => a + f.amount, 0);
+  // Chi cong dich vu (dong thu tien co method thi khong cong — tien thu tru o paidAmount).
+  const extrasTotal = detailExtras.filter((f) => !f.method).reduce((a, f) => a + f.amount, 0);
   const totalDue = detail ? detail.totalAmount + extrasTotal : 0;
   const balance = detail ? totalDue - detail.paidAmount : 0;
   // Ghi chu cu o cot note cua don (neu co) hien nhu 1 ghi chu dau tien.
@@ -281,7 +288,7 @@ export default function ReservationsPage() {
         }))
       );
       setFolioItems(
-        (folio.data ?? []).map((f) => ({ id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: f.amount }))
+        (folio.data ?? []).map((f) => ({ id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: f.amount, method: f.method ?? undefined }))
       );
       // Chan phong + dong ban khong lam hong trang neu doc loi — chi mat kiem tra.
       setRoomBlocks((blocksRes.data ?? []).map((b) => ({
@@ -423,13 +430,33 @@ export default function ReservationsPage() {
     setFolioItems((prev) => prev.filter((x) => x.id !== id));
   }
 
-  function recordPayment() {
+  async function recordPayment() {
     if (!detail || payAmount <= 0) return;
     // Khong thu qua so con no (kieu Cloudbeds: thanh toan khong vuot balance).
     const check = validatePayment(payAmount, balance);
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-    patchReservation(detail.id, { paidAmount: detail.paidAmount + payAmount });
+    // Ghi dong thu tien vao folio TRUOC (kem hinh thuc) — loi thi dung, chua doi so da thu.
+    const item: FolioItem = { id: `fi-pay-${Date.now()}`, reservationId: detail.id, date: localToday(), label: "Thanh toán", amount: payAmount, method: payMethod };
+    const { error } = await supabase.from("folio_items").insert({
+      id: item.id, reservation_id: item.reservationId, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
+      date: item.date, label: item.label, amount: item.amount, method: item.method,
+    });
+    if (error) { showToast("Ghi nhận thanh toán không thành công: " + error.message, "error"); return; }
+    const ok = await patchReservation(detail.id, { paidAmount: detail.paidAmount + payAmount });
+    if (!ok) { await supabase.from("folio_items").delete().eq("id", item.id); return; }
+    setFolioItems((prev) => [...prev, item]);
     setPayAmount(0);
+    showToast(`Đã ghi nhận thanh toán ${fmt(payAmount)}₫ (${payMethod}).`);
+    const dShort = (d: string) => d.split("-").reverse().join("/");
+    await writeAuditLog({
+      hotelId: HOTEL_ID,
+      accountId: ACCOUNT_ID,
+      action: "payment_added",
+      entityType: "reservation",
+      entityId: detail.id,
+      summary: `Thu tiền ${fmt(payAmount)}₫ (${payMethod}) — ${detail.guestName} · ${dShort(detail.checkIn)} → ${dShort(detail.checkOut)}${detail.roomNumbers.length > 0 ? ` · phòng ${detail.roomNumbers.join(", ")}` : ""}`,
+      details: { reservationId: detail.id, guestName: detail.guestName, amount: payAmount, method: payMethod, checkIn: detail.checkIn, checkOut: detail.checkOut, roomNumbers: detail.roomNumbers },
+    });
   }
 
   // ---------- sua don + gia han (mo trong drawer chi tiet) ----------
@@ -488,18 +515,18 @@ export default function ReservationsPage() {
     if (status === "in_house") {
       const check = canCheckIn(availData, r);
       if (!check.ok) { setAlertMsg(check.error ?? "Có lỗi xảy ra."); return; }
-      if (check.warnings.length > 0 && !window.confirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`)) return;
+      if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`, "Nhận phòng"))) return;
     } else if (status === "checked_out") {
       const check = canCheckOut(r);
       if (!check.ok) { setAlertMsg(check.error ?? "Có lỗi xảy ra."); return; }
-      if (check.warnings.length > 0 && !window.confirm(check.warnings.join("\n"))) return;
+      if (check.warnings.length > 0 && !(await askConfirm(check.warnings.join("\n"), "Trả phòng"))) return;
     } else if (status === "cancelled") {
       const check = canCancel(r);
       if (!check.ok) { setAlertMsg(check.error ?? "Có lỗi xảy ra."); return; }
-      if (!window.confirm(`Huỷ đơn ${r.id} của ${r.guestName}?`)) return;
+      if (!(await askConfirm(`Huỷ đơn ${r.id} của ${r.guestName}?`, "Huỷ đơn"))) return;
     } else if (status === "no_show") {
       if (r.status !== "confirmed") { setAlertMsg("Chỉ đánh dấu không đến cho đơn đã xác nhận."); return; }
-      if (!window.confirm(`Đánh dấu khách không đến cho đơn ${r.id} của ${r.guestName}?`)) return;
+      if (!(await askConfirm(`Đánh dấu khách không đến cho đơn ${r.id} của ${r.guestName}?`, "Đánh dấu không đến"))) return;
     }
     const ok = await patchReservation(id, { status });
     if (ok) {
@@ -549,11 +576,11 @@ export default function ReservationsPage() {
       booking: detail,
     });
     if (!check.ok) return setEditError(check.error ?? "Không lưu được thay đổi.");
-    if (check.warnings.length > 0 && !window.confirm(`${check.warnings.join("\n")}\nVẫn lưu thay đổi?`)) return;
+    if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn lưu thay đổi?`, "Lưu thay đổi"))) return;
     if (!plan) return setEditError("Kênh này chưa có gói giá cho loại phòng đã chọn.");
     const typeChanged = eType !== detail.roomTypeId;
     const assigned = detail.roomNumbers.length > 0;
-    if (typeChanged && assigned && !window.confirm("Đổi loại phòng sẽ huỷ các phòng đã gán cho đơn này — cần gán lại trên Lịch phòng. Vẫn đổi?")) return;
+    if (typeChanged && assigned && !(await askConfirm("Đổi loại phòng sẽ huỷ các phòng đã gán cho đơn này — cần gán lại trên Lịch phòng. Vẫn đổi?", "Đổi loại phòng"))) return;
     if (typeChanged && assigned) {
       const { error } = await supabase.from("reservation_rooms").delete().eq("reservation_id", detail.id);
       if (error) return setEditError("Huỷ phòng đã gán không thành công: " + error.message);
@@ -566,7 +593,19 @@ export default function ReservationsPage() {
       totalAmount: editTotal, note: eNote || undefined,
       ...(typeChanged && assigned ? { roomNumbers: [] as string[] } : {}),
     });
-    if (ok) setEditing(false);
+    if (ok) {
+      const dShort = (d: string) => d.split("-").reverse().join("/");
+      await writeAuditLog({
+        hotelId: HOTEL_ID,
+        accountId: ACCOUNT_ID,
+        action: "booking_updated",
+        entityType: "reservation",
+        entityId: detail.id,
+        summary: `Sửa đơn ${eName.trim()} · ${dShort(eCheckIn)} → ${dShort(eCheckOut)}${typeChanged ? ` · đổi loại phòng ${roomTypeName(detail.roomTypeId)} → ${roomTypeName(eType)}` : ""}`,
+        details: { reservationId: detail.id, guestName: eName.trim(), checkIn: eCheckIn, checkOut: eCheckOut, oldCheckIn: detail.checkIn, oldCheckOut: detail.checkOut, oldRoomTypeId: detail.roomTypeId, roomTypeId: eType, oldTotalAmount: detail.totalAmount, totalAmount: editTotal },
+      });
+      setEditing(false);
+    }
   }
 
   function openExtend() {
@@ -593,7 +632,7 @@ export default function ReservationsPage() {
     // ngay di moi + con ton + co gia cac dem them.
     const check = validateExtend(availData, detail, extCheckOut, extPlan, catalog.ratePlans, priceOverrides, detail.channelCode, baseRatePeriods, restrictions);
     if (!check.ok) return setExtError(check.error ?? "Không gia hạn được.");
-    if (check.warnings.length > 0 && !window.confirm(`${check.warnings.join("\n")}\nVẫn gia hạn?`)) return;
+    if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn gia hạn?`, "Gia hạn"))) return;
     const ok = await patchReservation(detail.id, { checkOut: extCheckOut, totalAmount: extTotal });
     if (ok) setExtending(false);
   }
@@ -676,7 +715,7 @@ export default function ReservationsPage() {
       const skipped = rows.length - okRows.length;
       if (okRows.length === 0)
         { showToast("Không huỷ được đơn nào trong các đơn đã chọn (chỉ huỷ được đơn chờ xác nhận / đã xác nhận).", "error"); return; }
-      if (!window.confirm(`Huỷ ${okRows.length} đơn đã chọn?${skipped > 0 ? ` ${skipped} đơn đang ở / đã trả phòng sẽ được bỏ qua.` : ""}`)) return;
+      if (!(await askConfirm(`Huỷ ${okRows.length} đơn đã chọn?${skipped > 0 ? ` ${skipped} đơn đang ở / đã trả phòng sẽ được bỏ qua.` : ""}`, "Huỷ đơn"))) return;
       const { error } = await supabase.from("reservations").update({ status: "cancelled" }).in("id", okRows.map((r) => r.id));
       if (error) { showToast("Huỷ đơn trên cơ sở dữ liệu không thành công: " + error.message, "error"); return; }
       setReservations((prev) =>
@@ -1077,6 +1116,9 @@ export default function ReservationsPage() {
                   </div>
 
                   <div className="flex flex-wrap gap-2">
+                    {detail.status === "pending" && (
+                      <button onClick={() => changeStatus(detail.id, "confirmed")} className="cb-btn-primary px-3 py-2 text-sm">Duyệt đơn</button>
+                    )}
                     {!["cancelled", "no_show", "checked_out"].includes(detail.status) && (
                       <button onClick={openEdit} className="cb-btn-ghost px-3 py-2 text-sm">Sửa đơn</button>
                     )}
@@ -1134,13 +1176,19 @@ export default function ReservationsPage() {
                       );
                     })
                   )}
-                  {detailExtras.map((f) => (
+                  {detailExtras.filter((f) => !f.method).map((f) => (
                     <div key={f.id} className="flex items-center justify-between gap-3">
                       <span className="text-muted">{f.label} — {fmtDate(f.date)}</span>
                       <span className="flex items-center gap-2">
                         <span className="font-medium text-ink">{fmt(f.amount)}₫</span>
                         <button onClick={() => deleteExtra(f.id)} className="text-danger" title="Xoá khoản này">✕</button>
                       </span>
+                    </div>
+                  ))}
+                  {detailExtras.filter((f) => f.method).map((f) => (
+                    <div key={f.id} className="flex items-center justify-between gap-3">
+                      <span className="text-muted">{f.label} — {f.method} — {fmtDate(f.date)}</span>
+                      <span className="font-medium text-ink">{fmt(f.amount)}₫</span>
                     </div>
                   ))}
                 </div>
@@ -1234,6 +1282,14 @@ export default function ReservationsPage() {
       )}
 
       {alertMsg && <AlertDialog message={alertMsg} onClose={() => setAlertMsg(null)} />}
+      {confirmReq && (
+        <ConfirmDialog
+          message={confirmReq.message}
+          confirmLabel={confirmReq.confirmLabel}
+          onConfirm={() => { const r = confirmReq.resolve; setConfirmReq(null); r(true); }}
+          onCancel={() => { const r = confirmReq.resolve; setConfirmReq(null); r(false); }}
+        />
+      )}
     </div>
   );
 }

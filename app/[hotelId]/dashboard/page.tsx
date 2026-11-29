@@ -1,5 +1,6 @@
 "use client";
 // DASHSCROLL1 — app/[hotelId]/dashboard/page.tsx (Tong quan, noi tra phong -> Chua don)
+// DASH16 — so phong chua don + tien chua thu + bam ten khach mo chi tiet don.
 // Bang don trong muc Hoat dong cuon trong khung cao 400px khi nhieu don (tieu de cot dinh khi cuon).
 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
@@ -7,6 +8,7 @@ import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { markRoomsDirtyAfterCheckout } from "@/lib/checkout-housekeeping";
 import { useParams } from "next/navigation";
+import Link from "next/link";
 import {
   RESERVATIONS,
   ROOMS,
@@ -24,6 +26,10 @@ import {
   type AvailabilityData,
 } from "@/lib/booking-rules";
 import { useToast } from "@/components/Toast";
+import { writeAuditLog } from "@/lib/audit-log";
+import ConfirmDialog from "@/components/ConfirmDialog";
+
+const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
 // ---------- small date/money helpers ----------
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -244,6 +250,11 @@ function DashboardPage() {
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [hotelName, setHotelName] = useState("CityHouse MARK El Pino Realm");
   const [dbError, setDbError] = useState("");
+// Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
+  const [confirmReq, setConfirmReq] = useState<{ message: string; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
+  function askConfirm(message: string, confirmLabel = "Xác nhận") {
+    return new Promise<boolean>((resolve) => setConfirmReq({ message, confirmLabel, resolve }));
+  }
   const [tab, setTab] = useState<TabKey>("arrivals");
   const [showAllArrivals, setShowAllArrivals] = useState(false);
 
@@ -261,6 +272,15 @@ function DashboardPage() {
     (r) => r.housekeepingStatus === "out_of_order"
   ).length;
   const sellableUnits = Math.max(totalRooms - outOfService, 0);
+  // Phong chua don + tien chua thu (hien tren Tong quan).
+  const dirtyRooms = rooms.filter((r) => r.housekeepingStatus === "dirty").length;
+  let unpaidTotal = 0;
+  let unpaidCount = 0;
+  for (const r of reservations) {
+    if (r.status === "cancelled" || r.status === "no_show") continue;
+    const bal = (r.totalAmount ?? 0) - (r.paidAmount ?? 0);
+    if (bal > 0) { unpaidTotal += bal; unpaidCount++; }
+  }
   const roomTypeOf = useMemo(() => {
     const m = new Map<string, string>();
     rooms.forEach((r) => m.set(r.number, r.roomTypeId));
@@ -467,17 +487,28 @@ function DashboardPage() {
     if (status === "in_house") {
       const check = canCheckIn(availData, r);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (check.warnings.length > 0 && !window.confirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`)) return;
+      if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`, "Nhận phòng"))) return;
     } else if (status === "checked_out") {
       const check = canCheckOut(r);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (check.warnings.length > 0 && !window.confirm(check.warnings.join("\n"))) return;
+      if (check.warnings.length > 0 && !(await askConfirm(check.warnings.join("\n"), "Trả phòng"))) return;
     }
     const { error } = await supabase.from("reservations").update({ status }).eq("id", id);
     if (error) return setDbError(error.message);
     setReservations((prev) =>
       prev.map((x) => (x.id === id ? { ...x, status } : x))
     );
+    // Ghi log doi trang thai (nhu trang Dat phong / Chi tiet don).
+    const dShort = (d: string) => d.split("-").reverse().join("/");
+    await writeAuditLog({
+      hotelId: HOTEL_ID,
+      accountId: ACCOUNT_ID,
+      action: status === "in_house" ? "booking_checked_in" : "booking_checked_out",
+      entityType: "reservation",
+      entityId: id,
+      summary: `${status === "in_house" ? "Nhận phòng" : "Trả phòng"} ${r.guestName} · ${dShort(r.checkIn)} → ${dShort(r.checkOut)}${r.roomNumbers.length > 0 ? ` · phòng ${r.roomNumbers.join(", ")}` : ""}`,
+      details: { reservationId: id, guestName: r.guestName, checkIn: r.checkIn, checkOut: r.checkOut, roomNumbers: r.roomNumbers, oldStatus: r.status, newStatus: status, totalAmount: r.totalAmount },
+    });
     // Tra phong xong: phong dang Sach tu chuyen Chua don (helper khong bao gio lam hong viec tra phong).
     if (status === "checked_out") void markRoomsDirtyAfterCheckout(HOTEL_ID, r.roomNumbers);
   };
@@ -624,8 +655,18 @@ function DashboardPage() {
               <div className="flex justify-between"><span className="text-muted">Phòng đã đặt</span><b>{occupiedUnits}</b></div>
               <div className="flex justify-between"><span className="text-muted">Phòng còn trống</span><b>{Math.max(sellableUnits - occupiedUnits, 0)}</b></div>
               <div className="flex justify-between"><span className="text-muted">Ngừng bán</span><b>{outOfService}</b></div>
+              <div className="flex justify-between"><span className="text-muted">Phòng chưa dọn</span><b>{dirtyRooms > 0 ? <Link href={`/${HOTEL_ID}/housekeeping`} className="text-primary hover:underline">{dirtyRooms}</Link> : 0}</b></div>
               <div className="flex justify-between"><span className="text-muted">Ngày bị chặn</span><b>{blockedDates}</b></div>
             </div>
+          </div>
+
+          <div className="cb-card p-5">
+            <div className="flex items-baseline justify-between">
+              <span className="text-sm text-muted">Tiền chưa thu</span>
+              <Link href={`/${HOTEL_ID}/reservations`} className="text-xs font-medium text-primary hover:underline">Xem đơn →</Link>
+            </div>
+            <div className="mt-1 text-2xl font-bold text-ink">{fmtMoney(unpaidTotal)}</div>
+            <div className="mt-1 text-xs text-muted">{unpaidCount === 0 ? "Không còn đơn nào nợ tiền." : `${unpaidCount} đơn còn nợ tiền.`}</div>
           </div>
         </div>
 
@@ -671,7 +712,7 @@ function DashboardPage() {
                 return (
                   <tr key={r.id} className="border-b border-[var(--nui-bg)] align-top">
                     <td className="py-3 pr-2">
-                      <div className="font-semibold text-ink">{r.guestName}</div>
+                      <Link href={`/${HOTEL_ID}/reservations/${r.id}`} className="font-semibold text-ink hover:text-primary hover:underline">{r.guestName}</Link>
                       <div className="text-xs text-muted">{hotelName} – {r.id}</div>
                       {chip && <span className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] ${chip.cls}`}>{chip.label}</span>}
                     </td>
@@ -847,6 +888,14 @@ function DashboardPage() {
           </div>
         )}
       </div>
+      {confirmReq && (
+        <ConfirmDialog
+          message={confirmReq.message}
+          confirmLabel={confirmReq.confirmLabel}
+          onConfirm={() => { const r = confirmReq.resolve; setConfirmReq(null); r(true); }}
+          onCancel={() => { const r = confirmReq.resolve; setConfirmReq(null); r(false); }}
+        />
+      )}
     </div>
   );
 }

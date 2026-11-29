@@ -12,6 +12,7 @@ export type AuditAction =
   | "booking_updated"
   | "booking_pulled"
   | "price_updated"
+  | "restriction_updated"
   | "room_blocked"
   | "room_unblocked"
   | "stop_sell_set"

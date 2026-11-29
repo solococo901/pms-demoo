@@ -854,6 +854,7 @@ export type FolioItem = {
   date: string;
   label: string;
   amount: number; // VND, positive = charge to the guest
+  method?: string; // hinh thuc thu tien — chi co o dong thu tien, dong dich vu de trong
 };
 
 export const FOLIO_ITEMS: FolioItem[] = [

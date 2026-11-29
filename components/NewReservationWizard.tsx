@@ -7,6 +7,8 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
+import { writeAuditLog } from "@/lib/audit-log";
+import ConfirmDialog from "@/components/ConfirmDialog";
 import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
 import {
   CHANNELS,
@@ -106,6 +108,11 @@ export default function NewReservationWizard({
 }: WizardProps) {
   const { showToast } = useToast();
   const [step, setStep] = useState(1);
+// Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
+  const [confirmReq, setConfirmReq] = useState<{ message: string; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
+  function askConfirm(message: string, confirmLabel = "Xác nhận") {
+    return new Promise<boolean>((resolve) => setConfirmReq({ message, confirmLabel, resolve }));
+  }
   const [maxStep, setMaxStep] = useState(1);
   const [todayStr, setTodayStr] = useState("");
   const [source, setSource] = useState("frontdesk");
@@ -284,14 +291,14 @@ export default function NewReservationWizard({
     };
   }
 
-  function goStep3() {
+  async function goStep3() {
     if (cart.length === 0) return setError("Chưa thêm phòng nào — bấm ADD ở bước 1.");
     for (const item of cart) {
       const t = roomTypes.find((x) => x.id === item.roomTypeId);
       const check = validateCreate(createInputFor(item));
       if (!check.ok) return setError(`Phòng ${t?.name ?? item.roomTypeId}: ${check.error ?? "Không tiếp tục được."}`);
       if (check.warnings.length > 0) {
-        if (!confirm(`Phòng ${t?.name ?? ""}:\n${check.warnings.join("\n")}\nVẫn tiếp tục?`)) return;
+        if (!(await askConfirm(`Phòng ${t?.name ?? ""}: ${check.warnings.join(" · ")} — Vẫn tiếp tục?`, "Tiếp tục"))) return;
       }
     }
     setError("");
@@ -321,7 +328,7 @@ export default function NewReservationWizard({
       const check = validateCreate(createInputFor(item));
       if (!check.ok) return setError(`Phòng ${t?.name ?? item.roomTypeId}: ${check.error ?? "Không tạo được đơn."}`);
       if (check.warnings.length > 0) {
-        if (!confirm(`Phòng ${t?.name ?? ""}:\n${check.warnings.join("\n")}\nVẫn tạo đơn?`)) return;
+        if (!(await askConfirm(`Phòng ${t?.name ?? ""}: ${check.warnings.join(" · ")} — Vẫn tạo đơn?`, "Tạo đơn"))) return;
       }
     }
     if (!guestName.trim() || !guestPhone.trim())
@@ -331,6 +338,7 @@ export default function NewReservationWizard({
     const collector =
       CHANNELS.find((c) => c.code === source)?.type === "ota" ? "channel_collect" : "hotel_collect";
     const codes: string[] = [];
+    const dShort = (d: string) => d.split("-").reverse().join("/");
     for (const item of cart) {
       const t = roomTypes.find((x) => x.id === item.roomTypeId);
       const bd = breakdownFor(item);
@@ -366,6 +374,15 @@ export default function NewReservationWizard({
         );
       }
       codes.push(code);
+      await writeAuditLog({
+        hotelId,
+        accountId,
+        action: "booking_created",
+        entityType: "reservation",
+        entityId: code,
+        summary: `Tạo đơn ${guestName.trim()} · ${dShort(checkIn)} → ${dShort(checkOut)}${item.roomNumber ? ` · phòng ${item.roomNumber}` : ""}`,
+        details: { reservationId: code, guestName: guestName.trim(), checkIn, checkOut, roomNumbers: item.roomNumber ? [item.roomNumber] : [], roomTypeId: item.roomTypeId, ratePlanId: item.planId, totalAmount: total, status: item.status, channelCode: source },
+      });
       if (item.roomNumber) {
         const { error: rrErr } = await supabase
           .from("reservation_rooms")
@@ -984,6 +1001,14 @@ export default function NewReservationWizard({
           </button>
         )}
       </div>
+      {confirmReq && (
+        <ConfirmDialog
+          message={confirmReq.message}
+          confirmLabel={confirmReq.confirmLabel}
+          onConfirm={() => { const r = confirmReq.resolve; setConfirmReq(null); r(true); }}
+          onCancel={() => { const r = confirmReq.resolve; setConfirmReq(null); r(false); }}
+        />
+      )}
     </div>
   );
 }

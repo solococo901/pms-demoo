@@ -105,7 +105,7 @@ export default function RatesCalendar() {
   const [quFrom, setQuFrom] = useState("");
   const [quTo, setQuTo] = useState("");
   const [quPrice, setQuPrice] = useState("");
-  const [quStopSell, setQuStopSell] = useState(false);
+  const [quStopSell, setQuStopSell] = useState<"on" | "off" | "keep">("keep");
   const [quMinStay, setQuMinStay] = useState("1");
   const [quError, setQuError] = useState("");
   const [quSaving, setQuSaving] = useState(false);
@@ -686,7 +686,7 @@ export default function RatesCalendar() {
     setQuFrom(date);
     setQuTo(date);
     setQuPrice(cur !== undefined ? String(cur) : "");
-    setQuStopSell(!!r.stopSell);
+    setQuStopSell("keep");
     setQuMinStay(String(r.minStay ?? 1));
     setQuError("");
   }
@@ -932,16 +932,16 @@ export default function RatesCalendar() {
     // Ngung ban / So dem toi thieu: doi han che tung ngay trong khoang (1 log chung).
     if (quKind === "stop_sell" || quKind === "min_stay") {
       if (quKind === "min_stay" && (!/^\d+$/.test(quMinStay.trim()) || Number(quMinStay) < 1)) { setQuError("Số đêm tối thiểu phải là số nguyên từ 1 trở lên."); setQuSaving(false); return; }
-      const patch: Restriction = quKind === "stop_sell" ? { stopSell: quStopSell } : { minStay: Math.max(1, Number(quMinStay) || 1) };
+      const patch: Restriction = quKind === "stop_sell" ? { stopSell: quStopSell === "on" } : { minStay: Math.max(1, Number(quMinStay) || 1) };
       for (const d of dates) setRestriction(plan.id, d, patch);
       flashSaved(dates.map((d) => keyOf(plan.id, d)));
       const label = quKind === "stop_sell"
-        ? (quStopSell ? `Ngừng bán ${typeName} · ${chName} · ${rangeLabel}` : `Mở bán lại ${typeName} · ${chName} · ${rangeLabel}`)
+        ? (quStopSell === "on" ? `Ngừng bán ${typeName} · ${chName} · ${rangeLabel}` : `Mở bán lại ${typeName} · ${chName} · ${rangeLabel}`)
         : `Đổi số đêm tối thiểu ${typeName} · ${chName} · ${rangeLabel}: ${patch.minStay} đêm`;
       writeAuditLog({
         hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: plan.id,
         summary: label,
-        details: { planId: plan.id, from, to, days: dates.length, kind: quKind, ...(quKind === "stop_sell" ? { stopSell: quStopSell } : { minStay: patch.minStay }), channelCode: plan.channelCode, roomTypeId: plan.roomTypeId },
+        details: { planId: plan.id, from, to, days: dates.length, kind: quKind, ...(quKind === "stop_sell" ? { stopSell: quStopSell === "on" } : { minStay: patch.minStay }), channelCode: plan.channelCode, roomTypeId: plan.roomTypeId },
       });
       logChange(label);
       showToast(`Đã cập nhật: ${label}.`);
@@ -1397,13 +1397,15 @@ export default function RatesCalendar() {
         if (quPrice === "") hasChange = quDates.some((d) => priceForCell(plan, d) !== undefined);
         else hasChange = quDates.some((d) => priceForCell(plan, d) !== Number(quPrice));
       } else if (quKind === "stop_sell") {
-        hasChange = quDates.some((d) => !!(restrictions[keyOf(plan.id, d)]?.stopSell) !== quStopSell);
+        hasChange = quStopSell !== "keep" && quDates.some((d) => !!(restrictions[keyOf(plan.id, d)]?.stopSell) !== (quStopSell === "on"));
       } else {
         const ms = Math.max(1, Number(quMinStay) || 1);
         hasChange = quDates.some((d) => (restrictions[keyOf(plan.id, d)]?.minStay ?? 1) !== ms);
       }
     }
     const quDisabled = quSaving || quToEff < quFromEff || !hasChange;
+    // So ngay dang ngung ban trong khoang — de hien goi y o tab Ngung ban.
+    const stoppedCount = quDates.filter((d) => restrictions[keyOf(plan.id, d)]?.stopSell).length;
     // Gia tu tinh (khong sua tay) cua o vua bam — de nguoi dung biet gia hien tai la gia tu tinh hay gia sua tay.
     const isDerivedPlan = !!plan.derivedFromId;
     const formulaPrice = isDerivedPlan ? resolvePlanPrice(plan, quick.date, plans, {}, basePeriods) : undefined;
@@ -1434,18 +1436,26 @@ export default function RatesCalendar() {
               <span className="text-muted">Chính sách giá</span>
               <span className="font-semibold text-ink">{policyName}</span>
             </div>
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-muted">Loại cập nhật</span>
-              <select value={quKind} onChange={(e) => setQuKind(e.target.value as "price" | "stop_sell" | "min_stay")} className="cb-input-pill w-48 px-2 py-1.5">
-                <option value="price">Giá bán</option>
-                <option value="stop_sell">Ngừng bán</option>
-                <option value="min_stay">Số đêm tối thiểu</option>
-              </select>
+            <div className="flex rounded-lg bg-[var(--nui-bg)] p-1" role="tablist" aria-label="Loại cập nhật">
+              {(["price", "stop_sell", "min_stay"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  role="tab"
+                  aria-selected={quKind === tab}
+                  onClick={() => setQuKind(tab)}
+                  className={`flex-1 rounded-md px-2 py-2 text-sm font-medium ${quKind === tab ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
+                >
+                  {tab === "price" ? "Giá bán" : tab === "stop_sell" ? "Ngừng bán" : "Số đêm tối thiểu"}
+                </button>
+              ))}
             </div>
             <div className="flex items-center justify-between gap-3">
               <span className="text-muted">Khoảng ngày</span>
               <DateRangePicker from={quFrom} to={quTo} onChange={(f, t) => { setQuFrom(f); setQuTo(t); }} />
             </div>
+            {/* Vung noi dung theo tab: min-h co dinh de khung popup khong nhay khi doi tab. */}
+            <div className="min-h-[168px] space-y-3">
             {quKind === "price" && (
               <div className="flex items-center justify-between gap-3">
                 <span className="text-muted">Giá</span>
@@ -1464,12 +1474,31 @@ export default function RatesCalendar() {
               </div>
             )}
             {quKind === "stop_sell" && (
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-muted">Ngừng bán</span>
-                <label className="flex cursor-pointer items-center gap-2 font-semibold text-ink">
-                  <input type="checkbox" checked={quStopSell} onChange={(e) => setQuStopSell(e.target.checked)} className="h-4 w-4 accent-primary" />
-                  {quStopSell ? "Đang ngừng bán" : "Đang mở bán"}
-                </label>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-muted">Ngừng bán</span>
+                  <div className="flex gap-1 rounded-lg bg-[var(--nui-bg)] p-1" role="radiogroup" aria-label="Ngừng bán">
+                    {(["on", "off", "keep"] as const).map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        role="radio"
+                        aria-checked={quStopSell === v}
+                        onClick={() => setQuStopSell(v)}
+                        className={`rounded-md px-2.5 py-1.5 text-xs font-semibold ${quStopSell === v ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
+                      >
+                        {v === "on" ? "Ngừng bán" : v === "off" ? "Mở bán lại" : "Không đổi"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <p className="text-right text-xs text-muted">
+                  {stoppedCount === 0
+                    ? "Hiện tại: đang mở bán cả khoảng ngày này."
+                    : stoppedCount === quDates.length
+                      ? "Hiện tại: đang ngừng bán cả khoảng ngày này."
+                      : `Hiện tại: ${stoppedCount}/${quDates.length} ngày đang ngừng bán.`}
+                </p>
               </div>
             )}
             {quKind === "min_stay" && (
@@ -1506,6 +1535,7 @@ export default function RatesCalendar() {
                 ↩ Xoá giá riêng — {isDerivedPlan ? "về giá tự tính" : "về giá gốc"} ({quDates.length} ngày)
               </button>
             )}
+            </div>
             {quError && <p className="text-sm font-medium text-danger">{quError}</p>}
           </div>
           <div className="mt-5 flex gap-3">

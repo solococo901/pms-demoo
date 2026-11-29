@@ -18,6 +18,7 @@ import {
   type Room,
   type RoomBlock,
 } from "@/lib/mock-data";
+import ConfirmDialog from "@/components/ConfirmDialog";
 import {
   canCancel,
   canCheckIn,
@@ -100,6 +101,11 @@ export default function StaffCalendar() {
   const [blocks, setBlocks] = useState<RoomBlock[]>([]);
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]);
   const [typeNames, setTypeNames] = useState<Record<string, string>>({});
+// Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
+  const [confirmReq, setConfirmReq] = useState<{ message: string; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
+  function askConfirm(message: string, confirmLabel = "Xác nhận") {
+    return new Promise<boolean>((resolve) => setConfirmReq({ message, confirmLabel, resolve }));
+  }
   const [rack, setRack] = useState<Record<string, Record<string, number>>>({});
   // Goi gia + gia rieng (goi ke thua) — phuc vu tinh lai tien khi
   // keo doi ngay / gan sang loai phong khac.
@@ -578,10 +584,10 @@ export default function StaffCalendar() {
     if (!room) { showToast("Không tìm thấy phòng này.", "error"); return; }
     // Canh bao (khong chan): phong chua don xong hoac tam dong — de nguoi quyet
     if (["dirty", "in_progress"].includes(room.housekeepingStatus)) {
-      if (!confirm(`Phòng ${roomNumber} chưa dọn xong (${HK_LABEL[room.housekeepingStatus] ?? room.housekeepingStatus}). Vẫn gán cho khách?`)) return;
+      if (!(await askConfirm(`Phòng ${roomNumber} chưa dọn xong (${HK_LABEL[room.housekeepingStatus] ?? room.housekeepingStatus}). Vẫn gán cho khách?`, "Gán phòng"))) return;
     }
     const oosBlk = stayDates(res.checkIn, res.checkOut).map((d) => roomBlockOn(blocks, roomNumber, d, "out_of_service")).find(Boolean);
-    if (oosBlk && !confirm(`Phòng ${roomNumber} đang tạm đóng (${oosBlk.reason}) trong kỳ ở. Vẫn gán cho khách?`)) return;
+    if (oosBlk && !(await askConfirm(`Phòng ${roomNumber} đang tạm đóng (${oosBlk.reason}) trong kỳ ở. Vẫn gán cho khách?`, "Gán phòng"))) return;
     // Doi loai phong (kieu Cloudbeds: gan sang loai khac thi don chuyen
     // sang loai do) — tinh lai gia theo goi chuan cua kenh + loai moi,
     // hoi truoc khi ap gia moi.
@@ -598,7 +604,7 @@ export default function StaffCalendar() {
       if (bd.grandTotal <= 0) { showToast("Tổng tiền mới bằng 0 — kiểm tra lại giá loại phòng mới.", "error"); return; }
       const stayErrNew = stayLengthError(restrictions, newPlan.id, res.checkIn, nightsBetween(res.checkIn, res.checkOut));
       if (stayErrNew) { showToast(stayErrNew, "error"); return; }
-      if (bd.grandTotal !== res.totalAmount && !window.confirm(`Đổi sang loại phòng mới, tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}. Áp giá mới?`)) return;
+      if (bd.grandTotal !== res.totalAmount && !(await askConfirm(`Đổi sang loại phòng mới, tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}. Áp giá mới?`, "Áp giá mới"))) return;
       newTotal = bd.grandTotal;
       newPlanId = newPlan.id;
     }
@@ -694,7 +700,7 @@ export default function StaffCalendar() {
     // cung loai phong / khong phong hong / khong trung don khac.
     const check = validateDrop(availData, res, roomNumber, newCheckIn, newCheckOut, todayStr);
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-    if (check.warnings.length > 0 && !window.confirm(`${check.warnings.join("\n")}\nVẫn chuyển?`)) return;
+    if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn chuyển?`, "Chuyển phòng"))) return;
 
     // Doi ngay: tinh lai gia theo goi cua don (kieu Cloudbeds hoi
     // "giu gia cu / ap gia moi" — o day hoi truoc khi ap gia moi).
@@ -711,7 +717,7 @@ export default function StaffCalendar() {
       if (bd.grandTotal <= 0) { showToast("Tổng tiền mới bằng 0 — kiểm tra lại giá các đêm mới.", "error"); return; }
       const stayErrDrag = stayLengthError(restrictions, plan.id, newCheckIn, nightsBetween(newCheckIn, newCheckOut));
       if (stayErrDrag) { showToast(stayErrDrag, "error"); return; }
-      if (bd.grandTotal !== res.totalAmount && !window.confirm(`Đổi ngày: tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}. Áp giá mới?`)) return;
+      if (bd.grandTotal !== res.totalAmount && !(await askConfirm(`Đổi ngày: tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}. Áp giá mới?`, "Áp giá mới"))) return;
       newTotal = bd.grandTotal;
     }
 
@@ -757,18 +763,18 @@ export default function StaffCalendar() {
     if (status === "in_house") {
       const check = canCheckIn(availData, r);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (check.warnings.length > 0 && !window.confirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`)) return;
+      if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`, "Nhận phòng"))) return;
     } else if (status === "checked_out") {
       const check = canCheckOut(r);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (check.warnings.length > 0 && !window.confirm(check.warnings.join("\n"))) return;
+      if (check.warnings.length > 0 && !(await askConfirm(check.warnings.join("\n"), "Trả phòng"))) return;
     } else if (status === "cancelled") {
       const check = canCancel(r);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (!window.confirm(`Huỷ đơn ${r.id} của ${r.guestName}?`)) return;
+      if (!(await askConfirm(`Huỷ đơn ${r.id} của ${r.guestName}?`, "Huỷ đơn"))) return;
     } else if (status === "no_show") {
       if (r.status !== "confirmed") { showToast("Chỉ đánh dấu không đến cho đơn đã xác nhận.", "error"); return; }
-      if (!window.confirm(`Đánh dấu khách không đến cho đơn ${r.id} của ${r.guestName}?`)) return;
+      if (!(await askConfirm(`Đánh dấu khách không đến cho đơn ${r.id} của ${r.guestName}?`, "Đánh dấu không đến"))) return;
     }
     const { error } = await supabase.from("reservations").update({ status }).eq("id", id);
     if (error) { showToast("Lưu trạng thái không thành công: " + error.message, "error"); return; }
@@ -1433,6 +1439,14 @@ export default function StaffCalendar() {
             }
             setSpotAnchor(null);
           }}
+        />
+      )}
+      {confirmReq && (
+        <ConfirmDialog
+          message={confirmReq.message}
+          confirmLabel={confirmReq.confirmLabel}
+          onConfirm={() => { const r = confirmReq.resolve; setConfirmReq(null); r(true); }}
+          onCancel={() => { const r = confirmReq.resolve; setConfirmReq(null); r(false); }}
         />
       )}
     </div>

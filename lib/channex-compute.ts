@@ -12,6 +12,9 @@
 // goc. Goi suy ra tu gia Website khong co tren Channex nen
 // PMS phai gui gia da tinh.
 // CHANFIX2 — gui ro stop-sell/CTA/CTD cho ca goi suy ra (Gap 2).
+// CHANFIX4 — luon gui du bo cong tac cho MOI goi + MOI ngay trong dot dong bo,
+// ke ca ngay khong co gia (Gap 10): ngay khong gia ma tat mo ban thi lenh
+// "mo lai" van phai toi Channex, khong thi ben kenh giu mai trang thai dong cu.
 // ============================================================
 
 import { supabase } from "@/lib/supabase";
@@ -98,8 +101,10 @@ export async function computeChannexValues(
   }
   const resIds = new Set((resRes.data ?? []).map((r) => r.id));
   for (const k of [...roomsByRes.keys()]) if (!resIds.has(k)) roomsByRes.delete(k);
+  // Don cho xac nhan (pending) cung giu phong nhu don da xac nhan — PMS tru ton
+  // theo dinh nghia nay (isActiveBooking) nen Channex phai tru giong vay, khong thi ban lo.
   const activeRes = (resRes.data ?? []).filter(
-    (r) => r.status === "confirmed" || r.status === "in_house"
+    (r) => r.status === "pending" || r.status === "confirmed" || r.status === "in_house"
   );
   const oooBlocks = (blocksRes.data ?? []).filter((b) => b.kind === "out_of_order");
   const invBlocks = invRes.data ?? [];
@@ -204,23 +209,19 @@ export async function computeChannexValues(
     const channexDerivesPrice = !!parent && OTA_CHANNELS.includes(parent.channel_code) && !!parent.channex_id;
     for (const date of uniqueDates) {
       const v: RestrictionValue = { rate_plan_id: channexId, date };
-      let hasValue = false;
       if (!channexDerivesPrice) {
         const price = resolvePlanPrice(planObj, date, planObjs, overrides, basePeriods);
         if (price != null && price > 0) {
           v.rate = price.toFixed(2);
-          hasValue = true;
         }
       }
       const row = rowMap.get(`${p.id}|${date}`);
       if (row?.minStay != null) {
         v.min_stay_arrival = row.minStay;
         v.min_stay_through = row.minStay;
-        hasValue = true;
       }
       if (row?.maxStay != null) {
         v.max_stay = row.maxStay;
-        hasValue = true;
       }
       const blocked = invBlocks.some(
         (b) =>
@@ -231,14 +232,15 @@ export async function computeChannexValues(
             (b.scope === "channel" && b.channel_code === p.channel_code))
       );
       // Luon gui ro trang thai cac cong tac, ke ca false, cho MOI goi
-      // (ke ca goi suy ra): neu thieu truong, Channex giu gia tri cu —
-      // viec TAT dong ban se khong bao gio an sang Channex cho goi suy ra.
+      // + MOI ngay trong dot dong bo: neu thieu truong, Channex giu gia
+      // tri cu — viec TAT dong ban (hay go bo lenh dong) se khong bao gio
+      // toi duoc Channex, nhat la ngay khong co gia (vd Twin gia goc = 0).
+      // Dot dong bo chi gom ngay vua doi (hang doi) hoac cua so dang chon
+      // (dong bo tay) nen gui du khong lam tang dang ke so luong.
       v.stop_sell = !!(row?.stopSell || blocked || typeActive.get(p.room_type_id) === false);
       v.closed_to_arrival = !!row?.cta;
       v.closed_to_departure = !!row?.ctd;
-      if (v.stop_sell || v.closed_to_arrival || v.closed_to_departure || p.derived_from_id)
-        hasValue = true;
-      if (hasValue) restrictions.push(v);
+      restrictions.push(v);
     }
   }
 

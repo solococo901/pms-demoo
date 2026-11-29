@@ -19,6 +19,7 @@ const ACTION_LABELS: Record<string, string> = {
   booking_updated: "Đổi trạng thái",
   booking_pulled: "Kéo đơn từ kênh",
   price_updated: "Đổi giá",
+  restriction_updated: "Đổi hạn chế",
   room_blocked: "Chặn phòng",
   room_unblocked: "Mở phòng",
   stop_sell_set: "Đóng bán",

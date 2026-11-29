@@ -37,11 +37,12 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { extraFeesPerNight, resolvePlanPrice, type InventoryBlock, type RatePlan, type Reservation, type Room, type RoomBlock, type RoomType } from "@/lib/mock-data";
-import { roomsLeftRange, validateCreate } from "@/lib/booking-rules";
+import { extraFeesPerNight, resolvePlanPrice, type BaseRatePeriod, type InventoryBlock, type RatePlan, type Reservation, type Room, type RoomBlock, type RoomType } from "@/lib/mock-data";
+import { roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
+import { writeAuditLog } from "@/lib/audit-log";
 
 // Round B (Buoc 4.4c): availability + prices come from Supabase
 // and confirming a booking INSERTS a real reservation row —
@@ -58,8 +59,8 @@ const fmtDate = (d: string) => d.split("-").reverse().join("/");
 const newCode = () =>
   Array.from({ length: 10 }, () => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[Math.floor(Math.random() * 31)]).join("");
 
-function priceFor(plan: RatePlan, date: string, allPlans: RatePlan[], overrides?: Record<string, number>) {
-  return resolvePlanPrice(plan, date, allPlans, overrides) ?? 0;
+function priceFor(plan: RatePlan, date: string, allPlans: RatePlan[], overrides?: Record<string, number>, basePeriods?: BaseRatePeriod[]) {
+  return resolvePlanPrice(plan, date, allPlans, overrides, basePeriods) ?? 0;
 }
 
 const inputCls = "rounded-lg border border-[var(--cb-border)] px-3 py-2 text-[var(--cb-text)] outline-none focus:border-[var(--cb-blue)]";
@@ -93,6 +94,7 @@ export default function BookingPage() {
   const [plansDb, setPlansDb] = useState<RatePlan[]>([]);
   const [typesDb, setTypesDb] = useState<RoomType[]>([]);
   const [priceOverrides, setPriceOverrides] = useState<Record<string, number>>({});
+  const [basePeriodsDb, setBasePeriodsDb] = useState<BaseRatePeriod[]>([]);
   const [dbError, setDbError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -109,7 +111,7 @@ export default function BookingPage() {
   useEffect(() => {
     if (!HOTEL_ID) return;
     (async () => {
-      const [roomsRes, resRes, rrRes, blocksRes, invRes, plansRes, typesRes, hotelRes] = await Promise.all([
+      const [roomsRes, resRes, rrRes, blocksRes, invRes, plansRes, typesRes, hotelRes, baseRes] = await Promise.all([
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("reservation_rooms").select("reservation_id, room_number"),
@@ -118,8 +120,9 @@ export default function BookingPage() {
         supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("hotels").select("name, profile").eq("id", HOTEL_ID).maybeSingle(),
+        supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
       ]);
-      const err = roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? plansRes.error ?? typesRes.error ?? hotelRes.error;
+      const err = roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? plansRes.error ?? typesRes.error ?? hotelRes.error ?? baseRes.error;
       if (err) return setDbError(err.message);
       setRoomsDb(
         (roomsRes.data ?? []).map((r) => ({ number: r.number, roomTypeId: r.room_type_id, housekeepingStatus: r.housekeeping_status }))
@@ -182,6 +185,15 @@ export default function BookingPage() {
         formulaId: row.formula_id ?? undefined,
       }));
       const planIds = new Set(dbPlans.map((p) => p.id));
+      // Giai doan gia goc (de tinh gia suy ra cho ca goi goc lan goi ke thua).
+      const basePeriods: BaseRatePeriod[] = (baseRes.data ?? []).map((b) => ({
+        id: b.id,
+        roomTypeId: b.room_type_id,
+        from: b.from_date,
+        to: b.to_date,
+        price: Number(b.price),
+      }));
+      setBasePeriodsDb(basePeriods);
       // Gia theo ngay: chi lay cua cac goi cua khach san nay, lay
       // theo trang (Supabase tra toi da 1000 dong/lan).
       let priceRows: { rate_plan_id: string; date: string; price: number }[] = [];
@@ -204,7 +216,7 @@ export default function BookingPage() {
       const dbOverrides: Record<string, number> = {};
       for (const row of priceRows) {
         const plan = dbPlans.find((p) => p.id === row.rate_plan_id);
-        if (plan?.derivedFromId && resolvePlanPrice(plan, row.date, dbPlans, {}) !== Number(row.price)) {
+        if (plan?.derivedFromId && resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods) !== Number(row.price)) {
           dbOverrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
         }
       }
@@ -259,7 +271,7 @@ export default function BookingPage() {
 
   const plan = plansDb.find((p) => p.id === planId);
   const planType = plan ? typesDb.find((t) => t.id === plan.roomTypeId) : undefined;
-  const perNight = plan ? nightsList.map((d) => ({ date: d, price: priceFor(plan, d, plansDb, priceOverrides) })) : [];
+  const perNight = plan ? nightsList.map((d) => ({ date: d, price: priceFor(plan, d, plansDb, priceOverrides, basePeriodsDb) })) : [];
   const total = perNight.reduce((s, n) => s + n.price, 0);
   // Extra-guest fees: the booking page collects ONE guest count
   // (treated as adults); guests beyond the plan's included
@@ -277,13 +289,14 @@ export default function BookingPage() {
     // Doc lai du lieu moi nhat truoc khi luu — tranh 2 khach cung
     // dat phong cuoi cung 1 luc (Cloudbeds kiem tra lai o buoc cuoi):
     // ton phong + chan phong + gia cua goi trong khoang ngay o.
-    const [resRes, rrRes, blocksRes, invRes] = await Promise.all([
+    const [resRes, rrRes, blocksRes, invRes, baseRes] = await Promise.all([
       supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
       supabase.from("reservation_rooms").select("reservation_id, room_number"),
       supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
       supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
+      supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
     ]);
-    const freshErr = resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error;
+    const freshErr = resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? baseRes.error;
     if (freshErr) {
       setSaving(false);
       return setError("Không kiểm tra lại được tình trạng phòng: " + freshErr.message);
@@ -325,7 +338,7 @@ export default function BookingPage() {
     const priceIds = plan.derivedFromId ? [plan.id, plan.derivedFromId] : [plan.id];
     const { data: freshPriceRows, error: priceErr } = await supabase
       .from("rate_prices")
-      .select("rate_plan_id, date, price")
+      .select("rate_plan_id, date, price, min_stay, max_stay")
       .in("rate_plan_id", priceIds)
       .gte("date", checkIn)
       .lt("date", checkOut);
@@ -344,11 +357,27 @@ export default function BookingPage() {
       setSaving(false);
       return setError("Không tìm thấy gói giá của phòng đã chọn.");
     }
+    const freshBasePeriods: BaseRatePeriod[] = (baseRes.data ?? []).map((b) => ({
+      id: b.id,
+      roomTypeId: b.room_type_id,
+      from: b.from_date,
+      to: b.to_date,
+      price: Number(b.price),
+    }));
+    const freshRestrictions: StayRestrictions = {};
+    for (const row of freshPriceRows ?? []) {
+      if (row.min_stay != null || row.max_stay != null) {
+        freshRestrictions[`${row.rate_plan_id}|${row.date}`] = {
+          minStay: row.min_stay ?? undefined,
+          maxStay: row.max_stay ?? undefined,
+        };
+      }
+    }
     const freshOverrides: Record<string, number> = { ...priceOverrides };
     for (const d of nightsList) for (const id of priceIds) delete freshOverrides[`${id}|${d}`];
     for (const row of freshPriceRows ?? []) {
       const p = freshPlans.find((x) => x.id === row.rate_plan_id);
-      if (p?.derivedFromId && resolvePlanPrice(p, row.date, freshPlans, {}) !== Number(row.price)) {
+      if (p?.derivedFromId && resolvePlanPrice(p, row.date, freshPlans, {}, freshBasePeriods) !== Number(row.price)) {
         freshOverrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
       }
     }
@@ -363,6 +392,8 @@ export default function BookingPage() {
       plan: freshPlan,
       allPlans: freshPlans,
       overrides: freshOverrides,
+      baseRatePeriods: freshBasePeriods,
+      restrictions: freshRestrictions,
       channelCode: "website",
       today: todayStr,
     });
@@ -398,6 +429,16 @@ export default function BookingPage() {
     setSaving(false);
     if (dbErr) return setError("Đặt phòng chưa lưu được vào hệ thống: " + dbErr.message);
     queueChannexDates(stayDates(checkIn, checkOut));
+    const dShort = (d: string) => d.split("-").reverse().join("/");
+    await writeAuditLog({
+      hotelId: HOTEL_ID,
+      accountId: ACCOUNT_ID,
+      action: "booking_created",
+      entityType: "reservation",
+      entityId: bookingCode,
+      summary: `Tạo đơn ${guestName.trim()} · ${dShort(checkIn)} → ${dShort(checkOut)}`,
+      details: { reservationId: bookingCode, guestName: guestName.trim(), checkIn, checkOut, roomNumbers: [], roomTypeId: plan.roomTypeId, ratePlanId: plan.id, totalAmount: grandTotal, status: "confirmed", channelCode: "website" },
+    });
     // The room is now taken in this page's own availability too.
     setReservationsDb((prev) => [
       ...prev,
@@ -496,8 +537,8 @@ export default function BookingPage() {
                 <div className="mt-3 space-y-2">
                   {plans.map((p) => {
                     const pFees = extraFeesPerNight(p, guests, 0);
-                    const sum = nightsList.reduce((s, d) => s + priceFor(p, d, plansDb, priceOverrides), 0) + pFees.total * nightsList.length;
-                    const unpriced = nightsList.filter((d) => resolvePlanPrice(p, d, plansDb, priceOverrides) === undefined);
+                    const sum = nightsList.reduce((s, d) => s + priceFor(p, d, plansDb, priceOverrides, basePeriodsDb), 0) + pFees.total * nightsList.length;
+                    const unpriced = nightsList.filter((d) => resolvePlanPrice(p, d, plansDb, priceOverrides, basePeriodsDb) === undefined);
                     const tooManyGuests = guests > type.maxOccupancy;
                     const disabled = left <= 0 || nights === 0 || unpriced.length > 0 || tooManyGuests;
                     return (

@@ -87,7 +87,7 @@ export default function BulkRatesPage() {
   const [restrMode, setRestrMode] = useState<"min_stay" | "stop_sell">("min_stay");
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]); // cac block dong ban
   const [restrValues, setRestrValues] = useState<Record<string, string>>({}); // `${typeId}|${dow}` -> so dem toi thieu nhap
-  const [stopValues, setStopValues] = useState<Record<string, boolean>>({}); // `${typeId}|${dow}` -> tick "Ngung ban" (chi nhung o da cham)
+  const [stopValues, setStopValues] = useState<Record<string, "block" | "unblock">>({}); // `${typeId}|${dow}` -> "block" = dong ban, "unblock" = mo lai (khong co = giu nguyen)
   const [showTypeFilter, setShowTypeFilter] = useState(false);
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -418,6 +418,13 @@ export default function BulkRatesPage() {
     setProgress(100);
     queueChannexDates([...new Set(targets.map((t) => t.date))], HOTEL_ID);
     const typeNames = selectedTypes.map((t) => t.name).join(", ");
+    if (done > 0) {
+      writeAuditLog({
+        hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: channel,
+        summary: `Đổi giá hàng loạt ${typeNames} · ${chName} · ${range.from} ~ ${range.to} (${done} ô)`,
+        details: { channel, roomTypeIds: selectedTypes.map((t) => t.id), from: range.from, to: range.to, days: new Set(targets.map((t) => t.date)).size, cells: done },
+      });
+    }
     showToast(`Đã lưu ${done} ô giá ${chName} · ${typeNames} — sẽ đồng bộ lên Channex trong ít phút.`, "success", () => {
       snap.forEach((cell) => {
         if (cell.hadPrice && cell.price !== undefined) setPrice(cell.planId, cell.date, cell.price);
@@ -483,11 +490,19 @@ export default function BulkRatesPage() {
     return undefined;
   }
 
+  // Ngay nay co dang dong ban khong — tinh ca 2 noi luu: inventory_blocks
+  // (dong tu trang nay) va rate_prices.stop_sell (dong tu Lich gia).
+  function isDateBlocked(typeId: string, date: string): boolean {
+    if (inventoryBlockOn(invBlocks, channel, typeId, date)) return true;
+    const plan = standardPlanFor(channel, typeId);
+    return !!plan && !!restrictions[keyOf(plan.id, date)]?.stopSell;
+  }
+
   // Ngay dau tien co thu do trong khoang co dang dong ban khong.
   function currentWeekdayBlocked(typeId: string, dow: number): boolean {
     if (!range.from || !range.to || range.to < range.from) return false;
     for (const date of rangeDates(range.from, range.to)) {
-      if (dayParts(date).dow === dow) return !!inventoryBlockOn(invBlocks, channel, typeId, date);
+      if (dayParts(date).dow === dow) return isDateBlocked(typeId, date);
     }
     return false;
   }
@@ -517,13 +532,13 @@ export default function BulkRatesPage() {
     });
   }
 
-  // Chon nhanh checkbox dong ban cho tat ca loai phong dang chon (thay toan bo lua chon cu).
+  // Chon nhanh o dong ban cho tat ca loai phong dang chon (thay toan bo lua chon cu).
   function setStopQuick(kind: "all" | "weekday" | "weekend") {
     const dows = kind === "all" ? [0, 1, 2, 3, 4, 5, 6] : kind === "weekday" ? [1, 2, 3, 4, 5] : [0, 6];
     setStopValues((prev) => {
       const next = { ...prev };
       for (const type of selectedTypes) {
-        for (let dow = 0; dow <= 6; dow++) next[`${type.id}|${dow}`] = dows.includes(dow);
+        for (let dow = 0; dow <= 6; dow++) next[`${type.id}|${dow}`] = dows.includes(dow) ? "block" : "unblock";
       }
       return next;
     });
@@ -539,7 +554,7 @@ export default function BulkRatesPage() {
   }, [range.from, range.to]);
 
   // So o han che se luu (de mo/khoa nut Cap nhat): min-stay = o da nhap so >= 1;
-  // stop-sell = ngay ma tick muon doi khac trang thai hien tai (chi tinh o da cham).
+  // stop-sell = ngay ma o chon muon doi khac trang thai hien tai (chi tinh o da chon Dong/Mo, "Giu nguyen" thi bo qua).
   const restrTargets = useMemo(() => {
     const list: { typeId: string; date: string; kind: "min_stay" | "stop_sell"; value?: number; wantBlocked?: boolean }[] = [];
     if (bigTab !== "restrictions") return list;
@@ -561,10 +576,10 @@ export default function BulkRatesPage() {
         for (let dow = 0; dow <= 6; dow++) {
           const key = `${type.id}|${dow}`;
           if (stopValues[key] === undefined) continue;
-          const wantBlocked = stopValues[key];
+          const wantBlocked = stopValues[key] === "block";
           for (const date of rangeDates(range.from, range.to)) {
             if (dayParts(date).dow !== dow) continue;
-            const isBlocked = !!inventoryBlockOn(invBlocks, channel, type.id, date);
+            const isBlocked = isDateBlocked(type.id, date);
             if (wantBlocked !== isBlocked) list.push({ typeId: type.id, date, kind: "stop_sell", wantBlocked });
           }
         }
@@ -572,7 +587,7 @@ export default function BulkRatesPage() {
     }
     return list;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bigTab, restrMode, selectedTypes, range, restrValues, stopValues, invBlocks, channel]);
+  }, [bigTab, restrMode, selectedTypes, range, restrValues, stopValues, invBlocks, channel, restrictions, plans]);
 
   // ---------- luu hang loat tab Han che (co Hoan tac) ----------
   async function saveRestrictions() {
@@ -619,7 +634,7 @@ export default function BulkRatesPage() {
         const restrTypeNames = [...savedTypes].map((id) => roomTypesDb.find((t) => t.id === id)?.name ?? id).join(", ");
         const minStayList = [...new Set(restrTargets.map((t) => t.value).filter((v): v is number => v !== undefined))];
         writeAuditLog({
-          hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: channel,
+          hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "restriction_updated", entityType: "rate_price", entityId: channel,
           summary: `Đổi số đêm tối thiểu ${restrTypeNames} · ${chName} · ${range.from} ~ ${range.to}: ${minStayList.join(", ")} đêm (${savedDates.size} ngày)`,
           details: { channel, roomTypeIds: [...savedTypes], from: range.from, to: range.to, days: savedDates.size, minStayValues: minStayList },
         });
@@ -663,6 +678,7 @@ export default function BulkRatesPage() {
       const changedDates = new Set<string>();
       const toInsert: InventoryBlock[] = [];
       const toDeleteIds: string[] = [];
+      const toClearRateSell: { rate_plan_id: string; date: string; price: number | null; min_stay: number | null; max_stay: number | null; stop_sell: boolean; cta: boolean; ctd: boolean }[] = [];
       for (const t of restrTargets) {
         if (t.kind !== "stop_sell") continue;
         const cur = inventoryBlockOn(working, channel, t.typeId, t.date);
@@ -692,9 +708,24 @@ export default function BulkRatesPage() {
             : null;
           if (before) { toInsert.push(before); working = [...working, before]; createdIds.push(before.id); }
           if (after) { toInsert.push(after); working = [...working, after]; createdIds.push(after.id); }
+        } else if (!t.wantBlocked && !cur) {
+          // Ngay chi bi dong o rate_prices (dat tu Lich gia) — mo lai bang cach
+          // ghi stop_sell = false, giu nguyen gia + han che khac.
+          const plan = standardPlanFor(channel, t.typeId);
+          const k = plan ? keyOf(plan.id, t.date) : "";
+          const r = plan ? restrictions[k] : undefined;
+          if (plan && r?.stopSell) {
+            toClearRateSell.push({
+              rate_plan_id: plan.id, date: t.date,
+              price: storedPrices[k] ?? null,
+              min_stay: r.minStay ?? null, max_stay: r.maxStay ?? null,
+              stop_sell: false, cta: !!r.cta, ctd: !!r.ctd,
+            });
+            changedDates.add(t.date);
+          }
         }
       }
-      const totalOps = toInsert.length + toDeleteIds.length;
+      const totalOps = toInsert.length + toDeleteIds.length + toClearRateSell.length;
       let doneOps = 0;
       const ops: PromiseLike<void>[] = [];
       const flushOps = async () => {
@@ -720,8 +751,30 @@ export default function BulkRatesPage() {
         }));
         if (ops.length >= 10) await flushOps();
       }
+      for (const row of toClearRateSell) {
+        ops.push(supabase.from("rate_prices").upsert(row).then(({ error }) => {
+          doneOps++;
+          if (error) setDbError("Mở bán lại không thành công: " + error.message);
+        }));
+        if (ops.length >= 10) await flushOps();
+      }
       await flushOps();
       setInvBlocks(working);
+      if (toClearRateSell.length > 0) {
+        setRestrictions((prev) => {
+          const next = { ...prev };
+          for (const row of toClearRateSell) {
+            const k = keyOf(row.rate_plan_id, row.date);
+            const r = next[k];
+            if (!r?.stopSell) continue;
+            const copy = { ...r };
+            delete copy.stopSell;
+            if (Object.keys(copy).length > 0) next[k] = copy;
+            else delete next[k];
+          }
+          return next;
+        });
+      }
       setProgress(100);
       queueChannexDates([...changedDates], HOTEL_ID);
       if (changedDates.size > 0) {
@@ -751,6 +804,16 @@ export default function BulkRatesPage() {
           const next = prev.filter((x) => !createdIds.includes(x.id));
           return [...next, ...deletedBlocks];
         });
+        if (toClearRateSell.length > 0) {
+          setRestrictions((prev) => {
+            const next = { ...prev };
+            for (const row of toClearRateSell) {
+              const k = keyOf(row.rate_plan_id, row.date);
+              next[k] = { ...(next[k] ?? {}), stopSell: true };
+            }
+            return next;
+          });
+        }
         void (async () => {
           await Promise.all([
             ...createdIds.map((id) => supabase.from("inventory_blocks").delete().eq("id", id)),
@@ -759,6 +822,7 @@ export default function BulkRatesPage() {
               scope: b.scope, channel_code: b.channelCode ?? null, room_type_id: b.roomTypeId,
               from_date: b.from, to_date: b.to, reason: b.reason ?? null,
             })),
+            ...toClearRateSell.map((row) => supabase.from("rate_prices").upsert({ ...row, stop_sell: true })),
           ]);
           queueChannexDates([...changedDates], HOTEL_ID);
         })();
@@ -1033,20 +1097,28 @@ export default function BulkRatesPage() {
                   <div className="w-7" />
                   {visibleDows.map((dow) => {
                     const key = `${type.id}|${dow}`;
-                    const checked = stopValues[key] ?? currentWeekdayBlocked(type.id, dow);
+                    const action = stopValues[key] ?? "keep";
                     const isBlocked = currentWeekdayBlocked(type.id, dow);
                     return (
                       <div key={dow} className="w-[104px] text-center">
-                        <label className="flex cursor-pointer items-center justify-center gap-1 text-xs font-semibold text-ink">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => setStopValues((prev) => ({ ...prev, [key]: e.target.checked }))}
-                            disabled={saving}
-                            className="h-4 w-4 shrink-0 accent-primary"
-                          />
-                          Ngừng bán
-                        </label>
+                        <select
+                          value={action}
+                          onChange={(e) => {
+                            const v = e.target.value as "keep" | "block" | "unblock";
+                            setStopValues((prev) => {
+                              const next = { ...prev };
+                              if (v === "keep") delete next[key];
+                              else next[key] = v;
+                              return next;
+                            });
+                          }}
+                          disabled={saving}
+                          className="w-full rounded-lg border border-line bg-surface px-1 py-1.5 text-xs font-semibold text-ink"
+                        >
+                          <option value="keep">Giữ nguyên</option>
+                          <option value="block">Đóng bán</option>
+                          <option value="unblock">Mở bán lại</option>
+                        </select>
                         <span className={`mt-0.5 block text-center text-[11px] ${isBlocked ? "font-semibold text-danger" : "text-subtle"}`}>
                           {isBlocked ? "Đang đóng" : "Đang bán"}
                         </span>

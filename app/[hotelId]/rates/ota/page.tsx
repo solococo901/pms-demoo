@@ -1,5 +1,11 @@
 "use client";
 // OTA8 — app/[hotelId]/rates/ota/page.tsx (Gia kenh ban)
+// OTA9: cac loai phong hien theo tab (1 tab 1 loai phong),
+// thay cho cac the xep chong; tab cach nhau 10px, nhieu loai
+// phong thi keo ngang duoc; cham tron tren tab bao loai phong da doi.
+// OTA10: the loai phong co hieu ung mo dan + truot nhe khi doi tab.
+// OTA11: the loai phong chay lai hieu ung ca khi doi kenh (vi doi kenh
+// ma % giong nhau thi noi dung gan nhu khong doi, kho nhan biet).
 // Moi kenh (Website dung dau, roi OTA) x moi loai phong tu chon 1 trong
 // 2 cach tinh: "Ke thua gia goc" (gia = gia goc) hoac "Theo %" (gia =
 // gia goc + %). % ap truc tiep vao gia goc, khong cong don. % luu o
@@ -91,6 +97,8 @@ export default function OtaPage() {
   const [clearOverrides, setClearOverrides] = useState(false);
   // Ngay dung de xem truoc gia kenh (live preview).
   const [viewDate, setViewDate] = useState(todayStr());
+  // Tab theo loai phong: rong = loai phong dau tien trong danh sach.
+  const [tabType, setTabType] = useState("");
 
   const dirty = useMemo(() => JSON.stringify(drafts) !== JSON.stringify(saved), [drafts, saved]);
   const changedCount = useMemo(
@@ -305,6 +313,16 @@ export default function OtaPage() {
   const setDraft = (typeId: string, patch: Partial<Draft>) =>
     setDrafts((prev) => ({ ...prev, [typeId]: { ...prev[typeId], ...patch } }));
 
+  // Loai phong cua tab dang chon; doi tab khong lam mat thay doi
+  // chua luu vi drafts/saved o cap trang, khong theo tab.
+  const activeType = types.find((x) => x.id === tabType) ?? types[0] ?? null;
+  const activeDraft = activeType ? (drafts[activeType.id] ?? { mode: "inherit" as Mode, pct: 0 }) : { mode: "inherit" as Mode, pct: 0 };
+  const activeSaved = activeType ? (saved[activeType.id] ?? { mode: "inherit" as Mode, pct: 0 }) : { mode: "inherit" as Mode, pct: 0 };
+  const activeChanged = JSON.stringify(activeDraft) !== JSON.stringify(activeSaved);
+  const activeBase = activeType ? basePriceOn(periods, activeType.id, viewDate) : 0;
+  const activePrice = channelPrice(activeBase, activeDraft.mode, activeDraft.pct);
+  const activeList = activeType ? periods.filter((p) => p.roomTypeId === activeType.id).sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0)) : [];
+
   if (loading) {
     return (
       <div>
@@ -378,137 +396,150 @@ export default function OtaPage() {
         )}
       </div>
 
-      <div className="mt-4 space-y-4">
-        {types.length === 0 && (
-          <div className="rounded-xl border border-line bg-surface p-5 text-sm text-[var(--cb-muted)]">
-            Chưa có loại phòng nào. Tạo loại phòng ở mục Thiết lập khách sạn → Loại phòng trước.
+      {types.length === 0 ? (
+        <div className="mt-4 rounded-xl border border-line bg-surface p-5 text-sm text-[var(--cb-muted)]">
+          Chưa có loại phòng nào. Tạo loại phòng ở mục Thiết lập khách sạn → Loại phòng trước.
+        </div>
+      ) : activeType ? (
+        <>
+          {/* Tab theo loai phong: cach nhau 10px, nhieu loai phong thi keo ngang duoc. */}
+          <div className="mt-4 flex gap-2.5 overflow-x-auto rounded-lg bg-[var(--nui-bg)] p-1" role="tablist" aria-label="Loại phòng">
+            {types.map((t) => {
+              const sel = t.id === activeType.id;
+              const td = drafts[t.id] ?? { mode: "inherit" as Mode, pct: 0 };
+              const ts = saved[t.id] ?? { mode: "inherit" as Mode, pct: 0 };
+              const tChanged = JSON.stringify(td) !== JSON.stringify(ts);
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={sel}
+                  onClick={() => setTabType(t.id)}
+                  className={`flex-1 shrink-0 whitespace-nowrap rounded-md px-2 py-2 text-sm font-medium ${sel ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
+                >
+                  {t.name}
+                  {tChanged && <span className={`ml-1.5 inline-block h-2 w-2 rounded-full ${sel ? "bg-white" : "bg-primary"}`} title="Đã đổi, chưa xác nhận" /> }
+                </button>
+              );
+            })}
           </div>
-        )}
-        {types.map((t) => {
-          const d = drafts[t.id] ?? { mode: "inherit" as Mode, pct: 0 };
-          const s = saved[t.id] ?? { mode: "inherit" as Mode, pct: 0 };
-          const changed = JSON.stringify(d) !== JSON.stringify(s);
-          const base = basePriceOn(periods, t.id, viewDate);
-          const price = channelPrice(base, d.mode, d.pct);
-          const list = periods.filter((p) => p.roomTypeId === t.id).sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
-          return (
-            <div key={t.id} className="overflow-hidden rounded-xl border border-line bg-surface shadow-card">
-              <div className="flex flex-wrap items-baseline gap-2 border-b border-[var(--nui-bg)] bg-primary-soft px-4 py-3">
-                <span className="text-[15px] font-bold text-ink">{t.name}</span>
-                {t.code ? <span className="text-xs font-medium text-[var(--cb-muted)]">{t.code}</span> : null}
-                {changed && <span className="rounded-full bg-primary-soft px-2 py-0.5 text-xs font-semibold text-primary">đã đổi</span>}
-                <span className="ml-auto text-sm text-[var(--cb-muted)]">
-                  Giá gốc ngày {fmtShort(viewDate)}: <b className="text-ink tabular-nums">{fmt(base)}</b>
-                  <span className="mx-2 text-[var(--cb-muted)]">→</span>
-                  Giá {chName}:
-                  <b key={`${t.id}-${d.mode}-${d.pct}-${base}`} className="page-enter ml-1 inline-block text-ink tabular-nums">{fmt(price)}</b>
-                </span>
-              </div>
-              <div className="px-4 py-4">
-                {/* Chon cach tinh */}
-                <div className="flex flex-wrap gap-2" role="group" aria-label="Cách tính giá">
-                  <button
-                    type="button"
-                    onClick={() => setDraft(t.id, { mode: "inherit" })}
-                    className={`flex-1 min-w-44 rounded-xl border px-4 py-3 text-left transition-colors ${d.mode === "inherit" ? "border-primary bg-primary-soft shadow-card" : "border-line bg-surface hover:border-primary"}`}
-                  >
-                    <span className="block text-sm font-bold text-ink">Kế thừa giá gốc</span>
-                    <span className="mt-0.5 block text-xs text-[var(--cb-muted)]">Giá {chName} = giá gốc, không cộng thêm gì.</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDraft(t.id, { mode: "pct" })}
-                    className={`flex-1 min-w-44 rounded-xl border px-4 py-3 text-left transition-colors ${d.mode === "pct" ? "border-primary bg-primary-soft shadow-card" : "border-line bg-surface hover:border-primary"}`}
-                  >
-                    <span className="block text-sm font-bold text-ink">Theo % từ giá gốc</span>
-                    <span className="mt-0.5 block text-xs text-[var(--cb-muted)]">Giá {chName} = giá gốc + %. % âm là giảm giá.</span>
-                  </button>
-                </div>
-
-                {/* Nhap % — chi hien khi chon "Theo %" */}
-                {d.mode === "pct" && (
-                  <div key={`pct-${t.id}`} className="page-enter mt-4 rounded-xl border border-line bg-surface px-4 py-3">
-                    <div className="flex flex-wrap items-center gap-3">
-                      <span className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setDraft(t.id, { pct: Math.max(-99, d.pct - 1) })}
-                          className="flex h-8 w-8 items-center justify-center rounded-full border border-line bg-surface text-base font-bold text-ink transition-colors hover:border-primary hover:text-primary"
-                          title="Giảm 1%"
-                        >
-                          −
-                        </button>
-                        <input
-                          type="number"
-                          value={d.pct}
-                          onChange={(e) => setDraft(t.id, { pct: Number(e.target.value) || 0 })}
-                          className="cb-input-pill w-20 px-2 py-1.5 text-center text-base font-bold tabular-nums [-moz-appearance:textfield] [appearance:textfield] [&::-webkit-outer-spin-button]:m-0 [&::-webkit-outer-spin-button]:[-webkit-appearance:none] [&::-webkit-inner-spin-button]:m-0 [&::-webkit-inner-spin-button]:[-webkit-appearance:none]"
-                          aria-label="% cộng thêm"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setDraft(t.id, { pct: d.pct + 1 })}
-                          className="flex h-8 w-8 items-center justify-center rounded-full border border-line bg-surface text-base font-bold text-ink transition-colors hover:border-primary hover:text-primary"
-                          title="Tăng 1%"
-                        >
-                          +
-                        </button>
-                        <span className="text-sm font-bold text-ink">%</span>
-                      </span>
-                      <span className="flex flex-wrap gap-1.5">
-                        {QUICK_PCTS.map((q) => (
-                          <button
-                            key={q}
-                            type="button"
-                            onClick={() => setDraft(t.id, { pct: q })}
-                            className={`rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${d.pct === q ? "bg-primary text-white" : "border border-line bg-surface text-ink hover:border-primary hover:text-primary"}`}
-                          >
-                            {q > 0 ? `+${q}%` : `${q}%`}
-                          </button>
-                        ))}
-                      </span>
-                      <span className="ml-auto text-sm text-[var(--cb-muted)]">
-                        {fmt(base)} {d.pct > 0 ? "+" : ""}{d.pct}% = <b className="text-base text-ink tabular-nums">{fmt(price)}</b>
-                      </span>
-                    </div>
-                    <p className="mt-2 text-xs text-[var(--cb-muted)]">% ≤ −100% sẽ làm giá bằng 0 hoặc âm nên không cho lưu. Giá sửa tay (nhập riêng từng ngày ở Lịch giá) luôn thắng % này.</p>
-                  </div>
-                )}
-                {d.mode === "inherit" && (
-                  <p key={`inh-${t.id}`} className="page-enter mt-3 rounded-xl border border-line bg-primary-soft px-4 py-2.5 text-sm text-ink">
-                    Đang kế thừa giá gốc — giá {chName} ngày {fmtShort(viewDate)} là <b className="tabular-nums">{fmt(base)}</b>. Muốn cộng thêm thì chuyển sang “Theo %”.
-                  </p>
-                )}
-
-                {/* Bang gia theo tung giai doan gia goc */}
-                <table className="mt-4 w-full text-sm text-ink">
-                  <thead>
-                    <tr className="text-left text-xs text-[var(--cb-muted)]">
-                      <th className="py-2 font-semibold">Giai đoạn giá gốc</th>
-                      <th className="py-2 text-right font-semibold">Giá gốc</th>
-                      <th className="py-2 text-right font-semibold">Giá {chName}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {list.length === 0 && (
-                      <tr className="border-t border-[var(--nui-bg)]">
-                        <td colSpan={3} className="py-3 text-[var(--cb-muted)]">Chưa có giai đoạn giá gốc — thêm giai đoạn ở trang Giá gốc (Base Rate) trước.</td>
-                      </tr>
-                    )}
-                    {list.map((pd) => (
-                      <tr key={pd.id} className="border-t border-[var(--nui-bg)]">
-                        <td className="py-2.5 tabular-nums">{fmtShort(pd.from)} – {fmtShort(pd.to)}</td>
-                        <td className="py-2.5 text-right tabular-nums">{fmt(pd.price)}</td>
-                        <td className="py-2.5 text-right font-semibold tabular-nums">{fmt(channelPrice(pd.price, d.mode, d.pct))}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+          <div key={`${activeType.id}-${channel}`} className="page-enter mt-4 overflow-hidden rounded-xl border border-line bg-surface shadow-card">
+            <div className="flex flex-wrap items-baseline gap-2 border-b border-[var(--nui-bg)] bg-primary-soft px-4 py-3">
+              <span className="text-[15px] font-bold text-ink">{activeType.name}</span>
+              {activeType.code ? <span className="text-xs font-medium text-[var(--cb-muted)]">{activeType.code}</span> : null}
+              {activeChanged && <span className="rounded-full bg-primary-soft px-2 py-0.5 text-xs font-semibold text-primary">đã đổi</span>}
+              <span className="ml-auto text-sm text-[var(--cb-muted)]">
+                Giá gốc ngày {fmtShort(viewDate)}: <b className="text-ink tabular-nums">{fmt(activeBase)}</b>
+                <span className="mx-2 text-[var(--cb-muted)]">→</span>
+                Giá {chName}:
+                <b key={`${activeType.id}-${activeDraft.mode}-${activeDraft.pct}-${activeBase}`} className="page-enter ml-1 inline-block text-ink tabular-nums">{fmt(activePrice)}</b>
+              </span>
             </div>
-          );
-        })}
-      </div>
+            <div className="px-4 py-4">
+              {/* Chon cach tinh */}
+              <div className="flex flex-wrap gap-2" role="group" aria-label="Cách tính giá">
+                <button
+                  type="button"
+                  onClick={() => setDraft(activeType.id, { mode: "inherit" })}
+                  className={`flex-1 min-w-44 rounded-xl border px-4 py-3 text-left transition-colors ${activeDraft.mode === "inherit" ? "border-primary bg-primary-soft shadow-card" : "border-line bg-surface hover:border-primary"}`}
+                >
+                  <span className="block text-sm font-bold text-ink">Kế thừa giá gốc</span>
+                  <span className="mt-0.5 block text-xs text-[var(--cb-muted)]">Giá {chName} = giá gốc, không cộng thêm gì.</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDraft(activeType.id, { mode: "pct" })}
+                  className={`flex-1 min-w-44 rounded-xl border px-4 py-3 text-left transition-colors ${activeDraft.mode === "pct" ? "border-primary bg-primary-soft shadow-card" : "border-line bg-surface hover:border-primary"}`}
+                >
+                  <span className="block text-sm font-bold text-ink">Theo % từ giá gốc</span>
+                  <span className="mt-0.5 block text-xs text-[var(--cb-muted)]">Giá {chName} = giá gốc + %. % âm là giảm giá.</span>
+                </button>
+              </div>
+
+              {/* Nhap % — chi hien khi chon "Theo %" */}
+              {activeDraft.mode === "pct" && (
+                <div key={`pct-${activeType.id}`} className="page-enter mt-4 rounded-xl border border-line bg-surface px-4 py-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setDraft(activeType.id, { pct: Math.max(-99, activeDraft.pct - 1) })}
+                        className="flex h-8 w-8 items-center justify-center rounded-full border border-line bg-surface text-activeBase font-bold text-ink transition-colors hover:border-primary hover:text-primary"
+                        title="Giảm 1%"
+                      >
+                        −
+                      </button>
+                      <input
+                        type="number"
+                        value={activeDraft.pct}
+                        onChange={(e) => setDraft(activeType.id, { pct: Number(e.target.value) || 0 })}
+                        className="cb-input-pill w-20 px-2 py-1.5 text-center text-activeBase font-bold tabular-nums [-moz-appearance:textfield] [appearance:textfield] [&::-webkit-outer-spin-button]:m-0 [&::-webkit-outer-spin-button]:[-webkit-appearance:none] [&::-webkit-inner-spin-button]:m-0 [&::-webkit-inner-spin-button]:[-webkit-appearance:none]"
+                        aria-label="% cộng thêm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setDraft(activeType.id, { pct: activeDraft.pct + 1 })}
+                        className="flex h-8 w-8 items-center justify-center rounded-full border border-line bg-surface text-activeBase font-bold text-ink transition-colors hover:border-primary hover:text-primary"
+                        title="Tăng 1%"
+                      >
+                        +
+                      </button>
+                      <span className="text-sm font-bold text-ink">%</span>
+                    </span>
+                    <span className="flex flex-wrap gap-1.5">
+                      {QUICK_PCTS.map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          onClick={() => setDraft(activeType.id, { pct: q })}
+                          className={`rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${activeDraft.pct === q ? "bg-primary text-white" : "border border-line bg-surface text-ink hover:border-primary hover:text-primary"}`}
+                        >
+                          {q > 0 ? `+${q}%` : `${q}%`}
+                        </button>
+                      ))}
+                    </span>
+                    <span className="ml-auto text-sm text-[var(--cb-muted)]">
+                      {fmt(activeBase)} {activeDraft.pct > 0 ? "+" : ""}{activeDraft.pct}% = <b className="text-activeBase text-ink tabular-nums">{fmt(activePrice)}</b>
+                    </span>
+                  </div>
+                  <p className="mt-2 text-xs text-[var(--cb-muted)]">% ≤ −100% sẽ làm giá bằng 0 hoặc âm nên không cho lưu. Giá sửa tay (nhập riêng từng ngày ở Lịch giá) luôn thắng % này.</p>
+                </div>
+              )}
+              {activeDraft.mode === "inherit" && (
+                <p key={`inh-${activeType.id}`} className="page-enter mt-3 rounded-xl border border-line bg-primary-soft px-4 py-2.5 text-sm text-ink">
+                  Đang kế thừa giá gốc — giá {chName} ngày {fmtShort(viewDate)} là <b className="tabular-nums">{fmt(activeBase)}</b>. Muốn cộng thêm thì chuyển sang “Theo %”.
+                </p>
+              )}
+
+              {/* Bang gia theo tung giai doan gia goc */}
+              <table className="mt-4 w-full text-sm text-ink">
+                <thead>
+                  <tr className="text-left text-xs text-[var(--cb-muted)]">
+                    <th className="py-2 font-semibold">Giai đoạn giá gốc</th>
+                    <th className="py-2 text-right font-semibold">Giá gốc</th>
+                    <th className="py-2 text-right font-semibold">Giá {chName}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeList.length === 0 && (
+                    <tr className="border-t border-[var(--nui-bg)]">
+                      <td colSpan={3} className="py-3 text-[var(--cb-muted)]">Chưa có giai đoạn giá gốc — thêm giai đoạn ở trang Giá gốc (Base Rate) trước.</td>
+                    </tr>
+                  )}
+                  {activeList.map((pd) => (
+                    <tr key={pd.id} className="border-t border-[var(--nui-bg)]">
+                      <td className="py-2.5 tabular-nums">{fmtShort(pd.from)} – {fmtShort(pd.to)}</td>
+                      <td className="py-2.5 text-right tabular-nums">{fmt(pd.price)}</td>
+                      <td className="py-2.5 text-right font-semibold tabular-nums">{fmt(channelPrice(pd.price, activeDraft.mode, activeDraft.pct))}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      ) : null}
 
       <p className="mt-4 text-xs text-[var(--cb-muted)]">
         Thay đổi chỉ lưu khi bấm <b>Xác nhận</b>. Đổi cách tính ở đây đổi cho đúng loại phòng đó ở đúng kênh đang chọn — các loại phòng và kênh khác không bị ảnh hưởng. Ngày ngoài giai đoạn giá gốc thì giá gốc là 0 nên giá kênh cũng là 0. Giá sửa tay từng ngày (ở Lịch giá) luôn thắng cách tính này.

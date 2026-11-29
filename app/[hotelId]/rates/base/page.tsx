@@ -1,9 +1,13 @@
 "use client";
-// BASERATE1 — app/[hotelId]/rates/base/page.tsx (Gia goc / Base Rate)
+// BASERATE6 — app/[hotelId]/rates/base/page.tsx (Gia goc / Base Rate)
 // Trang rieng quan ly gia goc theo tung loai phong va tung giai doan.
 // Ngay nao khong nam trong giai doan nao thi gia mac dinh la 0.
 // Lich gia lay gia tu day de hien thi; Lich gia chi ghi de khoang
 // ngay (luu vao rate_prices), khong sua duoc base rate o do.
+// BASERATE6: cac loai phong hien theo tab (1 tab 1 loai phong),
+// thay cho cac the xep chong; doi tab khong mat thay doi chua luu.
+// BASERATE7: tab cach nhau 10px, nhieu loai phong thi keo ngang duoc.
+// BASERATE8: the loai phong co hieu ung mo dan + truot nhe khi doi tab.
 
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "@/lib/supabase";
@@ -70,6 +74,8 @@ export default function BaseRatePage() {
   const [editFrom, setEditFrom] = useState("");
   const [editTo, setEditTo] = useState("");
   const [editPrice, setEditPrice] = useState("");
+  // Tab theo loai phong: rong = loai phong dau tien trong danh sach.
+  const [tabType, setTabType] = useState("");
 
   const dirty = useMemo(
     () => JSON.stringify(periods) !== JSON.stringify(saved) || deletedIds.length > 0,
@@ -326,6 +332,14 @@ export default function BaseRatePage() {
     showToast(toast);
   }
 
+  // Loai phong cua tab dang chon; doi tab khong lam mat thay doi
+  // chua luu vi periods/editId/addFor deu o cap trang, khong theo tab.
+  const activeType = types.find((x) => x.id === tabType) ?? types[0] ?? null;
+  const activeList = activeType ? periods.filter((p) => p.roomTypeId === activeType.id).sort(byPeriod) : [];
+  const activeToday = activeType ? priceOn(periods, activeType.id, viewDate) : 0;
+  const activePeriod = activeList.find((p) => p.from <= viewDate && viewDate <= p.to);
+  const activeEditing = editId ? activeList.find((p) => p.id === editId) ?? null : null;
+
   if (loading) {
     return (
       <div>
@@ -382,23 +396,35 @@ export default function BaseRatePage() {
         <DatePicker value={viewDate} onChange={(v) => setViewDate(v || todayStr())} />
       </div>
 
-      <div className="mt-4 space-y-4">
-        {types.length === 0 && (
-          <div className="rounded-xl border border-line bg-surface p-5 text-sm text-[var(--cb-muted)]">
-            Chưa có loại phòng nào. Tạo loại phòng ở mục Thiết lập khách sạn → Loại phòng trước.
+      {types.length === 0 ? (
+        <div className="mt-4 rounded-xl border border-line bg-surface p-5 text-sm text-[var(--cb-muted)]">
+          Chưa có loại phòng nào. Tạo loại phòng ở mục Thiết lập khách sạn → Loại phòng trước.
+        </div>
+      ) : activeType ? (
+        <>
+          {/* Tab keo ngang duoc: it loai phong thi tab gian deu, nhieu loai phong thi truot ngang (gap 10px). */}
+          <div className="mt-4 flex gap-2.5 overflow-x-auto rounded-lg bg-[var(--nui-bg)] p-1" role="tablist" aria-label="Loại phòng">
+            {types.map((t) => {
+              const sel = t.id === activeType.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={sel}
+                  onClick={() => setTabType(t.id)}
+                  className={`flex-1 shrink-0 whitespace-nowrap rounded-md px-2 py-2 text-sm font-medium ${sel ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
+                >
+                  {t.name}
+                </button>
+              );
+            })}
           </div>
-        )}
-        {types.map((t) => {
-          const list = periods.filter((p) => p.roomTypeId === t.id).sort(byPeriod);
-          const today = priceOn(periods, t.id, viewDate);
-          const active = list.find((p) => p.from <= viewDate && viewDate <= p.to);
-          const editing = editId ? list.find((p) => p.id === editId) ?? null : null;
-          return (
-            <div key={t.id} className="overflow-hidden rounded-xl border border-line bg-surface shadow-card">
+          <div key={activeType.id} className="page-enter mt-4 overflow-hidden rounded-xl border border-line bg-surface shadow-card">
               <div className="border-b border-[var(--nui-bg)] bg-primary-soft px-4 py-3">
-                <span className="text-[15px] font-bold text-ink">{t.name}</span>
-                {t.code ? <span className="ml-2 text-xs font-medium text-[var(--cb-muted)]">{t.code}</span> : null}
-                <span className="ml-2 text-sm text-[var(--cb-muted)]">Ngày đang xem: <b className="text-ink">{fmt(today)}</b></span>
+                <span className="text-[15px] font-bold text-ink">{activeType.name}</span>
+                {activeType.code ? <span className="ml-2 text-xs font-medium text-[var(--cb-muted)]">{activeType.code}</span> : null}
+                <span className="ml-2 text-sm text-[var(--cb-muted)]">Ngày đang xem: <b className="text-ink">{fmt(activeToday)}</b></span>
               </div>
               <table className="w-full text-sm text-ink">
                 <thead>
@@ -409,16 +435,16 @@ export default function BaseRatePage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {list.length === 0 && (
+                  {activeList.length === 0 && (
                     <tr className="border-t border-[var(--nui-bg)]">
                       <td colSpan={3} className="px-4 py-3 text-[var(--cb-muted)]">Chưa có giai đoạn — giá là 0 cho đến khi thêm giai đoạn.</td>
                     </tr>
                   )}
-                  {list.map((p) => (
+                  {activeList.map((p) => (
                     <tr key={p.id} className="border-t border-[var(--nui-bg)]">
                       <td className="px-4 py-2.5">
                         {fmtDate(p.from)} – {fmtDate(p.to)}
-                        {active?.id === p.id && (
+                        {activePeriod?.id === p.id && (
                           <span className="ml-2 rounded-full bg-success-soft px-2 py-0.5 text-xs font-semibold text-success">đang áp dụng</span>
                         )}
                       </td>
@@ -433,7 +459,7 @@ export default function BaseRatePage() {
                   ))}
                 </tbody>
               </table>
-              {editing ? (
+              {activeEditing ? (
                 <div className="flex flex-wrap items-center gap-2 border-t border-[var(--nui-bg)] bg-primary-soft/50 px-4 py-3 text-sm text-ink">
                   <span className="font-semibold">Sửa giai đoạn</span>
                   <label className="font-medium">Từ</label>
@@ -450,11 +476,11 @@ export default function BaseRatePage() {
                     className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
                   />
                   <span className="text-[var(--cb-muted)]">VND</span>
-                  <button onClick={() => submitEdit(t.id)} className="cb-btn-primary px-4 py-1.5 text-sm">Lưu</button>
+                  <button onClick={() => submitEdit(activeType.id)} className="cb-btn-primary px-4 py-1.5 text-sm">Lưu</button>
                   <button onClick={() => { setEditId(null); setErr(""); }} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
                   <span className="w-full text-xs text-[var(--cb-muted)]">Lưu vào danh sách tạm — bấm Xác nhận ở trên để lưu vào cơ sở dữ liệu.</span>
                 </div>
-              ) : addFor === t.id ? (
+              ) : addFor === activeType.id ? (
                 <div className="flex flex-wrap items-center gap-2 border-t border-[var(--nui-bg)] bg-primary-soft/50 px-4 py-3 text-sm text-ink">
                   <label className="font-medium">Từ</label>
                   <DatePicker value={addFrom} onChange={setAddFrom} />
@@ -470,18 +496,17 @@ export default function BaseRatePage() {
                     className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
                   />
                   <span className="text-[var(--cb-muted)]">VND</span>
-                  <button onClick={() => submitAdd(t.id)} className="cb-btn-primary px-4 py-1.5 text-sm">Thêm</button>
+                  <button onClick={() => submitAdd(activeType.id)} className="cb-btn-primary px-4 py-1.5 text-sm">Thêm</button>
                   <button onClick={() => { setAddFor(null); setErr(""); }} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
                 </div>
               ) : (
                 <div className="border-t border-[var(--nui-bg)] px-4 py-3">
-                  <button onClick={() => openAdd(t.id)} className="cb-btn-ghost px-3 py-1.5 text-sm font-semibold">+ Thêm giai đoạn</button>
+                  <button onClick={() => openAdd(activeType.id)} className="cb-btn-ghost px-3 py-1.5 text-sm font-semibold">+ Thêm giai đoạn</button>
                 </div>
               )}
-            </div>
-          );
-        })}
-      </div>
+          </div>
+        </>
+      ) : null}
 
       <p className="mt-4 text-xs text-[var(--cb-muted)]">
         Thay đổi (thêm/sửa/xoá giai đoạn) chỉ lưu khi bấm <b>Xác nhận</b>. Lịch giá vẫn sửa được theo kiểu ghi đè khoảng ngày (giá sửa tay), nhưng không sửa được base rate ở đó — muốn đổi base rate thì sửa ở trang này.

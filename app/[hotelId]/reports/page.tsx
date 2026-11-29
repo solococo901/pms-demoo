@@ -1,13 +1,16 @@
 "use client";
-// REPORTS4 — app/[hotelId]/reports/page.tsx (Bao cao, gon lai)
+// REPORTS6 — app/[hotelId]/reports/page.tsx (Bao cao, gon lai)
+// REPORTS6: sua 2 loi gach do STATUS_LABELS[r.status] (status doc tu DB la chuoi thuong, khong phai kieu ReservationStatus) + sua dau xuong dong CSV (truc day ghi chu "\n" vao file).
+// REPORTS5: them Bao cao quan ly (den/di/huy/khong den/con no), danh sach khach den-di trong ngay (in + CSV), xuat CSV doanh thu theo ngay.
 // Loc ngay dung DateRangePicker cua app (hien dd/MM/yyyy) + cac nut chon nhanh: Hom nay, Hom qua, 7/30 ngay qua, Thang nay, Tat ca.
 
 import { useEffect, useMemo, useState } from "react";
-import { CHANNELS } from "@/lib/mock-data";
+import { CHANNELS, getChannelName, type ReservationStatus } from "@/lib/mock-data";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { useParams } from "next/navigation";
-import { DateRangePicker } from "@/components/DatePicker";
+import { DatePicker, DateRangePicker } from "@/components/DatePicker";
+import { STATUS_LABELS } from "@/components/ReservationBar";
 
 
 // Commission % per channel — mirrors the Channels page.
@@ -44,6 +47,8 @@ const localToday = () => {
 
 type DbReservation = {
   id: string;
+  guest_name: string;
+  guest_phone: string;
   channel_code: string;
   check_in: string;
   check_out: string;
@@ -58,6 +63,8 @@ export default function ReportsPage() {
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
   const [reservations, setReservations] = useState<DbReservation[] | null>(null);
   const [roomsByReservation, setRoomsByReservation] = useState<Record<string, number>>({});
+  const [roomsListByReservation, setRoomsListByReservation] = useState<Record<string, string[]>>({});
+  const [opsDate, setOpsDate] = useState(() => localToday());
   const [roomCount, setRoomCount] = useState(0);
   const [error, setError] = useState("");
   const [from, setFrom] = useState("");
@@ -66,7 +73,7 @@ export default function ReportsPage() {
   useEffect(() => {
     (async () => {
       const [res, rr, rooms] = await Promise.all([
-        supabase.from("reservations").select("id, channel_code, check_in, check_out, total_amount, paid_amount, status").eq("hotel_id", HOTEL_ID),
+        supabase.from("reservations").select("id, guest_name, guest_phone, channel_code, check_in, check_out, total_amount, paid_amount, status").eq("hotel_id", HOTEL_ID),
         supabase.from("reservation_rooms").select("reservation_id, room_number"),
         supabase.from("rooms").select("id").eq("hotel_id", HOTEL_ID),
       ]);
@@ -75,8 +82,13 @@ export default function ReportsPage() {
         return;
       }
       const counts: Record<string, number> = {};
-      for (const row of rr.data ?? []) counts[row.reservation_id] = (counts[row.reservation_id] ?? 0) + 1;
+      const lists: Record<string, string[]> = {};
+      for (const row of rr.data ?? []) {
+        counts[row.reservation_id] = (counts[row.reservation_id] ?? 0) + 1;
+        (lists[row.reservation_id] ??= []).push(row.room_number);
+      }
       setRoomsByReservation(counts);
+      setRoomsListByReservation(lists);
       setRoomCount(rooms.data?.length ?? 0);
       const list = (res.data ?? []) as DbReservation[];
       setReservations(list);
@@ -210,6 +222,59 @@ export default function ReportsPage() {
   );
   const dayAvgOcc = byDay.length > 0 && roomCount > 0 ? (dayTotal.roomNights / (byDay.length * roomCount)) * 100 : 0;
 
+  // Bao cao quan ly: so lieu van hanh trong khoang ngay da chon (don huy /
+  // khong den tinh tren TOAN BO don, khong chi don hop le).
+  const mgr = useMemo(() => {
+    const all = reservations ?? [];
+    const inRange = (r: DbReservation) => r.check_in < rangeTo && rangeFrom < r.check_out;
+    return {
+      arrivals: rangeValid.filter((r) => r.check_in >= rangeFrom && r.check_in < rangeTo).length,
+      departures: rangeValid.filter((r) => r.check_out > rangeFrom && r.check_out <= rangeTo).length,
+      inHouse: rangeValid.length,
+      cancelled: all.filter((r) => r.status === "cancelled" && inRange(r)).length,
+      noShow: all.filter((r) => r.status === "no_show" && inRange(r)).length,
+      occupancy: dayAvgOcc,
+      outstanding: rangeValid.reduce((a, r) => a + Math.max(r.total_amount - r.paid_amount, 0), 0),
+      net: chTotal.net,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reservations, rangeValid, rangeFrom, rangeTo, dayAvgOcc, chTotal.net]);
+
+  // Khach den / di trong 1 ngay (mac dinh hom nay) — de in va xuat CSV.
+  const arrivalsToday = valid.filter((r) => r.check_in === opsDate);
+  const departuresToday = valid.filter((r) => r.check_out === opsDate);
+  const roomsOf = (r: DbReservation) => (roomsListByReservation[r.id] ?? []).join(", ") || "chưa xếp phòng";
+  const balanceOf = (r: DbReservation) => Math.max(r.total_amount - r.paid_amount, 0);
+  // Nhan trang thai tieng Viet: status doc tu DB la chuoi thuong nen phai ep
+  // ve kieu ReservationStatus truoc khi tra trong bang STATUS_LABELS.
+  const statusLabel = (s: string) => STATUS_LABELS[s as ReservationStatus] ?? s;
+
+  const downloadCsv = (filename: string, header: string, lines: string[]) => {
+    const blob = new Blob(["\ufeff" + [header, ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+  const exportDayCsv = () => {
+    downloadCsv(
+      `doanh-thu-theo-ngay-${rangeFrom}-den-${rangeTo}.csv`,
+      "Ngày,Phòng bán được,Tổng phòng,Công suất %,Doanh thu đêm",
+      byDay.map((d) => `${d.date},${d.roomNights},${roomCount},${d.occupancy.toLocaleString("vi-VN", { maximumFractionDigits: 1 })},${d.revenue}`)
+    );
+  };
+  const exportOpsCsv = () => {
+    const row = (kind: string, r: DbReservation) =>
+      [kind, `"${r.guest_name}"`, `"${roomsOf(r)}"`, r.check_in, r.check_out, getChannelName(r.channel_code), statusLabel(r.status), r.total_amount, r.paid_amount, balanceOf(r)].join(",");
+    downloadCsv(
+      `khach-den-di-${opsDate}.csv`,
+      "Loại,Khách,Phòng,Nhận phòng,Trả phòng,Kênh,Trạng thái,Tổng tiền,Đã thu,Còn nợ",
+      [...arrivalsToday.map((r) => row("Đến", r)), ...departuresToday.map((r) => row("Đi", r))]
+    );
+  };
+
   const cardCls = "cb-card p-4";
   const thCls = "px-3 py-3 text-left text-xs font-semibold text-muted";
   const tdCls = "px-3 py-3";
@@ -277,6 +342,22 @@ export default function ReportsPage() {
         </div>
       </div>
 
+      {/* Bao cao quan ly */}
+      <div className="cb-card mt-4 p-4">
+        <h2 className="font-bold text-ink">Báo cáo quản lý</h2>
+        <p className="mt-0.5 text-xs text-muted">Số liệu vận hành trong khoảng ngày đã chọn ({fmtDate(rangeFrom)} – {fmtDate(rangeTo)}).</p>
+        <div className="mt-3 grid grid-cols-2 gap-x-6 gap-y-2 text-sm sm:grid-cols-4">
+          <div className="flex justify-between gap-2"><span className="text-muted">Khách đến</span><b>{mgr.arrivals}</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Khách đi</span><b>{mgr.departures}</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Đơn đang hoạt động</span><b>{mgr.inHouse}</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Công suất trung bình</span><b>{mgr.occupancy.toLocaleString("vi-VN", { maximumFractionDigits: 1 })}%</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Đơn đã huỷ</span><b>{mgr.cancelled}</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Khách không đến</span><b>{mgr.noShow}</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Tiền chưa thu</span><b>{fmt(mgr.outstanding)}₫</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Thực nhận sau hoa hồng</span><b>{fmt(mgr.net)}₫</b></div>
+        </div>
+      </div>
+
       {/* by channel */}
       <div className="cb-card mt-4 p-4">
         <h2 className="font-bold text-ink">Doanh thu theo kênh bán</h2>
@@ -336,11 +417,14 @@ export default function ReportsPage() {
       <div className="cb-card mt-4 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="font-bold text-ink">Doanh thu theo ngày</h2>
-          {byDay.length > 0 && (
-            <span className="text-sm text-muted">
-              Tổng {dayTotal.roomNights} đêm · {dayAvgOcc.toLocaleString("vi-VN", { maximumFractionDigits: 1 })}% · {fmt(dayTotal.revenue)}₫
-            </span>
-          )}
+          <div className="flex items-center gap-3">
+            {byDay.length > 0 && (
+              <span className="text-sm text-muted">
+                Tổng {dayTotal.roomNights} đêm · {dayAvgOcc.toLocaleString("vi-VN", { maximumFractionDigits: 1 })}% · {fmt(dayTotal.revenue)}₫
+              </span>
+            )}
+            <button type="button" onClick={exportDayCsv} disabled={byDay.length === 0} className="cb-btn-ghost px-3 py-1.5 text-sm disabled:opacity-40">Xuất CSV</button>
+          </div>
         </div>
         {byDay.length === 0 ? (
           <p className="mt-2 text-sm text-muted">Chưa có đêm nào trong khoảng ngày này.</p>
@@ -376,6 +460,58 @@ export default function ReportsPage() {
           </div>
         )}
       </div>
+
+      {/* Khach den / di trong ngay — in + CSV */}
+      <div className="cb-card mt-4 p-4" id="print-ops">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-bold text-ink">Khách đến / đi ngày {fmtDate(opsDate)}</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <DatePicker value={opsDate} onChange={setOpsDate} />
+            <button type="button" onClick={() => window.print()} className="cb-btn-ghost px-3 py-1.5 text-sm">In danh sách</button>
+            <button type="button" onClick={exportOpsCsv} disabled={arrivalsToday.length + departuresToday.length === 0} className="cb-btn-ghost px-3 py-1.5 text-sm disabled:opacity-40">Xuất CSV</button>
+          </div>
+        </div>
+        {arrivalsToday.length + departuresToday.length === 0 ? (
+          <p className="mt-2 text-sm text-muted">Không có khách đến hay đi trong ngày này.</p>
+        ) : (
+          <div className="mt-2 overflow-x-auto">
+            <table className="w-full min-w-[760px] text-sm text-ink">
+              <thead className="bg-primary-soft">
+                <tr>
+                  <th className={thCls}>Loại</th>
+                  <th className={thCls}>Khách</th>
+                  <th className={thCls}>Phòng</th>
+                  <th className={thCls}>Lưu trú</th>
+                  <th className={thCls}>Kênh</th>
+                  <th className={thCls}>Trạng thái</th>
+                  <th className={thCls}>Tổng tiền</th>
+                  <th className={thCls}>Đã thu</th>
+                  <th className={thCls}>Còn nợ</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[
+                  ...arrivalsToday.map((r) => ({ kind: "Đến", r })),
+                  ...departuresToday.map((r) => ({ kind: "Đi", r })),
+                ].map(({ kind, r }) => (
+                  <tr key={`${kind}-${r.id}`} className="border-t border-[var(--nui-bg)]">
+                    <td className={tdCls}><span className={`inline-block rounded-full px-2 py-0.5 text-xs font-semibold ${kind === "Đến" ? "bg-primary-soft text-primary" : "bg-warning-soft text-warning"}`}>{kind}</span></td>
+                    <td className={`${tdCls} font-medium`}>{r.guest_name}</td>
+                    <td className={tdCls}>{roomsOf(r)}</td>
+                    <td className={tdCls}>{fmtDate(r.check_in)} – {fmtDate(r.check_out)}</td>
+                    <td className={tdCls}>{getChannelName(r.channel_code)}</td>
+                    <td className={tdCls}>{statusLabel(r.status)}</td>
+                    <td className={tdCls}>{fmt(r.total_amount)}₫</td>
+                    <td className={tdCls}>{fmt(r.paid_amount)}₫</td>
+                    <td className={`${tdCls} ${balanceOf(r) > 0 ? "font-semibold text-danger" : ""}`}>{balanceOf(r) > 0 ? `${fmt(balanceOf(r))}₫` : "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+      <style>{`@media print { body * { visibility: hidden !important; } #print-ops, #print-ops * { visibility: visible !important; } #print-ops { position: absolute; left: 0; top: 0; width: 100%; } }`}</style>
     </div>
   );
 }

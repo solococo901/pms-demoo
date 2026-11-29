@@ -193,6 +193,21 @@ button:active:not(:disabled) {
   transform: scale(0.96);
   filter: brightness(0.94);
 }
+/* Quy tac bat buoc tu 2026-11-28: moi nut / phan tu bam duoc tren PMS
+   deu phai co hieu ung khi RE CHUOT (hover), de nguoi dung biet no
+   bam duoc truoc khi bam. Lop chung nay la luoi an toan: phan tu nao
+   chua co hover rieng thi tu toi xuong nhe. Nut cb-btn giu nguyen mau
+   hover thiet ke san nen khong ap them. */
+button:not(.cb-btn-primary):not(.cb-btn-ghost):hover:not(:disabled),
+[role="button"]:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+a {
+  transition: filter 0.12s ease;
+}
+a:hover {
+  filter: brightness(0.9);
+}
 /* Di bang ban phim (Tab) phai thay ro o nao dang chon. */
 button:focus-visible, select:focus-visible, input:focus-visible {
   outline: 2px solid var(--nui-primary);

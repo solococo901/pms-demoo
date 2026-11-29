@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import ConfirmDialog from "@/components/ConfirmDialog";
 import { IconBan, IconCheckCircle, IconEdit, IconPlus, IconTrash, IconUser } from "@/components/icons";
 
 const inputCls =
@@ -90,6 +91,11 @@ export default function UsersPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
+// Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
+  const [confirmReq, setConfirmReq] = useState<{ message: string; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
+  function askConfirm(message: string, confirmLabel = "Xác nhận") {
+    return new Promise<boolean>((resolve) => setConfirmReq({ message, confirmLabel, resolve }));
+  }
   const [userQuery, setUserQuery] = useState("");
   const [roleFilter, setRoleFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -199,7 +205,7 @@ export default function UsersPage() {
   }
 
   async function patchUser(userId: string, body: Record<string, unknown>, confirmText?: string) {
-    if (confirmText && !confirm(confirmText)) return;
+    if (confirmText && !(await askConfirm(confirmText))) return;
     setError("");
     setBusy(userId + JSON.stringify(body.action));
     try {
@@ -213,7 +219,7 @@ export default function UsersPage() {
   }
 
   async function deleteUser(u: UserRow) {
-    if (!confirm(`Xóa hẳn tài khoản ${u.email} (${u.displayName || "chưa đặt tên"})? Người này sẽ không đăng nhập được nữa và hành động này không hoàn tác được.`)) return;
+    if (!(await askConfirm(`Xóa hẳn tài khoản ${u.email} (${u.displayName || "chưa đặt tên"})? Người này sẽ không đăng nhập được nữa và hành động này không hoàn tác được.`, "Xoá tài khoản"))) return;
     setError("");
     setBusy("del-" + u.userId);
     try {
@@ -723,6 +729,14 @@ export default function UsersPage() {
             sẽ đổi theo bảng mới.
           </div>
         </div>
+      )}
+      {confirmReq && (
+        <ConfirmDialog
+          message={confirmReq.message}
+          confirmLabel={confirmReq.confirmLabel}
+          onConfirm={() => { const r = confirmReq.resolve; setConfirmReq(null); r(true); }}
+          onCancel={() => { const r = confirmReq.resolve; setConfirmReq(null); r(false); }}
+        />
       )}
     </div>
   );
