@@ -9,7 +9,6 @@ import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import {
   getChannelName,
-  getRoomTypeName,
   type Reservation,
 } from "@/lib/mock-data";
 import { STATUS_LABELS } from "./ReservationBar";
@@ -40,6 +39,7 @@ const HEADER_STYLES: Record<Reservation["status"], string> = {
 
 export default function BookingPopup({
   reservation: r,
+  roomTypeName,
   currency,
   hotelId,
   accountId,
@@ -49,6 +49,7 @@ export default function BookingPopup({
   onEnterAssignMode,
 }: {
   reservation: Reservation;
+  roomTypeName?: string;
   currency: string;
   hotelId: string;
   accountId: string;
@@ -193,7 +194,7 @@ export default function BookingPopup({
                 <InfoRow label="Số điện thoại" value={r.guestPhone || "—"} />
                 <InfoRow label="Ngày đến → đi" value={`${fmtDate(r.checkIn)} → ${fmtDate(r.checkOut)}`} />
                 <InfoRow label="Phòng" value={r.roomNumbers.length ? r.roomNumbers.join(", ") : "Chưa gán"} />
-                <InfoRow label="Loại phòng" value={getRoomTypeName(r.roomTypeId)} />
+                <InfoRow label="Loại phòng" value={roomTypeName ?? r.roomTypeId} />
                 <InfoRow label="Số khách" value={String(r.guests || 1)} />
                 <InfoRow label="Thu tiền bởi" value={r.paymentCollector === "channel_collect" ? "Kênh thu hộ" : "Khách sạn tự thu"} />
                 <InfoRow label="Tổng tiền" value={money(r.totalAmount)} />

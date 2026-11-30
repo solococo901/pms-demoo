@@ -553,6 +553,9 @@ export const AMENITY_GROUPS: AmenityGroup[] = [
       { id: "nonsmoking", name: "Phòng không hút thuốc" },
       { id: "room_service", name: "Dịch vụ phòng" },
       { id: "frontdesk24", name: "Lễ tân 24 giờ" },
+      { id: "elevator", name: "Thang máy" },
+      { id: "bottled_water", name: "Nước đóng chai miễn phí" },
+      { id: "fire_safety", name: "Hệ thống PCCC" },
     ],
   },
   {
@@ -574,6 +577,7 @@ export const AMENITY_GROUPS: AmenityGroup[] = [
       { id: "tour_desk", name: "Bàn đặt tour" },
       { id: "express_checkin", name: "Nhận/trả phòng nhanh" },
       { id: "atm", name: "ATM trong khuôn viên" },
+      { id: "reception", name: "Lễ tân" },
     ],
   },
   {

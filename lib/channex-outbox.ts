@@ -120,7 +120,7 @@ export function queueChannexDates(dates: string[], hotelId: string = currentHote
   }, 1500);
 }
 
-export type DrainResult = { sent: number; pending: number; failed: number };
+export type DrainResult = { sent: number; pending: number; failed: number; channels: string[]; error?: string };
 
 // Gui tat ca muc pending (toi da 300) len Channex.
 export async function drainChannexOutbox(hotelId: string, propertyId: string): Promise<DrainResult> {
@@ -132,7 +132,7 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
     .order("created_at", { ascending: true })
     .limit(300);
   if (error) throw new Error(error.message);
-  if (!rows || rows.length === 0) return { sent: 0, pending: 0, failed: 0 };
+  if (!rows || rows.length === 0) return { sent: 0, pending: 0, failed: 0, channels: [] };
 
   const availability = rows
     .filter((r) => r.kind === "availability")
@@ -148,30 +148,111 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
   });
   const data = await res.json().catch(() => null);
 
-  if (data?.ok) {
+  // CHANFIX26: route tra ket qua rieng tung loai (ton / han che).
+  // Loai nao gui xong thi danh dau sent ngay; chi loai loi moi
+  // cong attempts — truoc day 1 loai loi thi ca lo deu bi danh
+  // that bai (gui lai vo hai nhung so lan thu tang oan).
+  // Khong co truong rieng (route cu / loi khong doc duoc) thi
+  // coi nhu ca 2 loai deu loi — giong hanh vi cu.
+  const avErr = (data?.availabilityError as string | undefined) ?? undefined;
+  const reErr = (data?.restrictionsError as string | undefined) ?? undefined;
+  const avFailed = avErr ? true : reErr ? false : !data?.ok;
+  const reFailed = reErr ? true : avErr ? false : !data?.ok;
+  const errMsg = (data?.error as string | undefined) ?? `Channex sync HTTP ${res.status}`;
+  const kindErr = (r: (typeof rows)[number]) =>
+    r.kind === "availability" ? avErr ?? errMsg : reErr ?? errMsg;
+  const sentRows = rows.filter((r) => (r.kind === "availability" ? !avFailed : !reFailed));
+  const failedRows = rows.filter((r) => (r.kind === "availability" ? avFailed : reFailed));
+
+  if (sentRows.length > 0) {
     await supabase
       .from("channex_outbox")
       .update({ status: "sent", sent_at: new Date().toISOString(), last_error: null })
-      .in("id", rows.map((r) => r.id));
-    return { sent: rows.length, pending: 0, failed: 0 };
+      .in("id", sentRows.map((r) => r.id));
   }
-
-  const errMsg = data?.error ?? `Channex sync HTTP ${res.status}`;
+  // CHANSYNC19: kenh nao vua nhan du lieu — de trang Kenh ban hien
+  // gio dong bo rieng tung kenh. Restrictions mang channex_id cua goi
+  // gia (khong phai id PMS) nen doi qua bang rate_plans; ton phong
+  // (availability) thi chung cho moi kenh nen co hang ton la tinh
+  // cho tat ca kenh da ket noi. Chi tinh cho phan DA GUI.
+  const touched = new Set<string>();
+  if (sentRows.length > 0) {
+    const { data: planRows } = await supabase
+      .from("rate_plans")
+      .select("channex_id, channel_code")
+      .eq("hotel_id", hotelId)
+      .not("channex_id", "is", null);
+    const channexToChannel = new Map<string, string>();
+    for (const p of planRows ?? []) {
+      if (p.channex_id && p.channel_code) channexToChannel.set(p.channex_id, p.channel_code);
+    }
+    for (const r of sentRows) {
+      if (r.kind !== "restrictions") continue;
+      const code = channexToChannel.get(
+        (r.payload as { rate_plan_id?: string }).rate_plan_id ?? ""
+      );
+      if (code) touched.add(code);
+    }
+    if (sentRows.some((r) => r.kind === "availability")) {
+      for (const code of channexToChannel.values()) touched.add(code);
+    }
+  }
   let failed = 0;
-  for (const r of rows) {
+  let pending = 0;
+  for (const r of failedRows) {
     const attempts = (r.attempts ?? 0) + 1;
     const giveUp = attempts >= MAX_ATTEMPTS;
     if (giveUp) failed += 1;
+    else pending += 1;
     await supabase
       .from("channex_outbox")
       .update({
         attempts,
-        last_error: errMsg,
+        last_error: kindErr(r),
         status: giveUp ? "failed" : "pending",
       })
       .eq("id", r.id);
   }
-  throw new Error(errMsg);
+  return {
+    sent: sentRows.length,
+    pending,
+    failed,
+    channels: [...touched],
+    error: failedRows.length > 0 ? errMsg : undefined,
+  };
+}
+
+// Cac kenh OTA da ket noi (co goi gia mang channex_id) cua 1 khach san.
+// Ghi dau thoi gian dong bo theo tung kenh (CHANSYNC19): ban do
+// last_sync_by_channel trong channel_connections.settings. Ghi ca
+// last_sync_at chung de du lieu cu van doc duoc.
+export async function connectedChannelCodes(hotelId: string): Promise<string[]> {
+  const { data } = await supabase
+    .from("rate_plans")
+    .select("channel_code")
+    .eq("hotel_id", hotelId)
+    .not("channex_id", "is", null);
+  return [...new Set((data ?? []).map((p) => p.channel_code).filter((c): c is string => !!c))];
+}
+
+export async function stampSyncTimes(hotelId: string, channelCodes: string[]) {
+  if (channelCodes.length === 0) return;
+  try {
+    const { data } = await supabase
+      .from("channel_connections")
+      .select("settings")
+      .eq("hotel_id", hotelId)
+      .eq("provider", "channex")
+      .maybeSingle();
+    const settings = (data?.settings ?? {}) as Record<string, unknown>;
+    const prev = (settings.last_sync_by_channel ?? {}) as Record<string, string>;
+    const now = new Date().toISOString();
+    const next = { ...prev };
+    for (const code of channelCodes) next[code] = now;
+    await patchChannelSettings(hotelId, { last_sync_at: now, last_sync_by_channel: next });
+  } catch {
+    // bo qua — chi la thong tin phu
+  }
 }
 
 export async function countPendingOutbox(hotelId: string): Promise<number> {

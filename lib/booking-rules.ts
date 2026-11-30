@@ -408,7 +408,7 @@ export function validateExtend(
 
 // ---------- chuyen trang thai ----------
 
-/** Nhan phong: don da xac nhan + da gan phong + phong khong hong. Phong chua don: canh bao. */
+/** Nhan phong: don da xac nhan + da gan phong + phong khong hong + phong da don. Phong chua don: chan. */
 export function canCheckIn(data: AvailabilityData, booking: Reservation): RuleResult {
   if (booking.status !== "confirmed")
     return fail(
@@ -418,7 +418,6 @@ export function canCheckIn(data: AvailabilityData, booking: Reservation): RuleRe
     );
   if (booking.roomNumbers.length === 0)
     return fail("Chưa gán phòng cho đơn này — gán phòng trên Lịch phòng rồi nhận phòng.");
-  const warnings: string[] = [];
   for (const n of booking.roomNumbers) {
     const room = data.rooms.find((rm) => rm.number === n);
     if (!room) continue;
@@ -427,17 +426,17 @@ export function canCheckIn(data: AvailabilityData, booking: Reservation): RuleRe
       if (blk) return fail(`Phòng ${n} đang hỏng (${blk.reason}) — đổi phòng khác rồi nhận phòng.`);
     }
     if (["dirty", "in_progress"].includes(room.housekeepingStatus))
-      warnings.push(`Phòng ${n} chưa dọn xong.`);
+      return fail(`Phòng ${n} chưa dọn xong — dọn phòng xong rồi nhận phòng.`);
   }
-  return pass(warnings);
+  return pass();
 }
 
-/** Tra phong: chi don dang o. Con no: canh bao (khong chan), de le tan quyet. */
+/** Tra phong: chi don dang o. Con no: chan — thu tien truoc khi tra phong. */
 export function canCheckOut(booking: Reservation): RuleResult {
   if (booking.status !== "in_house") return fail("Chỉ trả phòng được đơn đang ở.");
   const balance = booking.totalAmount - booking.paidAmount;
   if (balance > 0)
-    return pass([`Khách còn nợ ${balance.toLocaleString("vi-VN")}₫ — xác nhận vẫn trả phòng?`]);
+    return fail(`Khách còn nợ ${balance.toLocaleString("vi-VN")}₫ — thu tiền trước khi trả phòng.`);
   return pass();
 }
 

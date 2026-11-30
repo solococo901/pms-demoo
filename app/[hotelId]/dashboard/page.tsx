@@ -10,10 +10,7 @@ import { markRoomsDirtyAfterCheckout } from "@/lib/checkout-housekeeping";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import {
-  RESERVATIONS,
-  ROOMS,
   getChannelName,
-  getRoomTypeName,
   type Reservation,
   type Room,
 } from "@/lib/mock-data";
@@ -244,11 +241,14 @@ function DashboardPage() {
     IS_USD
       ? `$${Math.round(n).toLocaleString("en-US")}`
       : `${Math.round(n).toLocaleString("vi-VN")}₫`;
-  const [reservations, setReservations] =
-    useState<Reservation[]>(RESERVATIONS);
-  const [rooms, setRooms] = useState<Room[]>(ROOMS);
+  // Bat dau RONG — khong dung du lieu mau lam nen (lo #31: man hinh
+  // tung hien so lieu cua khach san mau MARK truoc khi tai xong).
+  const [reservations, setReservations] = useState<Reservation[]>([]);
+  const [rooms, setRooms] = useState<Room[]>([]);
   const [blocks, setBlocks] = useState<Block[]>([]);
-  const [hotelName, setHotelName] = useState("CityHouse MARK El Pino Realm");
+  const [hotelName, setHotelName] = useState("");
+  const [typeNames, setTypeNames] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(true);
   const [dbError, setDbError] = useState("");
 // Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
   const [confirmReq, setConfirmReq] = useState<{ message: string; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
@@ -292,6 +292,9 @@ function DashboardPage() {
     return m;
   }, [rooms]);
 
+  // Ten loai phong lay tu DB (khong dung ten mau); chua tai xong thi hien ma loai.
+  const typeNameOf = (tid: string) => typeNames[tid] ?? tid;
+
   // Du lieu dung chung cho bo kiem tra khi doi trang thai (Check-in /
   // Check-out): phong + don + chan phong (doi ve dung hinh dang
   // RoomBlock cua bo kiem tra). Khong can dong ban theo kenh o day.
@@ -315,15 +318,17 @@ function DashboardPage() {
   // ----- LOAD this hotel's rooms + reservations + blocks -----
   useEffect(() => {
     (async () => {
-      const [hotelRes, roomsRes, resRes, blocksRes] = await Promise.all([
+      setLoading(true);
+      const [hotelRes, roomsRes, resRes, blocksRes, typesRes] = await Promise.all([
         supabase.from("hotels").select("name").eq("id", HOTEL_ID).single(),
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
+        supabase.from("room_types").select("id, name").eq("hotel_id", HOTEL_ID),
       ]);
       const err =
-        hotelRes.error ?? roomsRes.error ?? resRes.error ?? blocksRes.error;
-      if (err) { setDbError(err.message); return; }
+        hotelRes.error ?? roomsRes.error ?? resRes.error ?? blocksRes.error ?? typesRes.error;
+      if (err) { setDbError(err.message); setLoading(false); return; }
       // reservation_rooms has no hotel_id column — fetch the room
       // assignments BY the reservation ids of this hotel instead.
       const resIds = (resRes.data ?? []).map((r) => r.id);
@@ -331,6 +336,9 @@ function DashboardPage() {
         ? await supabase.from("reservation_rooms").select("reservation_id, room_number").in("reservation_id", resIds)
         : { data: [] as { reservation_id: string; room_number: string }[] };
       if (hotelRes.data) setHotelName(hotelRes.data.name);
+      const tnames: Record<string, string> = {};
+      for (const t of typesRes.data ?? []) tnames[t.id] = t.name;
+      setTypeNames(tnames);
       setRooms((roomsRes.data ?? []).map((r) => ({
         number: r.number, roomTypeId: r.room_type_id,
         housekeepingStatus: (r.housekeeping_status ?? "clean") as Room["housekeepingStatus"],
@@ -358,6 +366,7 @@ function DashboardPage() {
         createdAt: (row.booked_at ?? "").slice(0, 10),
         note: row.note ?? undefined,
       })));
+      setLoading(false);
     })();
   }, [refreshKey]);
 
@@ -482,7 +491,7 @@ function DashboardPage() {
     if (!r) return;
     // Chay qua bo kiem tra dung chung truoc khi doi trang thai
     // (giong trang Dat phong / Lich phong): nhan phong chan khi
-    // chua gan phong hoac phong hong; tra phong canh bao khi con no.
+    // chua gan phong, phong hong hoac phong chua don; tra phong chan khi con no.
     // Chi cap nhat man hinh sau khi luu xong (khong cap nhat truoc).
     if (status === "in_house") {
       const check = canCheckIn(availData, r);
@@ -606,6 +615,8 @@ function DashboardPage() {
   const CIRC = 2 * Math.PI * 54;
   const donutDash = `${(occupancyPct / 100) * CIRC} ${CIRC}`;
 
+  if (loading) return <p className="p-6 text-sm text-muted">Đang tải dashboard...</p>;
+
   return (
     <div>
       {dbError && <p className="mb-4 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">Lỗi cơ sở dữ liệu: {dbError}</p>}
@@ -718,9 +729,9 @@ function DashboardPage() {
                     </td>
                     <td className="py-3 pr-2">
                       {r.roomNumbers.length > 0 ? (
-                        <span>{r.roomNumbers.join(", ")} – {getRoomTypeName(r.roomTypeId)}</span>
+                        <span>{r.roomNumbers.join(", ")} – {typeNameOf(r.roomTypeId)}</span>
                       ) : (
-                        <span>{getRoomTypeName(r.roomTypeId)} <span className="text-muted">(chưa xếp phòng)</span></span>
+                        <span>{typeNameOf(r.roomTypeId)} <span className="text-muted">(chưa xếp phòng)</span></span>
                       )}
                     </td>
                     <td className="py-3 pr-2">
@@ -862,7 +873,7 @@ function DashboardPage() {
               <tbody>
                 {typeIds.map((t) => (
                   <tr key={t} className="border-t border-[var(--nui-bg)]">
-                    <td className="py-2 pr-2 font-medium text-ink">{getRoomTypeName(t)}</td>
+                    <td className="py-2 pr-2 font-medium text-ink">{typeNameOf(t)}</td>
                     {availDays.map((d) => {
                       const left = roomsLeftOn(d, t);
                       return (

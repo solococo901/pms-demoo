@@ -8,6 +8,9 @@
 // the property id, chunks the values, and returns the
 // counts plus any Channex warnings (Channex answers 200
 // with per-value warnings instead of failing the batch).
+// Availability va restrictions la 2 lan goi RIENG — loai nao
+// loi thi chi loai do bao loi, loai kia van gui va duoc tra
+// ve so luong da gui (CHANFIX26).
 // Formats verified against docs.channex.io (ARI, 2026-10-22).
 // Rates are decimal strings ("1000000.00"); dates in the
 // past are rejected by Channex, so the client starts the
@@ -67,15 +70,32 @@ export async function POST(req: Request) {
   try {
     const avValues = input.availability.map((v) => ({ property_id: input.propertyId, ...v }));
     const reValues = input.restrictions.map((v) => ({ property_id: input.propertyId, ...v }));
-    const av = await postValues(base, key, "/api/v1/availability", avValues);
-    const re = await postValues(base, key, "/api/v1/restrictions", reValues);
+    // 2 lan goi doc lap: 1 loai loi khong chan loai kia.
+    let av: { sent: number; warnings: unknown[] } = { sent: 0, warnings: [] };
+    let avErr: string | null = null;
+    try {
+      av = await postValues(base, key, "/api/v1/availability", avValues);
+    } catch (e) {
+      avErr = e instanceof Error ? e.message : String(e);
+    }
+    let re: { sent: number; warnings: unknown[] } = { sent: 0, warnings: [] };
+    let reErr: string | null = null;
+    try {
+      re = await postValues(base, key, "/api/v1/restrictions", reValues);
+    } catch (e) {
+      reErr = e instanceof Error ? e.message : String(e);
+    }
+    const ok = !avErr && !reErr;
     return NextResponse.json({
-      ok: true,
+      ok,
       env,
       availabilitySent: av.sent,
       restrictionsSent: re.sent,
+      availabilityError: avErr,
+      restrictionsError: reErr,
       warnings: [...av.warnings, ...re.warnings].slice(0, 10),
       warningCount: av.warnings.length + re.warnings.length,
+      error: ok ? undefined : `Đồng bộ thất bại: ${[avErr, reErr].filter(Boolean).join(" / ")}`,
     });
   } catch (e) {
     return NextResponse.json({

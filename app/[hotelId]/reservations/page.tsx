@@ -503,8 +503,8 @@ export default function ReservationsPage() {
   const editTotal = editBreakdown ? editBreakdown.grandTotal : 0;
 
   // Doi trang thai don — chay qua bo kiem tra dung chung truoc khi luu
-  // (kieu Cloudbeds: nhan phong bi chan khi chua gan phong / phong hong;
-  // tra phong canh bao khi con no; huy chi don cho / da xac nhan).
+  // (nhan phong bi chan khi chua gan phong / phong hong / phong chua don;
+  // tra phong bi chan khi con no; huy chi don cho / da xac nhan).
   async function changeStatus(id: string, status: ReservationStatus) {
     const r = reservations.find((x) => x.id === id);
     if (!r) return;

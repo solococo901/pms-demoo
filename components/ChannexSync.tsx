@@ -9,7 +9,7 @@ import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { useParams } from "next/navigation";
 import { addDaysStr, computeChannexValues, isoDay } from "@/lib/channex-compute";
-import { patchChannelSettings } from "@/lib/channex-outbox";
+import { connectedChannelCodes, stampSyncTimes } from "@/lib/channex-outbox";
 
 
 export default function ChannexSync() {
@@ -51,7 +51,15 @@ export default function ChannexSync() {
       });
       const data = await res.json();
       if (!data.ok) {
-        setError(data.error ?? "Đồng bộ thất bại.");
+        // CHANFIX26: loi mot nua — bao luon phan da gui duoc len
+        // Channex, de biet chi phan loi can gui lai.
+        const sentParts: string[] = [];
+        if (data.availabilitySent > 0) sentParts.push(`${data.availabilitySent} giá trị tồn phòng`);
+        if (data.restrictionsSent > 0) sentParts.push(`${data.restrictionsSent} giá trị giá/hạn chế`);
+        setError(
+          (data.error ?? "Đồng bộ thất bại.") +
+            (sentParts.length > 0 ? ` — phần đã gửi lên Channex: ${sentParts.join(" + ")}.` : "")
+        );
       } else {
         setMsg(
           `Đã đồng bộ lên Channex (${data.env}): ${data.availabilitySent} giá trị tồn phòng + ${data.restrictionsSent} giá trị giá/restrictions, cho ${days} ngày từ ${start}.`
@@ -63,8 +71,8 @@ export default function ChannexSync() {
             )
           );
         }
-        // Ghi dau thoi gian de trang Kênh bán hiện "Đồng bộ gần nhất" thật.
-        void patchChannelSettings(HOTEL_ID, { last_sync_at: new Date().toISOString() });
+        // Ghi dau thoi gian theo tung kenh da ket noi (CHANSYNC19).
+        void connectedChannelCodes(HOTEL_ID).then((codes) => stampSyncTimes(HOTEL_ID, codes));
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Đồng bộ thất bại.");

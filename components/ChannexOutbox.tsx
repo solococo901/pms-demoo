@@ -6,7 +6,7 @@
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { supabase } from "@/lib/supabase";
-import { countPendingOutbox, drainChannexOutbox, getChannexQueueErrors, patchChannelSettings, retryChannexQueue, type QueueError } from "@/lib/channex-outbox";
+import { countPendingOutbox, drainChannexOutbox, getChannexQueueErrors, retryChannexQueue, stampSyncTimes, type QueueError } from "@/lib/channex-outbox";
 
 type Conn = { hotelId: string; propertyId: string };
 
@@ -53,20 +53,25 @@ export default function ChannexOutbox() {
     dirtyDuringDrain.current = false;
     try {
       let sentAny = false;
+      let firstError: string | null = null;
       for (const c of conns) {
         const r = await drainChannexOutbox(c.hotelId, c.propertyId);
         if (r.sent > 0) {
           sentAny = true;
-          // Ghi dau thoi gian de trang Kênh bán hiện "Đồng bộ gần nhất" thật.
-          void patchChannelSettings(c.hotelId, { last_sync_at: new Date().toISOString() });
+          // Ghi dau thoi gian theo tung kenh vua nhan du lieu (CHANSYNC19).
+          void stampSyncTimes(c.hotelId, r.channels);
         }
+        // CHANFIX26: loi mot nua — phan gui duoc van ghi nhan
+        // (gio dong bo + lastOk), phan loi van hien bao loi de
+        // luot tu dong sau thu lai.
+        if (r.error && !firstError) firstError = r.error;
       }
       if (sentAny) {
         setLastOk(
           new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" })
         );
-        setError(null);
       }
+      setError(firstError);
       const total = await refreshPending(conns);
       // Chi xoa dirty khi drain xong, so dem ve 0, va khong co thay
       // doi nao chen vao giua luc drain dang chay.

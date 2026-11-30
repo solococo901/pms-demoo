@@ -1,5 +1,9 @@
 "use client";
 
+// BELL1 (2026-11-30): chuông thật — bấm chuông hiện khách đến/đi hôm nay,
+// đơn chờ duyệt + phòng chưa dọn; chấm đỏ chỉ hiện khi còn việc chưa làm.
+// Nền tảng: File-GUESTS1-layout-menu.tsx (giữ nguyên mục Khách hàng).
+
 // ============================================================
 // FILE LAYOUT3 — app/layout.tsx (khung Cloudbeds, token NateUI + muc Nhat ky thao tac)
 // token tối giản kiểu NateUI — 2026-11-21, bước 2 sau NATEUI1)
@@ -93,6 +97,7 @@ const MENU = [
   { label: "Lịch phòng", href: "/calendar", icon: "calendar", group: "Vận hành" },
   { label: "Đặt phòng", href: "/reservations", icon: "reservations", group: "Vận hành" },
   { label: "Buồng phòng", href: "/housekeeping", icon: "housekeeping", group: "Vận hành" },
+  { label: "Khách hàng", href: "/guests", icon: "user", group: "Vận hành" },
   { label: "Báo cáo", href: "/reports", icon: "reports", group: "Quản lí", adminOnly: true },
   { label: "Nhật ký thao tác", href: "/audit", icon: "reservations", group: "Quản lí", adminOnly: true },
   { label: "Cài đặt", href: "/settings", icon: "settings", group: "Quản lí", adminOnly: true },
@@ -132,6 +137,15 @@ function MenuIcon({ name }: { name: string }) {
 // "/hotels/" (co dau / cuoi) chi chan trang con /hotels/[id] — trang
 // danh sach /hotels mo cho ca nhan vien de chon khach san lam viec.
 const ADMIN_ROUTES = ["/hotels/", "/rates", "/channels", "/reports", "/settings", "/audit"];
+
+// Bell helpers: ngày "hôm nay" theo giờ máy lễ tân. Chỉ tính sau khi
+// mount (xem Shell) để server/client không lệch nhau vì múi giờ.
+const bellLocalISO = (d: Date) => {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+const bellFmtDay = (iso: string) => iso.split("-").reverse().join("/");
+const bellFmtMoney = (n: number) => `${Math.round(n).toLocaleString("vi-VN")}₫`;
 
 
 function HotelSwitcher() {
@@ -242,33 +256,90 @@ function Shell({ children }: { children: ReactNode }) {
   const menuHotel = urlHotel ?? detailHotel ?? storedHotel;
 
   // So phong chua don xong (Chua don + Dang don) de hien huy hieu tren
-  // nut Buong phong o thanh tren (HKBOARD1). Tai lai khi doi khach san
-  // va khi cua so duoc bam vao lai (doi trang thai o trang Buong phong
-  // xong quay ve thi so cap nhat). Loi thi im lang — huy hieu chi an di.
+  // nut Buong phong o thanh tren (HKBOARD1) + so viec trong chuong.
+  // Tai lai khi doi khach san, doi trang, mo chuong, hoac cua so duoc
+  // bam vao lai — so nay khong duoc phep lac hau sau thao tac trong
+  // app (chuong tung cham 1 nhip, 2026-11-30). Loi thi im lang.
   const [dirtyCount, setDirtyCount] = useState(0);
+  const loadDirtyCount = () => {
+    if (!menuHotel) { setDirtyCount(0); return; }
+    supabase
+      .from("rooms")
+      .select("id", { count: "exact", head: true })
+      .eq("hotel_id", menuHotel)
+      .in("housekeeping_status", ["dirty", "in_progress"])
+      .then(({ count, error }) => { if (!error) setDirtyCount(count ?? 0); });
+  };
   useEffect(() => {
-    if (!menuHotel) {
-      setDirtyCount(0);
-      return;
-    }
-    let cancelled = false;
-    const loadDirtyCount = () => {
-      supabase
-        .from("rooms")
-        .select("id", { count: "exact", head: true })
-        .eq("hotel_id", menuHotel)
-        .in("housekeeping_status", ["dirty", "in_progress"])
-        .then(({ count, error }) => {
-          if (!cancelled && !error) setDirtyCount(count ?? 0);
-        });
-    };
     loadDirtyCount();
     window.addEventListener("focus", loadDirtyCount);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("focus", loadDirtyCount);
-    };
+    return () => window.removeEventListener("focus", loadDirtyCount);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [menuHotel, pathname]);
+
+  // ----- BELL1: thong bao that cho chuong tren thanh tren -----
+  // "Hôm nay" chỉ tính sau khi mount — render ở server mà gọi
+  // new Date() thì ngày có thể lệch do múi giờ (bẫy đã gặp ở Dashboard).
+  const [todayISO, setTodayISO] = useState<string | null>(null);
+  useEffect(() => {
+    setTodayISO(bellLocalISO(new Date()));
+  }, []);
+  type BellItem = {
+    id: string; guestName: string; checkIn: string; checkOut: string;
+    status: string; roomNumbers: string[]; balance: number;
+  };
+  const [bellItems, setBellItems] = useState<BellItem[]>([]);
+  const [bellOpen, setBellOpen] = useState(false);
+  const [bellLoading, setBellLoading] = useState(false);
+  const [bellError, setBellError] = useState(false);
+  const loadBellItems = () => {
+    if (!menuHotel) return;
+    setBellLoading(true);
+    setBellError(false);
+    (async () => {
+      const { data, error } = await supabase
+        .from("reservations")
+        .select("id, guest_name, check_in, check_out, status, total_amount, paid_amount")
+        .eq("hotel_id", menuHotel);
+      if (error) { setBellError(true); setBellLoading(false); return; }
+      const rows = data ?? [];
+      const ids = rows.map((r) => r.id);
+      const { data: rrData } = ids.length > 0
+        ? await supabase.from("reservation_rooms").select("reservation_id, room_number").in("reservation_id", ids)
+        : { data: [] as { reservation_id: string; room_number: string }[] };
+      const roomsByRes = new Map<string, string[]>();
+      for (const rr of rrData ?? []) {
+        const list = roomsByRes.get(rr.reservation_id) ?? [];
+        list.push(rr.room_number);
+        roomsByRes.set(rr.reservation_id, list);
+      }
+      setBellItems(rows.map((r) => ({
+        id: r.id, guestName: r.guest_name ?? "Khách chưa có tên",
+        checkIn: r.check_in, checkOut: r.check_out, status: r.status,
+        roomNumbers: roomsByRes.get(r.id) ?? [],
+        balance: (r.total_amount ?? 0) - (r.paid_amount ?? 0),
+      })));
+      setBellLoading(false);
+    })();
+  };
+  useEffect(() => {
+    loadBellItems();
+    window.addEventListener("focus", loadBellItems);
+    return () => window.removeEventListener("focus", loadBellItems);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [menuHotel]);
+  // BELL1: việc chưa làm hôm nay = khách đến chưa nhận phòng + khách đi
+  // chưa trả phòng + đơn chờ duyệt (mọi ngày đến) + phòng chưa dọn.
+  const bellArrivals = todayISO
+    ? bellItems.filter((r) => r.status === "confirmed" && r.checkIn === todayISO)
+    : [];
+  const bellDepartures = todayISO
+    ? bellItems.filter((r) => (r.status === "in_house" || r.status === "confirmed") && r.checkOut === todayISO)
+    : [];
+  const bellPending = bellItems.filter((r) => r.status === "pending");
+  const bellTodoCount = bellArrivals.length + bellDepartures.length + bellPending.length + dirtyCount;
+  const bellDetail = (r: BellItem) =>
+    menuHotel ? `/${menuHotel}/reservations/${r.id}` : "/";
 
   // Chua chon khach san nao thi day ve danh sach (trang danh sach
   // /hotels va login duoc mien). Chi chay sau khi mount nen khong
@@ -507,11 +578,109 @@ function Shell({ children }: { children: ReactNode }) {
               )}
             </Link>
 
-            {/* Bell with red dot */}
-            <button className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-ink hover:bg-[var(--nui-bg)]" title="Thông báo">
-              <IconBell className="h-5 w-5" />
-              <span className="cb-dot absolute right-1 top-1 h-2.5 w-2.5 border-2 border-white" />
-            </button>
+            {/* BELL1: chuông thật — chấm đỏ chỉ hiện khi còn việc chưa làm;
+                bấm chuông mở bảng việc hôm nay (không bôi đen nền). */}
+            <div className="relative shrink-0">
+              <button
+                onClick={() => { setBellOpen((v) => !v); if (!bellOpen) { loadBellItems(); loadDirtyCount(); } }}
+                aria-expanded={bellOpen}
+                aria-label="Thông báo"
+                className="relative flex h-9 w-9 items-center justify-center rounded-lg text-ink hover:bg-[var(--nui-bg)]"
+                title={bellTodoCount > 0 ? `Thông báo — ${bellTodoCount} việc chưa làm` : "Thông báo — không còn việc nào"}
+              >
+                <IconBell className="h-5 w-5" />
+                {todayISO !== null && bellTodoCount > 0 && (
+                  <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-danger px-1 text-[10px] font-bold leading-none text-white">
+                    {bellTodoCount > 99 ? "99+" : bellTodoCount}
+                  </span>
+                )}
+              </button>
+              {bellOpen && (
+                <>
+                  {/* Lớp trong suốt để bấm ra ngoài thì đóng — không bôi đen nền. */}
+                  <div className="fixed inset-0 z-40" onClick={() => setBellOpen(false)} aria-hidden="true" />
+                  <div className="absolute right-0 z-50 mt-2 w-80 overflow-hidden rounded-xl border border-line bg-surface shadow-lg">
+                    <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
+                      <div className="text-sm font-bold text-ink">
+                        Thông báo{todayISO ? ` — ${bellFmtDay(todayISO)}` : ""}
+                      </div>
+                      <Link
+                        href={menuHotel ? `/${menuHotel}/dashboard` : "/"}
+                        onClick={() => setBellOpen(false)}
+                        className="text-xs font-semibold text-primary hover:underline"
+                      >
+                        Xem Tổng quan
+                      </Link>
+                    </div>
+                    <div className="max-h-[70vh] overflow-y-auto px-2 py-2">
+                      {bellLoading && bellItems.length === 0 ? (
+                        <p className="px-2 py-3 text-sm text-muted">Đang tải...</p>
+                      ) : bellError ? (
+                        <p className="px-2 py-3 text-sm text-muted">Chưa tải được thông báo — mở trang Tổng quan để xem.</p>
+                      ) : bellTodoCount === 0 ? (
+                        <p className="px-2 py-3 text-sm text-muted">Không còn việc nào hôm nay. Chấm đỏ sẽ hiện lại khi có khách đến/đi, đơn chờ duyệt hoặc phòng chưa dọn.</p>
+                      ) : (
+                        <>
+                          {bellArrivals.length > 0 && (
+                            <div className="mb-1">
+                              <div className="px-2 pb-1 pt-1 text-[11px] font-semibold uppercase tracking-wider text-muted">
+                                Khách đến hôm nay ({bellArrivals.length})
+                              </div>
+                              {bellArrivals.map((r) => (
+                                <Link key={r.id} href={bellDetail(r)} onClick={() => setBellOpen(false)} className="block rounded-lg px-2 py-2 hover:bg-surface-muted">
+                                  <div className="text-sm font-semibold text-ink">{r.guestName}</div>
+                                  <div className="text-xs text-muted">
+                                    {bellFmtDay(r.checkIn)} → {bellFmtDay(r.checkOut)}{r.roomNumbers.length > 0 ? ` · Phòng ${r.roomNumbers.join(", ")}` : " · Chưa gán phòng"}
+                                  </div>
+                                </Link>
+                              ))}
+                            </div>
+                          )}
+                          {bellDepartures.length > 0 && (
+                            <div className="mb-1">
+                              <div className="px-2 pb-1 pt-1 text-[11px] font-semibold uppercase tracking-wider text-muted">
+                                Khách đi hôm nay ({bellDepartures.length})
+                              </div>
+                              {bellDepartures.map((r) => (
+                                <Link key={r.id} href={bellDetail(r)} onClick={() => setBellOpen(false)} className="block rounded-lg px-2 py-2 hover:bg-surface-muted">
+                                  <div className="text-sm font-semibold text-ink">{r.guestName}</div>
+                                  <div className="text-xs text-muted">
+                                    {r.roomNumbers.length > 0 ? `Phòng ${r.roomNumbers.join(", ")}` : "Chưa gán phòng"}
+                                    {r.balance > 0 ? ` · Còn nợ ${bellFmtMoney(r.balance)}` : " · Đã thu đủ"}
+                                  </div>
+                                </Link>
+                              ))}
+                            </div>
+                          )}
+                          {bellPending.length > 0 && (
+                            <div className="mb-1">
+                              <div className="px-2 pb-1 pt-1 text-[11px] font-semibold uppercase tracking-wider text-muted">
+                                Đơn chờ duyệt ({bellPending.length})
+                              </div>
+                              {bellPending.slice(0, 5).map((r) => (
+                                <Link key={r.id} href={bellDetail(r)} onClick={() => setBellOpen(false)} className="block rounded-lg px-2 py-2 hover:bg-surface-muted">
+                                  <div className="text-sm font-semibold text-ink">{r.guestName}</div>
+                                  <div className="text-xs text-muted">{bellFmtDay(r.checkIn)} → {bellFmtDay(r.checkOut)}</div>
+                                </Link>
+                              ))}
+                              {bellPending.length > 5 && (
+                                <div className="px-2 py-1 text-xs text-muted">...và {bellPending.length - 5} đơn nữa — xem ở trang Đặt phòng.</div>
+                              )}
+                            </div>
+                          )}
+                          {dirtyCount > 0 && (
+                            <Link href={menuHotel ? `/${menuHotel}/housekeeping` : "/"} onClick={() => setBellOpen(false)} className="block rounded-lg px-2 py-2 hover:bg-surface-muted">
+                              <div className="text-sm font-semibold text-ink">Phòng chưa dọn ({dirtyCount})</div>
+                              <div className="text-xs text-muted">Bấm để sang trang Buồng phòng.</div>
+                            </Link>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
 
             <UserBox />
           </header>
@@ -522,7 +691,7 @@ function Shell({ children }: { children: ReactNode }) {
                 <div className="cb-card mx-auto mt-10 max-w-md p-6 text-center">
                   <div className="text-base font-bold text-ink">Trang dành cho quản trị viên</div>
                   <p className="mt-2 text-sm text-muted">
-                    Tài khoản nhân viên chỉ dùng được Tổng quan, Lịch phòng, Đặt phòng, Buồng phòng
+                    Tài khoản nhân viên chỉ dùng được Tổng quan, Lịch phòng, Đặt phòng, Buồng phòng, Khách hàng
                     và danh sách Khách sạn.
                     Nếu bạn cần quyền quản trị, hãy nhờ quản trị viên cấp lại vai trò.
                   </p>

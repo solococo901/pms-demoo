@@ -12,12 +12,6 @@ import { useToast } from "@/components/Toast";
 import {
   CHANNELS,
   CHANNEL_FORMULA,
-  INVENTORY_BLOCKS,
-  RATE_PLANS,
-  RESERVATIONS,
-  ROOM_BLOCKS,
-  ROOM_TYPES,
-  ROOMS,
   TODAY,
   applyFormula,
   getFormula,
@@ -28,6 +22,9 @@ import {
   type BaseRatePeriod,
   type InventoryBlock,
   type RatePlan,
+  type Reservation,
+  type Room,
+  type RoomBlock,
   type RoomType,
 } from "@/lib/mock-data";
 import { supabase } from "@/lib/supabase";
@@ -78,17 +75,18 @@ export default function RatesCalendar() {
   const [startDate, setStartDate] = useState<string>(TODAY);
   const [todayStr, setTodayStr] = useState<string>(TODAY);
 
-  const [plans, setPlans] = useState<RatePlan[]>(RATE_PLANS.map((p) => ({ ...p, prices: { ...p.prices } })));
-  const [roomTypesDb, setRoomTypesDb] = useState<RoomType[]>(ROOM_TYPES);
+  const [plans, setPlans] = useState<RatePlan[]>([]);
+  const [roomTypesDb, setRoomTypesDb] = useState<RoomType[]>([]);
   const [restrictions, setRestrictions] = useState<Record<CellKey, Restriction>>({});
   const [overrides, setOverrides] = useState<Record<CellKey, number>>({}); // gia sua tay cua goi suy ra
   const [storedPrices, setStoredPrices] = useState<Record<CellKey, number | null>>({}); // gia goc luu trong rate_prices (null = dong chi co han che, khong khoa gia)
   const [basePeriods, setBasePeriods] = useState<BaseRatePeriod[]>([]); // giai doan gia goc (Base Rate)
-  const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>(INVENTORY_BLOCKS); // stop-sell cap kenh & loai phong
-  // Phong/don/chan phong: bat dau la du lieu mau, loader duoi thay bang du lieu DB.
-  const [roomsDb, setRoomsDb] = useState(ROOMS);
-  const [reservationsDb, setReservationsDb] = useState(RESERVATIONS);
-  const [roomBlocksDb, setRoomBlocksDb] = useState(ROOM_BLOCKS);
+  const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]); // stop-sell cap kenh & loai phong
+  // Bat dau RONG — khong dung du lieu mau lam nen (lo #31).
+  const [roomsDb, setRoomsDb] = useState<Room[]>([]);
+  const [reservationsDb, setReservationsDb] = useState<Reservation[]>([]);
+  const [roomBlocksDb, setRoomBlocksDb] = useState<RoomBlock[]>([]);
+  const [loading, setLoading] = useState(true);
   const [dirtyChannels, setDirtyChannels] = useState<Set<string>>(new Set());
   const [dbError, setDbError] = useState("");
 
@@ -190,6 +188,7 @@ export default function RatesCalendar() {
   // ---------- Supabase: load plans + daily prices on mount ----------
   useEffect(() => {
     (async () => {
+      setLoading(true);
       const [typesRes, plansRes, pricesRes, roomsRes, resRes, rrRes, blocksRes, invRes, baseRes] = await Promise.all([
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID),
@@ -204,6 +203,7 @@ export default function RatesCalendar() {
       const loadErr = plansRes.error ?? pricesRes.error ?? roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? baseRes.error;
       if (loadErr) {
         setDbError(loadErr.message ?? "Không đọc được dữ liệu");
+        setLoading(false);
         return;
       }
       if ((typesRes.data ?? []).length > 0) {
@@ -346,6 +346,7 @@ export default function RatesCalendar() {
           reason: b.reason ?? undefined,
         }))
       );
+      setLoading(false);
     })();
   }, []);
 
@@ -1165,7 +1166,7 @@ export default function RatesCalendar() {
           <div className="relative">
             <button onClick={() => setOpenFilter(openFilter === "channel" ? null : "channel")} className="cb-btn-ghost px-3 py-2 text-sm">
               Kênh bán: {selectedChannel === "all" ? "Tất cả" : selCh?.name ?? selectedChannel}
-              {selectedChannel === "all" ? "" : selectedChannel === "website" ? " ★ Giá gốc" : selectedChannel === "frontdesk" ? " ±0%" : selPct !== undefined ? ` +${selPct}%` : ""} ▾
+              {selectedChannel === "all" ? "" : selectedChannel === "website" ? " ★" : selectedChannel === "frontdesk" ? " ±0%" : selPct !== undefined ? ` +${selPct}%` : ""} ▾
             </button>
             {openFilter === "channel" && (
               <div className="absolute left-0 top-full z-40 mt-1 w-64 rounded-xl border border-line bg-surface p-2 shadow-card">
@@ -1184,7 +1185,7 @@ export default function RatesCalendar() {
                       onClick={() => { setSelectedChannel(c.code); setOpenFilter(null); }}
                       className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-sm hover:bg-primary-soft ${selectedChannel === c.code ? "font-semibold text-primary" : "text-ink"}`}
                     >
-                      <span>{c.name}{c.code === "website" ? " ★ Giá gốc" : ""}</span>
+                      <span>{c.name}{c.code === "website" ? " ★" : ""}</span>
                       <span className="text-xs text-muted">{c.code === "website" ? "" : c.code === "frontdesk" ? "±0%" : pct !== undefined ? `+${pct}%` : ""}</span>
                     </button>
                   );
@@ -1216,7 +1217,7 @@ export default function RatesCalendar() {
             {showLegend && (
               <div className="absolute right-0 top-full z-40 mt-1 w-72 rounded-xl border border-line bg-surface p-3 text-xs text-ink shadow-card">
                 <div className="mb-2 text-sm font-semibold">Chú thích</div>
-                <p className="py-0.5"><span className="font-semibold">★ Giá gốc</span> — hàng Website, sửa được, các kênh khác tự tính theo.</p>
+                <p className="py-0.5"><span className="font-semibold">★ Hàng Website</span> — giá bán trên website (có thể cộng % riêng so với giá gốc); các kênh khác tính từ giá gốc + % riêng của từng kênh.</p>
                 <p className="py-0.5"><span className="font-semibold">▲ đen ở góc ô</span> — giá sửa tay (chỉ kênh đó); bấm ô rồi bấm “Xoá giá riêng” để về lại giá tự tính.</p>
                 <p className="py-0.5"><span className="font-semibold text-muted">Hàng xám + chip %</span> — giá tự tính từ giá gốc, bấm ô để sửa tay.</p>
                 <p className="py-0.5"><span className="font-semibold text-primary">— Đặt giá —</span> — kênh chưa có giá, bấm để tạo giá cho kênh đó.</p>
@@ -1665,7 +1666,7 @@ export default function RatesCalendar() {
             </div>
             <div className="flex items-center justify-between gap-3">
               <span className="text-muted">Suy ra từ</span>
-              <span className="font-semibold text-ink">Website — Giá gốc</span>
+              <span className="font-semibold text-ink">Giá gốc</span>
             </div>
             {isOta && (
               <div className="flex items-center justify-between gap-3">
@@ -1874,7 +1875,6 @@ export default function RatesCalendar() {
           <div className={`flex items-center gap-1.5 text-sm ${isBase ? "font-bold text-ink" : "font-medium text-muted"}`}>
             {isBase ? "★ " : <span className="pl-4" />}
             {ch?.name ?? channelCode}
-            {isBase && <span className="rounded bg-primary px-1.5 py-0.5 text-[11px] font-bold text-white">Giá gốc</span>}
             {!isBase && (
               <button
                 onClick={() => openMarkup(channelCode, formulaPct ?? 0)}
@@ -2030,7 +2030,7 @@ export default function RatesCalendar() {
                 {priceChannels.length > 1 && (
                   <div className="text-[10px] font-medium text-muted">
                     {ch.name}
-                    {ch.code === "website" ? " ★ Giá gốc" : ch.code === "frontdesk" ? " ±0%" : pct !== undefined ? ` +${pct}%` : ""}
+                    {ch.code === "website" ? " ★" : ch.code === "frontdesk" ? " ±0%" : pct !== undefined ? ` +${pct}%` : ""}
                   </div>
                 )}
               </div>
@@ -2103,9 +2103,7 @@ export default function RatesCalendar() {
       <div key={channelCode}>
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <span className="text-[15px] font-bold text-ink">{isBase ? "★ " : ""}{ch?.name ?? channelCode}</span>
-          {isBase ? (
-            <span className="rounded bg-primary px-1.5 py-0.5 text-[11px] font-bold text-white">Giá gốc</span>
-          ) : (
+          {!isBase && (
             <button
               onClick={() => openMarkup(channelCode, pct ?? 0)}
               className="rounded bg-primary-soft px-1.5 py-0.5 text-[11px] font-bold text-primary hover:bg-primary hover:text-white"
@@ -2171,6 +2169,7 @@ export default function RatesCalendar() {
   // Ap dung cho kenh dang chon o dropdown Kenh ban; luu bang dung duong luu hien co
   // (upsert rate_prices nhu applyQuickUpdate cho gia, setRestriction cho ngung ban / min-stay).
   // ---------- render ----------
+  if (loading) return <p className="p-6 text-sm text-muted">Đang tải lịch giá...</p>;
   return (
     <div>
       {dbError && <p className="mb-3 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">Lỗi cơ sở dữ liệu: {dbError}</p>}

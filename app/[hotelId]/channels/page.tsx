@@ -1,6 +1,7 @@
 "use client";
 
-// RATES11 — app/[hotelId]/channels/page.tsx (Kenh ban)
+// RATES11 + CHANSYNC19 — app/[hotelId]/channels/page.tsx (Kenh ban)
+// CHANSYNC19: "Dong bo gan nhat" hien rieng tung kenh (last_sync_by_channel).
 // Bo o nhap "% Hoa hong" o the kenh (Vos: % chi dat o Lich gia) — the kenh chi hien "Đặt ở Lịch giá".
 // Moi o kenh hien trang thai THAT doc tu DB; doi sang token toi gian 2026-11-21.
 // Da ket noi = co goi gia mang channex_id; tat ban = tao block dong ban theo kenh.
@@ -51,6 +52,7 @@ export default function ChannelsPage() {
   const [offBlocks, setOffBlocks] = useState<OffBlock[]>([]);
   const [roomTypeIds, setRoomTypeIds] = useState<string[]>([]);
   const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
+  const [lastSyncByChannel, setLastSyncByChannel] = useState<Record<string, string>>({});
   const [busyCode, setBusyCode] = useState<string | null>(null);
 
   // Kiem tra ket noi that: trinh duyet goi route may chu giu API key.
@@ -100,9 +102,19 @@ export default function ChannelsPage() {
       setRoomTypeIds((typesRes.data ?? []).map((t) => t.id));
       const settings = (connRes.data?.settings ?? {}) as Record<string, any>;
       setLastSyncAt(settings.last_sync_at ?? null);
+      setLastSyncByChannel((settings.last_sync_by_channel ?? {}) as Record<string, string>);
       setLoading(false);
     })();
   }, [HOTEL_ID]);
+
+  // Gio dong bo rieng tung kenh (CHANSYNC19): kenh co trong ban do thi
+  // dung gio cua no; kenh chua tung duoc dong bo thi "chưa từng". Du
+  // lieu cu chua co ban do thi tam dung gio chung cu cho moi kenh.
+  const syncTimeFor = (code: string): string | null => {
+    if (lastSyncByChannel[code]) return lastSyncByChannel[code];
+    if (Object.keys(lastSyncByChannel).length === 0) return lastSyncAt;
+    return null;
+  };
 
   const isOff = (code: string) => offBlocks.some((b) => b.channelCode === code);
   const isSelling = (code: string) => !!connected[code] && !isOff(code);
@@ -262,7 +274,7 @@ export default function ChannelsPage() {
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-muted">Đồng bộ gần nhất</span>
-                    <span className="text-ink">{relTime(lastSyncAt)}</span>
+                    <span className="text-ink">{relTime(syncTimeFor(c.code))}</span>
                   </div>
                 </div>
 

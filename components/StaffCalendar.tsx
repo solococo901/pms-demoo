@@ -8,7 +8,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   TODAY,
   getChannelName,
-  getRoomTypeName,
   resolvePlanPrice,
   roomBlockOn,
   type BaseRatePeriod,
@@ -141,7 +140,7 @@ export default function StaffCalendar() {
   const blockFormRef = useRef<HTMLDivElement>(null);
 
   const selectedBlock = blocks.find((b) => b.id === selectedBlockId) ?? null;
-  const typeName = (tid: string) => typeNames[tid] ?? getRoomTypeName(tid);
+  const typeName = (tid: string) => typeNames[tid] ?? tid;
 
   // Khi form chan phong mo ra (tao moi hay sua), cuon toi cho no
   // de nguoi dung thay ngay no vua xuat hien (form nam tren dau
@@ -757,9 +756,9 @@ export default function StaffCalendar() {
     const r = reservations.find((x) => x.id === id);
     if (!r) return;
     // Chay qua bo kiem tra dung chung truoc khi doi trang thai
-    // (giong trang Dat phong): nhan phong chan khi chua gan phong
-    // hoac phong hong; tra phong canh bao khi con no; huy chi don
-    // cho / da xac nhan.
+    // (giong trang Dat phong): nhan phong chan khi chua gan phong,
+    // phong hong hoac phong chua don; tra phong chan khi con no;
+    // huy chi don cho / da xac nhan.
     if (status === "in_house") {
       const check = canCheckIn(availData, r);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
@@ -1226,7 +1225,7 @@ export default function StaffCalendar() {
               {/* 4-7. Loai phong + phong */}
               {gridGroups.map((g) => (
                 <div key={g.typeId}>
-                  <div onClick={() => setCollapsedTypes((c) => ({ ...c, [g.typeId]: !c[g.typeId] }))} title={collapsedTypes[g.typeId] ? "Mở rộng loại phòng" : "Thu gọn loại phòng"} className="flex h-10 cursor-pointer items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-3">
+                  <div onClick={() => setCollapsedTypes((c) => ({ ...c, [g.typeId]: !c[g.typeId] }))} title={collapsedTypes[g.typeId] ? "Mở rộng loại phòng" : "Thu gọn loại phòng"} className="flex h-10 cursor-pointer items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-3 hover:bg-primary-soft">
                     <span className="whitespace-nowrap text-xs font-bold text-ink">{collapsedTypes[g.typeId] ? "▸" : "▾"} {g.name}</span>
                   </div>
                   {stopSellByType[g.typeId] && (
@@ -1422,6 +1421,7 @@ export default function StaffCalendar() {
       {selected && (
         <BookingPopup
           reservation={selected}
+          roomTypeName={selected ? typeName(selected.roomTypeId) : undefined}
           currency={currency}
           hotelId={HOTEL_ID}
           accountId={ACCOUNT_ID}
