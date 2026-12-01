@@ -4,6 +4,7 @@
 
 import type { Reservation, ReservationStatus } from "@/lib/mock-data";
 import { getChannelName } from "@/lib/mock-data";
+import { IconLock } from "./icons";
 
 // Mau thanh theo dung legend chinh thuc cua Cloudbeds (Classic calendar): la dam = In-House,
 // duong nhat = Confirmed, ngoc nhat = Confirmation Pending, xam dam = Checked Out.
@@ -41,20 +42,22 @@ type Props = {
   hasNotes?: boolean;
   /** false = thanh khong keo duoc (don da tra phong / khach khong den) */
   draggable?: boolean;
+  /** true = phong nay dang khoa (hien o khoa, khong keo duoc) */
+  locked?: boolean;
   onDragStart: () => void;
   onClick: (e: { clientX: number; clientY: number }) => void;
 };
 
-export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, onDragStart, onClick }: Props) {
+export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, onDragStart, onClick }: Props) {
   const balance = reservation.totalAmount - reservation.paidAmount;
-  const hasDots = balance > 0 || !!hasNotes;
+  const showRight = balance > 0 || !!hasNotes || locked;
 
   return (
     <div
       draggable={draggable}
       onDragStart={draggable ? onDragStart : undefined}
       onClick={onClick}
-      title={`${reservation.guestName} — ${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${balance.toLocaleString("vi-VN")}₫` : ""}`}
+      title={`${reservation.guestName} — ${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${balance.toLocaleString("vi-VN")}₫` : ""}${locked ? " · Phòng đã khoá" : ""}`}
       className={`absolute bottom-1 top-1 z-10 flex items-center overflow-hidden whitespace-nowrap px-3 text-[11px] leading-tight ${draggable ? "cursor-grab active:cursor-grabbing" : ""} ${STATUS_STYLES[reservation.status]}`}
       style={{
         left: startHalf ? "calc(50% + 2px)" : "4px",
@@ -63,11 +66,12 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
         clipPath: "polygon(10px 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 10px 100%, 0 50%)",
       }}
     >
-      <div className={`min-w-0 flex-1 truncate font-semibold ${hasDots ? "pr-8" : ""}`}>
+      <div className={`min-w-0 flex-1 truncate font-semibold ${showRight ? "pr-8" : ""}`}>
         {reservation.guestName}
       </div>
-      {hasDots && (
+      {showRight && (
         <div className="absolute right-2.5 top-1/2 flex -translate-y-1/2 items-center gap-1">
+          {locked && <span title="Phòng đã khoá — mở khoá trước rồi kéo"><IconLock className="h-3 w-3" /></span>}
           {balance > 0 && <span title="Còn nợ tiền" className="h-2 w-2 rounded-full bg-danger" />}
           {hasNotes && <span title="Có ghi chú" className="h-2 w-2 rounded-full bg-[#facc15]" />}
         </div>

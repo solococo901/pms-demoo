@@ -66,6 +66,24 @@ export function IconSearch({ className }: IconProps) {
   );
 }
 
+export function IconLock({ className }: IconProps) {
+  return (
+    <Svg className={className}>
+      <rect x="3" y="11" width="18" height="11" rx="2" />
+      <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+    </Svg>
+  );
+}
+
+export function IconLockOpen({ className }: IconProps) {
+  return (
+    <Svg className={className}>
+      <rect x="3" y="11" width="18" height="11" rx="2" />
+      <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+    </Svg>
+  );
+}
+
 export function IconDownload({ className }: IconProps) {
   return (
     <Svg className={className}>

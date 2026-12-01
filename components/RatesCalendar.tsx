@@ -5,6 +5,7 @@
 // 2 tab: Ban phong theo kenh | Ban phong theo loai phong (mac dinh).
 // Moi loai phong chi 2 dong (Phong trong + Gia ban); ten loai phong om 2 dong (rowspan).
 // Gia goc = gia Website; gia kenh suy ra theo %, sua tay duoc tung o (override, ▲ den).
+// RATEDEL37 — nut "Xoa gia rieng" dong bo storedPrices ngay (het hien gia cu den khi tai lai trang) + giu han che khi xoa gia (ngay co han che thi ghi price = NULL thay vi xoa dong); ap dung ca cho nut xoa gia o tab Gia (de trong o gia roi luu).
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
@@ -48,6 +49,12 @@ const dayParts = (d: string) => {
   return { wd: WEEKDAYS[date.getDay()], label: `${date.getDate()}/${date.getMonth() + 1}`, dow: date.getDay() };
 };
 const fmt = (n: number) => n.toLocaleString("vi-VN");
+
+// Nhap gia: "456.23" chi lay phan nguyen 456; dau "." sau 3 chu so van la phan cach nghin (1.050.000).
+const parsePriceInput = (raw: string) => {
+  const m = raw.match(/^(\d+)[.,](\d{1,2})$/);
+  return m ? m[1] : raw.replace(/[^\d]/g, "");
+};
 const WINDOW = 14;
 
 type Restriction = { stopSell?: boolean; minStay?: number; maxStay?: number; cta?: boolean; ctd?: boolean };
@@ -103,6 +110,8 @@ export default function RatesCalendar() {
   const [quFrom, setQuFrom] = useState("");
   const [quTo, setQuTo] = useState("");
   const [quPrice, setQuPrice] = useState("");
+  // Dang go trong o gia thi hien so tho (khong chen dau ngan cach) de go duoc gia thap phan; roi khoi o moi hien dang 1.050.000.
+  const [quPriceFocus, setQuPriceFocus] = useState(false);
   const [quStopSell, setQuStopSell] = useState<"on" | "off" | "keep">("keep");
   const [quMinStay, setQuMinStay] = useState("1");
   const [quError, setQuError] = useState("");
@@ -615,7 +624,8 @@ export default function RatesCalendar() {
   function commitEdit(moveNext: boolean) {
     if (!editing) return;
     const plan = plans.find((p) => p.id === editing.planId);
-    const v = editValue.trim();
+    const raw = editValue.trim();
+    const v = parsePriceInput(raw);
     const oldPrice = plan ? priceForCell(plan, editing.date) : undefined;
     const oldHad = plan
       ? plan.derivedFromId
@@ -630,7 +640,7 @@ export default function RatesCalendar() {
       else clearPrice(plan.id, editing.date);
       flashSaved([keyOf(plan.id, editing.date)]);
     };
-    if (v === "") {
+    if (raw === "") {
       if (plan) clearPrice(plan.id, editing.date);
       flashSaved([keyOf(editing.planId, editing.date)]);
       if (!moveNext && plan) {
@@ -731,9 +741,33 @@ export default function RatesCalendar() {
         return { ...p, prices: next };
       }));
     }
-    const { error } = await supabase.from("rate_prices").delete().eq("rate_plan_id", plan.id).gte("date", from).lte("date", to);
+    // Dong bo storedPrices ngay (o goi goc doc gia tu day truoc tien — khong xoa thi o van hien gia cu den khi tai lai trang).
+    setStoredPrices((prev) => {
+      const next = { ...prev };
+      dates.forEach((d) => { delete next[keyOf(plan.id, d)]; });
+      return next;
+    });
+    // Xoa gia nhung GIU han che: ngay nao co han che thi ghi price = NULL thay vi xoa dong (xoa dong se mat luon han che).
+    const cleanDates = dates.filter((d) => {
+      const r = restrictions[keyOf(plan.id, d)] ?? {};
+      return !r.stopSell && r.minStay == null && r.maxStay == null && !r.cta && !r.ctd;
+    });
+    const restrDates = dates.filter((d) => !cleanDates.includes(d));
+    let dbErr: { message: string } | null = null;
+    if (restrDates.length > 0) {
+      const rows = restrDates.map((d) => {
+        const r = restrictions[keyOf(plan.id, d)] ?? {};
+        return { rate_plan_id: plan.id, date: d, price: null, min_stay: r.minStay ?? null, max_stay: r.maxStay ?? null, stop_sell: !!r.stopSell, cta: !!r.cta, ctd: !!r.ctd };
+      });
+      const res = await supabase.from("rate_prices").upsert(rows);
+      if (res.error) dbErr = res.error;
+    }
+    if (!dbErr && cleanDates.length > 0) {
+      const res = await supabase.from("rate_prices").delete().eq("rate_plan_id", plan.id).in("date", cleanDates);
+      if (res.error) dbErr = res.error;
+    }
     setQuSaving(false);
-    if (error) { setDbError("Xoá giá riêng không thành công: " + error.message); return; }
+    if (dbErr) { setDbError("Xoá giá riêng không thành công: " + dbErr.message); return; }
     markDirty(plan.channelCode);
     queueChannexDates(dates);
     flashSaved(dates.map((d) => keyOf(plan.id, d)));
@@ -830,7 +864,7 @@ export default function RatesCalendar() {
     setQuError("");
 
     if (quKind === "price") {
-      const v = quPrice.replace(/[^\d]/g, "");
+      const v = parsePriceInput(quPrice);
       // Anh cu cho hoan tac + mo ta gia cu (1 muc gia duy nhat thi hien so, khac nhau thi ghi "nhieu muc gia").
       const snap = new Map<string, { price: number | undefined; had: boolean }>();
       dates.forEach((d) => {
@@ -867,9 +901,27 @@ export default function RatesCalendar() {
             return { ...p, prices: next };
           }));
         }
-        const { error } = await supabase.from("rate_prices").delete().eq("rate_plan_id", plan.id).gte("date", from).lte("date", to);
+        // Xoa gia nhung GIU han che: ngay nao co han che thi ghi price = NULL thay vi xoa dong (xoa dong se mat luon han che).
+        const cleanDates = dates.filter((d) => {
+          const r = restrictions[keyOf(plan.id, d)] ?? {};
+          return !r.stopSell && r.minStay == null && r.maxStay == null && !r.cta && !r.ctd;
+        });
+        const restrDates = dates.filter((d) => !cleanDates.includes(d));
+        let delErr: { message: string } | null = null;
+        if (restrDates.length > 0) {
+          const rows = restrDates.map((d) => {
+            const r = restrictions[keyOf(plan.id, d)] ?? {};
+            return { rate_plan_id: plan.id, date: d, price: null, min_stay: r.minStay ?? null, max_stay: r.maxStay ?? null, stop_sell: !!r.stopSell, cta: !!r.cta, ctd: !!r.ctd };
+          });
+          const res = await supabase.from("rate_prices").upsert(rows);
+          if (res.error) delErr = res.error;
+        }
+        if (!delErr && cleanDates.length > 0) {
+          const res = await supabase.from("rate_prices").delete().eq("rate_plan_id", plan.id).in("date", cleanDates);
+          if (res.error) delErr = res.error;
+        }
         setQuSaving(false);
-        if (error) { setDbError("Xoá giá không thành công: " + error.message); return; }
+        if (delErr) { setDbError("Xoá giá không thành công: " + delErr.message); return; }
         setStoredPrices((prev) => {
           const next = { ...prev };
           dates.forEach((d) => { delete next[keyOf(plan.id, d)]; });
@@ -962,7 +1014,7 @@ export default function RatesCalendar() {
 
 
   // ---------- shared grid pieces (RATES15: luoi gon — o gia ~46px, cot ngay 76px, chu gia 13px) ----------
-  const gridColsType = { gridTemplateColumns: `140px 120px repeat(${days.length}, minmax(72px, 1fr))` } as const;
+  const gridColsType = { gridTemplateColumns: `140px 150px repeat(${days.length}, minmax(72px, 1fr))` } as const;
   const gridColsChannel = { gridTemplateColumns: `200px repeat(${days.length}, minmax(76px, 1fr))` } as const;
   // Luoi ton phong o tab "Ban phong theo kenh": ten loai phong + dropdown chon kenh + cac cot ngay.
   const gridColsInv = { gridTemplateColumns: `180px 150px repeat(${days.length}, minmax(72px, 1fr))` } as const;
@@ -1396,7 +1448,7 @@ export default function RatesCalendar() {
     if (quDates.length > 0) {
       if (quKind === "price") {
         if (quPrice === "") hasChange = quDates.some((d) => priceForCell(plan, d) !== undefined);
-        else hasChange = quDates.some((d) => priceForCell(plan, d) !== Number(quPrice));
+        else hasChange = quDates.some((d) => priceForCell(plan, d) !== Number(parsePriceInput(quPrice)));
       } else if (quKind === "stop_sell") {
         hasChange = quStopSell !== "keep" && quDates.some((d) => !!(restrictions[keyOf(plan.id, d)]?.stopSell) !== (quStopSell === "on"));
       } else {
@@ -1463,10 +1515,12 @@ export default function RatesCalendar() {
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
-                    inputMode="numeric"
+                    inputMode="decimal"
                     autoFocus
-                    value={quPrice === "" ? "" : fmt(Number(quPrice))}
-                    onChange={(e) => setQuPrice(e.target.value.replace(/[^\d]/g, ""))}
+                    value={quPrice === "" ? "" : (quPriceFocus || /[.,]/.test(quPrice)) ? quPrice : fmt(Number(quPrice))}
+                    onChange={(e) => setQuPrice(e.target.value.replace(/[^\d.,]/g, ""))}
+                    onFocus={() => setQuPriceFocus(true)}
+                    onBlur={() => setQuPriceFocus(false)}
                     placeholder="Nhập giá mới"
                     className="cb-input-pill w-48 px-2 py-1.5 text-right font-semibold"
                   />
@@ -2015,8 +2069,8 @@ export default function RatesCalendar() {
           return (
             <div className="contents" key={ch.code}>
               <div className="sticky left-[140px] z-10 border-b border-[var(--nui-bg)] bg-surface px-3 py-2 shadow-[2px_0_4px_rgba(23,41,62,0.05)]">
-                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-ink">
-                  Giá bán (VNĐ)
+                <div className="flex items-center gap-1.5 text-[13px] font-bold text-ink">
+                  {ch.name}
                   {plan && (
                     <button
                       onClick={() => void openQuickUpdate(ch.code, t.id, days[0])}
@@ -2027,12 +2081,10 @@ export default function RatesCalendar() {
                     </button>
                   )}
                 </div>
-                {priceChannels.length > 1 && (
-                  <div className="text-[10px] font-medium text-muted">
-                    {ch.name}
-                    {ch.code === "website" ? " ★" : ch.code === "frontdesk" ? " ±0%" : pct !== undefined ? ` +${pct}%` : ""}
-                  </div>
-                )}
+                <div className="whitespace-nowrap text-[11px] font-medium text-muted">
+                  Giá bán (VNĐ)
+                  {ch.code === "website" ? " ★" : ch.code === "frontdesk" ? " ±0%" : pct !== undefined ? ` +${pct}%` : ""}
+                </div>
               </div>
               {days.map((date) => renderPriceCell(plan, date, ch.code, t.id))}
             </div>

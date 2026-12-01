@@ -65,7 +65,7 @@ export async function computeChannexValues(
   const uniqueDates = [...new Set(dates)].sort();
   if (uniqueDates.length === 0) return { availability: [], restrictions: [] };
 
-  const [typesRes, roomsRes, resRes, rrRes, blocksRes, invRes, plansRes, baseRes] =
+  const [typesRes, roomsRes, resRes, rrRes, blocksRes, invRes, plansRes, baseRes, hotelRes] =
     await Promise.all([
       supabase.from("room_types").select("id, channex_id, active").eq("hotel_id", hotelId),
       supabase.from("rooms").select("number, room_type_id, housekeeping_status").eq("hotel_id", hotelId),
@@ -84,9 +84,13 @@ export async function computeChannexValues(
         .eq("hotel_id", hotelId),
       supabase.from("rate_plans").select("*").eq("hotel_id", hotelId),
       supabase.from("base_rate_periods").select("*").eq("hotel_id", hotelId),
+      supabase.from("hotels").select("currency").eq("id", hotelId).single(),
     ]);
   const loadErr = typesRes.error ?? roomsRes.error ?? resRes.error ?? plansRes.error ?? baseRes.error;
   if (loadErr) throw new Error(loadErr.message);
+  // Tien te de lam tron gia theo % gui len Channex: VND tron nghin, USD giu
+  // 2 so le. Khong doc duoc thi mac dinh VND (giong cu); Test Property mac dinh USD.
+  const currency = hotelRes.data?.currency ?? (hotelId === "test-property" ? "USD" : "VND");
 
   const types = (typesRes.data ?? []).filter((t) => t.channex_id);
   // Loai phong tat ban (active = false) thi ngung ban: ton 0.
@@ -210,7 +214,7 @@ export async function computeChannexValues(
     for (const date of uniqueDates) {
       const v: RestrictionValue = { rate_plan_id: channexId, date };
       if (!channexDerivesPrice) {
-        const price = resolvePlanPrice(planObj, date, planObjs, overrides, basePeriods);
+        const price = resolvePlanPrice(planObj, date, planObjs, overrides, basePeriods, currency);
         if (price != null && price > 0) {
           v.rate = price.toFixed(2);
         }

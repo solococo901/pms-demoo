@@ -1,4 +1,5 @@
 "use client";
+// DEBTPAY36 — gop DEBT32 (don huy/khong den thi no = 0) + PAYFMT33 (o nhap tien hien 1.000).
 // ALERT2 — app/[hotelId]/reservations/[id]/page.tsx (Chi tiet don, sua loi kieu check.error)
 // check.error la string | undefined, setAlertMsg chi nhan string | null — them ?? "Có lỗi xảy ra." de het gach do.
 // Nut Nhan/Tra/Huy/Khong den tren trang chi tiet ghi vao audit_logs + nap lai tab Hoat dong.
@@ -147,7 +148,8 @@ export default function ReservationDetailPage() {
   // Chi cong dich vu (dong thu tien co method thi khong cong — tien thu tru o paidAmount).
   const extrasTotal = detailExtras.filter((f) => !f.method).reduce((a, f) => a + f.amount, 0);
   const totalDue = detail ? detail.totalAmount + extrasTotal : 0;
-  const balance = detail ? totalDue - detail.paidAmount : 0;
+  // Don da huy / khach khong den thi khong con no — giong cach Tong quan tinh tien chua thu.
+  const balance = detail && !["cancelled", "no_show"].includes(detail.status) ? totalDue - detail.paidAmount : 0;
   const detailPlan = detail ? catalog.ratePlans.find((p) => p.id === detail.ratePlanId) : undefined;
   const detailBreakdown =
     detail && detailPlan
@@ -645,7 +647,7 @@ export default function ReservationDetailPage() {
               {balance > 0 && (
                 <span className="rounded-full bg-danger-soft px-3 py-1 text-xs font-semibold text-danger">Còn nợ {fmt(balance)}₫</span>
               )}
-              {balance <= 0 && detail.totalAmount > 0 && (
+              {balance <= 0 && detail.totalAmount > 0 && !["cancelled", "no_show"].includes(detail.status) && (
                 <span className="rounded-full bg-success-soft px-3 py-1 text-xs font-semibold text-success">Đã thanh toán đủ</span>
               )}
             </div>
@@ -889,20 +891,20 @@ export default function ReservationDetailPage() {
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <input value={extraLabel} onChange={(e) => setExtraLabel(e.target.value)} placeholder="Dịch vụ thêm: giặt ủi, minibar..." className="min-w-0 flex-1 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary" />
-            <input type="number" value={extraAmount || ""} onChange={(e) => setExtraAmount(Number(e.target.value))} placeholder="Số tiền" className="w-28 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary" />
+            <input type="text" inputMode="numeric" value={extraAmount ? fmt(extraAmount) : ""} onChange={(e) => setExtraAmount(Number(e.target.value.replace(/\D/g, "")) || 0)} placeholder="Số tiền" className="w-28 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary" />
             <button onClick={addExtra} className="cb-btn-ghost px-3 py-2 text-sm">+ Thêm</button>
           </div>
           <div className="mt-3 space-y-1.5 border-t border-[var(--nui-bg)] pt-3">
             <div className="flex justify-between"><span className="text-muted">Tổng phải thu (phòng + dịch vụ)</span><span className="font-semibold text-ink">{fmt(totalDue)}₫</span></div>
             <div className="flex justify-between"><span className="text-muted">Đã thanh toán{detail.paymentCollector === "channel_collect" ? " (kênh thu hộ)" : ""}</span><span className="font-semibold text-ink">{fmt(detail.paidAmount)}₫</span></div>
-            <div className="flex justify-between"><span className="font-semibold text-ink">Còn nợ</span><span className={`font-bold ${balance > 0 ? "text-danger" : "text-success"}`}>{balance > 0 ? fmt(balance) + "₫" : "Đã thanh toán đủ"}</span></div>
+            <div className="flex justify-between"><span className="font-semibold text-ink">Còn nợ</span><span className={`font-bold ${balance > 0 ? "text-danger" : "text-success"}`}>{balance > 0 ? fmt(balance) + "₫" : !["cancelled", "no_show"].includes(detail.status) ? "Đã thanh toán đủ" : "—"}</span></div>
             {detail.totalAmount === 0 && detailNights > 0 && !["cancelled", "no_show"].includes(detail.status) && (
               <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">⚠ Tổng đơn đang là 0₫ — có thể do chưa nhập giá cho các đêm này ở Lịch giá. Kiểm tra giá theo kênh rồi sửa đơn.</p>
             )}
           </div>
           {balance > 0 && detail.paymentCollector === "hotel_collect" && (
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              <input type="number" value={payAmount || ""} onChange={(e) => setPayAmount(Number(e.target.value))} placeholder="Số tiền khách trả" className="w-36 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary" />
+              <input type="text" inputMode="numeric" value={payAmount ? fmt(payAmount) : ""} onChange={(e) => setPayAmount(Number(e.target.value.replace(/\D/g, "")) || 0)} placeholder="Số tiền khách trả" className="w-36 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary" />
               <select value={payMethod} onChange={(e) => setPayMethod(e.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none">
                 <option>Tiền mặt</option>
                 <option>Chuyển khoản</option>

@@ -4,6 +4,7 @@
 // Viet lai giao dien thanh 3 buoc co danh so (Khach san -> Loai phong -> Goi gia tung kenh), gom goi theo kenh
 // (khong liet ke tung goi theo loai phong nua) va CHI 1 NUT "Tao phan con thieu" chay ca tao cau truc + goi suy ra
 // theo dung thu tu. Bo chu "cau truc" / "goi ke thua" kho hieu khoi giao dien; phan xu ly ben trong giu nguyen SETUP4.
+// CHANSETUP37 — trang thai goi gia theo kenh hien dung so goi da co ma Channex (vd "Da co 1/2 goi") thay vi bao ca kenh "Chua co" khi chi 1 goi thieu ma.
 
 import { useCallback, useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
@@ -332,8 +333,13 @@ export default function ChannexSetup() {
             <ul className="mt-2 space-y-1.5 pl-8">
               {OTA_CHANNELS.map((code) => {
                 const ps = plans.filter((p) => p.channelCode === code);
-                const done = ps.length > 0 && ps.every((p) => !!p.channexId);
-                const note = ps.length === 0 ? "○ Chưa có gói giá — nhập giá ở Lịch giá trước" : undefined;
+                const withId = ps.filter((p) => !!p.channexId).length;
+                const done = ps.length > 0 && withId === ps.length;
+                const note = ps.length === 0
+                  ? "○ Chưa có gói giá — nhập giá ở Lịch giá trước"
+                  : withId > 0 && withId < ps.length
+                    ? `○ Đã có ${withId}/${ps.length} gói — còn ${ps.length - withId} gói chưa có mã Channex`
+                    : undefined;
                 return (
                   <li key={code} className="flex items-center justify-between rounded-lg bg-primary-soft px-3 py-1.5 text-sm">
                     <span className="text-ink">{CHANNEL_NAMES[code]}</span>

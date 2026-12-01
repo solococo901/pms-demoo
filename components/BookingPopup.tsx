@@ -6,12 +6,14 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import {
   getChannelName,
   type Reservation,
 } from "@/lib/mock-data";
 import { STATUS_LABELS } from "./ReservationBar";
+import { IconLock, IconLockOpen, IconChevronRight } from "./icons";
 
 type Note = { id: string; author: string; body: string; createdAt: string };
 
@@ -47,6 +49,9 @@ export default function BookingPopup({
   onClose,
   onSetStatus,
   onEnterAssignMode,
+  lockedRooms,
+  onToggleLock,
+  onUnassignRoom,
 }: {
   reservation: Reservation;
   roomTypeName?: string;
@@ -55,10 +60,17 @@ export default function BookingPopup({
   accountId: string;
   anchor: { x: number; y: number } | null;
   onClose: () => void;
-  onSetStatus: (id: string, status: Reservation["status"]) => void;
+  onSetStatus: (id: string, status: Reservation["status"]) => Promise<boolean>;
   onEnterAssignMode?: (id: string) => void;
+  /** go phong da gan (chi truoc khi khach den) */
+  onUnassignRoom?: (id: string) => void;
+  /** phong dang khoa cua don nay (de hien nut Mo khoa) */
+  lockedRooms?: string[];
+  /** bam khoa/mo khoa 1 phong da gan */
+  onToggleLock?: (roomNumber: string) => void;
 }) {
   const [tab, setTab] = useState<"info" | "notes">("info");
+  const router = useRouter();
   const [notes, setNotes] = useState<Note[]>([]);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -172,6 +184,12 @@ export default function BookingPopup({
               <div className="text-xs text-muted">Còn nợ</div>
               <div className={`font-bold ${balance > 0 ? "text-danger" : "text-ink"}`}>{money(balance)}</div>
             </div>
+            {r.channexBookingId && (
+              <div>
+                <div className="text-xs text-muted">{getChannelName(r.channelCode)} ID</div>
+                <div className="font-medium text-ink">{r.channexBookingId}</div>
+              </div>
+            )}
           </div>
 
           {/* cot phai: tabs */}
@@ -191,32 +209,41 @@ export default function BookingPopup({
 
             {tab === "info" ? (
               <div className="flex-1 space-y-2 overflow-y-auto p-4 text-sm">
-                <InfoRow label="Số điện thoại" value={r.guestPhone || "—"} />
-                <InfoRow label="Ngày đến → đi" value={`${fmtDate(r.checkIn)} → ${fmtDate(r.checkOut)}`} />
-                <InfoRow label="Phòng" value={r.roomNumbers.length ? r.roomNumbers.join(", ") : "Chưa gán"} />
-                <InfoRow label="Loại phòng" value={roomTypeName ?? r.roomTypeId} />
-                <InfoRow label="Số khách" value={String(r.guests || 1)} />
-                <InfoRow label="Thu tiền bởi" value={r.paymentCollector === "channel_collect" ? "Kênh thu hộ" : "Khách sạn tự thu"} />
-                <InfoRow label="Tổng tiền" value={money(r.totalAmount)} />
-                <InfoRow label="Đã trả" value={money(r.paidAmount)} />
-                <div className="flex justify-between gap-4">
-                  <span className="text-muted">Còn nợ</span>
-                  <span className={`font-medium ${balance > 0 ? "text-danger" : "text-ink"}`}>{money(balance)}</span>
-                </div>
-                <div className="flex gap-2 pt-3">
-                  {r.roomNumbers.length === 0 && onEnterAssignMode && (
-                    <button onClick={() => onEnterAssignMode(r.id)} className="cb-btn-primary flex-1 py-2 text-sm">Chọn phòng trên lịch</button>
+                {/* Nut hanh dong kieu Cloudbeds (POPUP2): link co mui ten, doi theo trang thai don. */}
+                <div className="space-y-1">
+                  {r.status === "pending" && (
+                    <ActionLink label="Duyệt đơn" onClick={() => void onSetStatus(r.id, "confirmed")} />
+                  )}
+                  {r.roomNumbers.length === 0 && onEnterAssignMode && (r.status === "pending" || r.status === "confirmed") && (
+                    <ActionLink label="Chọn phòng trên lịch" onClick={() => onEnterAssignMode(r.id)} />
                   )}
                   {r.status === "confirmed" && (
-                    <button onClick={() => onSetStatus(r.id, "in_house")} className="cb-btn-primary flex-1 py-2 text-sm">Nhận phòng</button>
+                    <>
+                      <ActionLink label="Nhận phòng" onClick={() => void onSetStatus(r.id, "in_house")} />
+                      <ActionLink
+                        label="Nhận phòng & mở trang chi tiết"
+                        onClick={async () => {
+                          const ok = await onSetStatus(r.id, "in_house");
+                          if (ok) router.push(`/${hotelId}/reservations/${r.id}`);
+                        }}
+                      />
+                    </>
                   )}
                   {r.status === "in_house" && (
-                    <button onClick={() => onSetStatus(r.id, "checked_out")} className="cb-btn-primary flex-1 py-2 text-sm">Trả phòng</button>
+                    <ActionLink label="Trả phòng" onClick={() => void onSetStatus(r.id, "checked_out")} />
                   )}
                 </div>
-                <div className="border-t border-[var(--nui-bg)] pt-3">
-                  <Link href={`/${hotelId}/reservations/${r.id}`} className="text-sm font-medium text-primary hover:underline">Mở trang chi tiết ↗</Link>
-                </div>
+                {/* Chi tiet dat phong (POPUP2b): bam la mo luon trang chi tiet don — khong mo rong tai cho nua. */}
+                <Link
+                  href={`/${hotelId}/reservations/${r.id}`}
+                  className="flex w-full items-center gap-1.5 py-1 text-left text-sm font-semibold text-ink underline hover:text-primary"
+                >
+                  <IconChevronRight className="h-4 w-4 shrink-0" />
+                  Chi tiết đặt phòng
+                </Link>
+                {(r.status === "pending" || r.status === "confirmed") && r.roomNumbers.length > 0 && onUnassignRoom && (
+                  <ActionLink label="Gỡ phòng đã gán" onClick={() => onUnassignRoom(r.id)} />
+                )}
               </div>
             ) : (
               <div className="flex flex-1 flex-col overflow-hidden">
@@ -251,16 +278,45 @@ export default function BookingPopup({
             )}
           </div>
         </div>
+        {/* O khoa gan phong co dinh o duoi cung popup (LOCK1d): het kieu 2 cot, rong het chieu ngang nhu Cloudbeds. */}
+        {r.roomNumbers.length > 0 && onToggleLock && (
+          <div className="space-y-2 border-t border-[var(--nui-bg)] p-3">
+            {r.roomNumbers.map((n) => {
+              const locked = (lockedRooms ?? []).includes(n);
+              return (
+                <button
+                  key={n}
+                  onClick={() => onToggleLock(n)}
+                  className="flex w-full cursor-pointer items-center gap-3 rounded-lg bg-surface-muted p-3 text-left"
+                >
+                  <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-surface ${locked ? "text-primary" : "text-muted"}`}>
+                    {locked ? <IconLock className="h-5 w-5" /> : <IconLockOpen className="h-5 w-5" />}
+                  </span>
+                  <span>
+                    <span className="block text-sm font-semibold text-ink">
+                      Phòng {n} — {locked ? "Đã khoá" : "Chưa khoá"}
+                    </span>
+                    <span className="block text-xs text-muted">
+                      {locked ? "Bấm ổ khoá để mở khoá." : "Bấm ổ khoá để khoá, tránh kéo nhầm phòng."}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     </>
   );
 }
 
-function InfoRow({ label, value }: { label: string; value: string }) {
+// Link hanh dong kieu Cloudbeds: mui ten + chu xanh, bam mo ra viec tuong ung.
+function ActionLink({ label, onClick }: { label: string; onClick: () => void | Promise<void> }) {
   return (
-    <div className="flex justify-between gap-4">
-      <span className="text-muted">{label}</span>
-      <span className="text-right font-medium text-ink">{value}</span>
-    </div>
+    <button onClick={onClick} className="flex w-full cursor-pointer items-center gap-1.5 py-1 text-left text-sm font-medium text-ink underline hover:text-primary">
+      <IconChevronRight className="h-4 w-4 shrink-0" />
+      {label}
+    </button>
   );
 }
+

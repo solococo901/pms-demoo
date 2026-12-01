@@ -68,7 +68,7 @@ const fmtStayDay = (iso: string) => {
 };
 const overlaps = (aIn: string, aOut: string, bIn: string, bOut: string) => aIn < bOut && bIn < aOut;
 
-const WINDOW = 28; // so ngay hien tren truc (Cloudbeds ~4 tuan)
+const WINDOW = 20; // so ngay hien tren truc — cot rong hon de doc ten don
 
 const HK_DOT: Record<string, string> = {
   clean: "bg-success",
@@ -98,6 +98,8 @@ export default function StaffCalendar() {
   const [rooms, setRooms] = useState<Room[]>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [blocks, setBlocks] = useState<RoomBlock[]>([]);
+  // Phong dang khoa, dang "donId|soPhong" (LOCK1).
+  const [lockedSet, setLockedSet] = useState<Set<string>>(new Set<string>());
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]);
   const [typeNames, setTypeNames] = useState<Record<string, string>>({});
 // Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
@@ -141,6 +143,10 @@ export default function StaffCalendar() {
 
   const selectedBlock = blocks.find((b) => b.id === selectedBlockId) ?? null;
   const typeName = (tid: string) => typeNames[tid] ?? tid;
+  // Don da ket thuc (tra phong / khong den) — thanh cua no ve DUOI khi
+  // trung o voi don dang hoat dong (vd tra phong trong ngay roi co
+  // khach moi vao ngay phong do: thanh don moi phai thay duoc).
+  const ended = (r: Reservation) => r.status === "checked_out" || r.status === "no_show";
 
   // Khi form chan phong mo ra (tao moi hay sua), cuon toi cho no
   // de nguoi dung thay ngay no vua xuat hien (form nam tren dau
@@ -175,7 +181,7 @@ export default function StaffCalendar() {
       const [roomsRes, resRes, rrRes, blocksRes, typesRes, hotelRes, plansRes, invRes, baseRes] = await Promise.all([
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID).order("number"),
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("reservation_rooms").select("reservation_id, room_number"),
+        supabase.from("reservation_rooms").select("reservation_id, room_number, locked"),
         supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_types").select("id, name").eq("hotel_id", HOTEL_ID),
         supabase.from("hotels").select("currency").eq("id", HOTEL_ID).single(),
@@ -198,17 +204,21 @@ export default function StaffCalendar() {
       setTypeNames(tnames);
       if (hotelRes.data?.currency) setCurrency(hotelRes.data.currency);
       const roomsMap = new Map<string, string[]>();
+      const locked = new Set<string>();
       for (const row of rrRes.data ?? []) {
         const list = roomsMap.get(row.reservation_id) ?? [];
         list.push(row.room_number);
         roomsMap.set(row.reservation_id, list);
+        if (row.locked) locked.add(`${row.reservation_id}|${row.room_number}`);
       }
+      setLockedSet(locked);
       setReservations(
         (resRes.data ?? []).map((r) => ({
           id: r.id,
           guestName: r.guest_name,
           guestPhone: r.guest_phone ?? "",
           channelCode: r.channel_code,
+          channexBookingId: r.channex_booking_id ?? undefined,
           paymentCollector: r.payment_collector,
           roomNumbers: roomsMap.get(r.id) ?? [],
           roomTypeId: r.room_type_id,
@@ -684,6 +694,30 @@ export default function StaffCalendar() {
     else if (done < panelUnassigned.length) showToast(`Đã tự gán ${done}/${panelUnassigned.length} đơn, còn lại không đủ phòng trống phù hợp.`, "error");
   }
 
+  // ---------- khoa phong (LOCK1) ----------
+  // Khoa la theo tung phong da gan (don + so phong): phong khoa thi
+  // khong keo doi phong/ngay duoc; mo khoa truoc roi keo. Tu gan
+  // (autoAssignAll) khong can chan vi no chi gan don chua co phong.
+  const isLocked = (reservationId: string, roomNumber: string) =>
+    lockedSet.has(`${reservationId}|${roomNumber}`);
+
+  async function toggleLock(reservationId: string, roomNumber: string) {
+    const key = `${reservationId}|${roomNumber}`;
+    const next = !lockedSet.has(key);
+    const { error } = await supabase
+      .from("reservation_rooms")
+      .update({ locked: next })
+      .eq("reservation_id", reservationId)
+      .eq("room_number", roomNumber);
+    if (error) { showToast("Không lưu được trạng thái khoá: " + error.message, "error"); return; }
+    setLockedSet((prev) => {
+      const s = new Set(prev);
+      if (next) s.add(key); else s.delete(key);
+      return s;
+    });
+    showToast(next ? `Đã khoá phòng ${roomNumber}.` : `Đã mở khoá phòng ${roomNumber}.`, "success");
+  }
+
   // ---------- drop logic (kieu Cloudbeds: keo doi phong/ngay) ----------
   async function handleDrop(roomNumber: string, dayIndex: number) {
     if (!dragging) return;
@@ -695,6 +729,11 @@ export default function StaffCalendar() {
     const newCheckIn = addDays(res.checkIn, shift);
     const newCheckOut = addDays(res.checkOut, shift);
 
+    // Phong dang khoa thi khong keo duoc (doi phong hay doi ngay cung vay).
+    if (dragging.roomNumber !== null && isLocked(res.id, dragging.roomNumber)) {
+      showToast(`Phòng ${dragging.roomNumber} đang khoá — mở khoá trước rồi kéo.`, "error");
+      return;
+    }
     // Kiem tra dung chung: don con keo duoc / ngay khong qua khu /
     // cung loai phong / khong phong hong / khong trung don khac.
     const check = validateDrop(availData, res, roomNumber, newCheckIn, newCheckOut, todayStr);
@@ -752,31 +791,31 @@ export default function StaffCalendar() {
     queueChannexDates([...stayDates(res.checkIn, res.checkOut), ...stayDates(newCheckIn, newCheckOut)]);
   }
 
-  async function setStatus(id: string, status: Reservation["status"]) {
+  async function setStatus(id: string, status: Reservation["status"]): Promise<boolean> {
     const r = reservations.find((x) => x.id === id);
-    if (!r) return;
+    if (!r) return false;
     // Chay qua bo kiem tra dung chung truoc khi doi trang thai
     // (giong trang Dat phong): nhan phong chan khi chua gan phong,
     // phong hong hoac phong chua don; tra phong chan khi con no;
     // huy chi don cho / da xac nhan.
     if (status === "in_house") {
       const check = canCheckIn(availData, r);
-      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`, "Nhận phòng"))) return;
+      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return false; }
+      if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`, "Nhận phòng"))) return false;
     } else if (status === "checked_out") {
       const check = canCheckOut(r);
-      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (check.warnings.length > 0 && !(await askConfirm(check.warnings.join("\n"), "Trả phòng"))) return;
+      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return false; }
+      if (check.warnings.length > 0 && !(await askConfirm(check.warnings.join("\n"), "Trả phòng"))) return false;
     } else if (status === "cancelled") {
       const check = canCancel(r);
-      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (!(await askConfirm(`Huỷ đơn ${r.id} của ${r.guestName}?`, "Huỷ đơn"))) return;
+      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return false; }
+      if (!(await askConfirm(`Huỷ đơn ${r.id} của ${r.guestName}?`, "Huỷ đơn"))) return false;
     } else if (status === "no_show") {
-      if (r.status !== "confirmed") { showToast("Chỉ đánh dấu không đến cho đơn đã xác nhận.", "error"); return; }
-      if (!(await askConfirm(`Đánh dấu khách không đến cho đơn ${r.id} của ${r.guestName}?`, "Đánh dấu không đến"))) return;
+      if (r.status !== "confirmed") { showToast("Chỉ đánh dấu không đến cho đơn đã xác nhận.", "error"); return false; }
+      if (!(await askConfirm(`Đánh dấu khách không đến cho đơn ${r.id} của ${r.guestName}?`, "Đánh dấu không đến"))) return false;
     }
     const { error } = await supabase.from("reservations").update({ status }).eq("id", id);
-    if (error) { showToast("Lưu trạng thái không thành công: " + error.message, "error"); return; }
+    if (error) { showToast("Lưu trạng thái không thành công: " + error.message, "error"); return false; }
     setReservations((prev) => prev.map((x) => (x.id === id ? { ...x, status } : x)));
     // Ghi log doi trang thai don (AUDIT): huy / nhan / tra phong / khong den.
     const logAction = status === "cancelled" ? "booking_cancelled" : status === "in_house" ? "booking_checked_in" : status === "checked_out" ? "booking_checked_out" : "booking_updated";
@@ -796,6 +835,19 @@ export default function StaffCalendar() {
     queueChannexDates(stayDates(r.checkIn, r.checkOut));
     // Tra phong xong: phong dang Sach tu chuyen Chua don (helper khong bao gio lam hong viec tra phong).
     if (status === "checked_out") void markRoomsDirtyAfterCheckout(HOTEL_ID, r.roomNumbers);
+    return true;
+  }
+
+  // ---------- go phong da gan (POPUP2, kieu Cloudbeds "Un-assign room") ----------
+  // Chi go khi khach chua den (pending/confirmed): khach dang o thi khong go duoc.
+  async function unassignRoom(id: string) {
+    const r = reservations.find((x) => x.id === id);
+    if (!r || r.roomNumbers.length === 0) return;
+    if (!(await askConfirm(`Gỡ phòng ${r.roomNumbers.join(", ")} khỏi đơn ${r.id} của ${r.guestName}?`, "Gỡ phòng"))) return;
+    const { error } = await supabase.from("reservation_rooms").delete().eq("reservation_id", id);
+    if (error) { showToast("Gỡ phòng không thành công: " + error.message, "error"); return; }
+    setReservations((prev) => prev.map((x) => (x.id === id ? { ...x, roomNumbers: [] } : x)));
+    showToast(`Đã gỡ phòng ${r.roomNumbers.join(", ")} khỏi đơn.`, "success");
   }
 
   // ---------- derived display data ----------
@@ -1358,6 +1410,7 @@ export default function StaffCalendar() {
                               })}
                             {reservations
                               .filter((r) => r.roomNumbers.includes(room.number) && r.status !== "cancelled")
+                              .sort((a, b) => Number(ended(b)) - Number(ended(a)))
                               .map((r) => {
                                 const startIdx = diffDays(startDate, r.checkIn);
                                 const endIdx = diffDays(startDate, r.checkOut);
@@ -1373,9 +1426,10 @@ export default function StaffCalendar() {
                                     key={r.id + room.number}
                                     reservation={r}
                                     span={spanCells}
+                                    locked={isLocked(r.id, room.number)}
                                     startHalf={startsMid}
                                     hasNotes={!!r.note || (notesCount[r.id] ?? 0) > 0}
-                                    draggable={!["checked_out", "no_show"].includes(r.status)}
+                                    draggable={!["checked_out", "no_show"].includes(r.status) && !isLocked(r.id, room.number)}
                                     onDragStart={() =>
                                       setDragging({ reservationId: r.id, roomNumber: room.number, visibleStart })
                                     }
@@ -1428,6 +1482,9 @@ export default function StaffCalendar() {
           anchor={popupAnchor}
           onClose={closePopup}
           onSetStatus={setStatus}
+          onUnassignRoom={unassignRoom}
+          lockedRooms={selected ? selected.roomNumbers.filter((n) => isLocked(selected.id, n)) : []}
+          onToggleLock={(roomNumber) => { if (selected) toggleLock(selected.id, roomNumber); }}
           onEnterAssignMode={(id) => {
             const b = reservations.find((r) => r.id === id);
             closePopup();

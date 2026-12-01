@@ -3,6 +3,8 @@
 // BULK12 (2026-11-25): them tab "Han che" (ngay o toi thieu + dong ban) ben canh tab "Gia"; mo thang tab Han che bang ?tab=restrictions&mode=stop_sell|min_stay.
 // BULK15 — gop BULKGRID1 (chi hien cot thu co that) + BULK14 (ghi nhat ky tab Han che); dong/mo ban ghi dung action stop_sell_set/removed.
 // BULK16 — luu han che (min-stay) RIENG khoi gia: ghi price = NULL (giu gia da luu neu co), khong con khoa gia suy ra; o chua co gia van luu duoc.
+// BULKTAB36 — tab "Phong trong" thanh tab that trong trang (dong phong hang loat de giam so phong ban); bo tab "Gioi han ban" (gioi han so luong theo kenh khong co trong mo hinh — allotment da bo theo thiet ke 2026-10-22, ban theo kenh dieu khien o trang Kenh ban).
+// MOCKFIX32 — khoi tao plans/roomTypesDb rong + hien "Dang tai..." den khi tai xong (het nhap nhay du lieu mau nhu lo #31 o Dashboard/Lich gia).
 // Khong the card: loai phong + ten loai sat trai, cac o theo thu trong khoang chum phai; Master hien cong thuc suy ra; nut nhanh 30/90/180 ngay, 1 nam, 500 ngay; o nhap hien dau cham ngan cach hang nghin khi go.
 // Gia goc = gia Website; kenh khac suy ra theo % hoa hong, nhap tay la override (xoa de ve lai gia suy ra).
 
@@ -13,17 +15,20 @@ import { useToast } from "@/components/Toast";
 import {
   CHANNELS,
   CHANNEL_FORMULA,
-  RATE_PLANS,
-  ROOM_TYPES,
   applyFormula,
   getFormula,
   inventoryBlockOn,
   resolvePlanPrice,
+  roomBlockOn,
   type BaseRatePeriod,
   type InventoryBlock,
   type RatePlan,
+  type Reservation,
+  type Room,
+  type RoomBlock,
   type RoomType,
 } from "@/lib/mock-data";
+import { isActiveBooking, validateBlock } from "@/lib/booking-rules";
 import { supabase } from "@/lib/supabase";
 import { writeAuditLog } from "@/lib/audit-log";
 import { currentHotelId } from "@/lib/current-hotel";
@@ -41,6 +46,12 @@ const dayParts = (d: string) => {
   return { wd: WEEKDAYS[date.getDay()], dow: date.getDay() };
 };
 const fmt = (n: number) => n.toLocaleString("vi-VN");
+
+// Nhap gia: "456.23" chi lay phan nguyen 456; dau "." sau 3 chu so van la phan cach nghin (1.050.000).
+const parsePriceInput = (raw: string) => {
+  const m = raw.match(/^(\d+)[.,](\d{1,2})$/);
+  return m ? m[1] : raw.replace(/[^\d]/g, "");
+};
 // Hien gia dang nhap co dau cham ngan cach hang nghin (1.500.000) de doc duoc ngay so tien dang go.
 const fmtInput = (v: string) => (v === "" ? "" : Number(v).toLocaleString("vi-VN"));
 const isoLocal = (d: Date) =>
@@ -61,6 +72,22 @@ function nextMonthRange(): { from: string; to: string } {
 
 type Restriction = { stopSell?: boolean; minStay?: number; maxStay?: number; cta?: boolean; ctd?: boolean };
 type RestrMode = "min_stay" | "max_stay" | "cta" | "ctd" | "stop_sell";
+// Nhan + mo ta ngan cho tung che do o tab Han che — hien ngay duoi
+// o chon de nguoi dung thay ro minh dang sua han che nao.
+const RESTR_MODE_LABEL: Record<RestrMode, string> = {
+  min_stay: "Ngày ở tối thiểu",
+  max_stay: "Ngày ở tối đa",
+  cta: "Đóng ngày đến (CTA)",
+  ctd: "Đóng ngày đi (CTD)",
+  stop_sell: "Ngừng bán / Mở bán lại",
+};
+const RESTR_MODE_HINT: Record<RestrMode, string> = {
+  min_stay: "Khách phải ở ít nhất từng này đêm nếu nhận phòng vào ngày đó.",
+  max_stay: "Khách không được ở quá từng này đêm nếu nhận phòng vào ngày đó.",
+  cta: "Khách không được nhận phòng vào những ngày đã đóng.",
+  ctd: "Khách không được trả phòng vào những ngày đã đóng.",
+  stop_sell: "Đóng hoặc mở bán phòng trên kênh đã chọn cho từng thứ trong tuần.",
+};
 type CellKey = string; // `${planId}|${date}`
 const keyOf = (planId: string, date: string): CellKey => `${planId}|${date}`;
 type UndoCell = { planId: string; date: string; price?: number; hadPrice: boolean };
@@ -72,8 +99,9 @@ export default function BulkRatesPage() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
 
-  const [plans, setPlans] = useState<RatePlan[]>(RATE_PLANS.map((p) => ({ ...p, prices: { ...p.prices } })));
-  const [roomTypesDb, setRoomTypesDb] = useState<RoomType[]>(ROOM_TYPES);
+  const [plans, setPlans] = useState<RatePlan[]>([]);
+  const [roomTypesDb, setRoomTypesDb] = useState<RoomType[]>([]);
+  const [loading, setLoading] = useState(true);
   const [restrictions, setRestrictions] = useState<Record<CellKey, Restriction>>({});
   const [overrides, setOverrides] = useState<Record<CellKey, number>>({}); // gia sua tay cua goi suy ra
   const [storedPrices, setStoredPrices] = useState<Record<CellKey, number | null>>({}); // gia goc luu trong rate_prices (null = dong chi co han che, khong khoa gia)
@@ -84,7 +112,7 @@ export default function BulkRatesPage() {
   const [typeIds, setTypeIds] = useState<string[]>([]); // rong = tat ca loai phong
   const [range, setRange] = useState<{ from: string; to: string }>(() => nextMonthRange());
   const [values, setValues] = useState<Record<string, string>>({}); // `${typeId}|${dow}` -> gia nhap
-  const [bigTab, setBigTab] = useState<"price" | "restrictions">("price");
+  const [bigTab, setBigTab] = useState<"price" | "restrictions" | "availability">("price");
   const [restrMode, setRestrMode] = useState<RestrMode>("min_stay");
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]); // cac block dong ban
   const [restrValues, setRestrValues] = useState<Record<string, string>>({}); // `${typeId}|${dow}` -> so dem toi thieu nhap
@@ -92,6 +120,11 @@ export default function BulkRatesPage() {
   const [ctaValues, setCtaValues] = useState<Record<string, "on" | "off">>({}); // `${typeId}|${dow}` -> "on" = dong ngay den, "off" = mo ngay den (khong co = giu nguyen)
   const [ctdValues, setCtdValues] = useState<Record<string, "on" | "off">>({}); // `${typeId}|${dow}` -> "on" = dong ngay di, "off" = mo ngay di (khong co = giu nguyen)
   const [stopValues, setStopValues] = useState<Record<string, "block" | "unblock">>({}); // `${typeId}|${dow}` -> "block" = dong ban, "unblock" = mo lai (khong co = giu nguyen)
+  const [roomsDb, setRoomsDb] = useState<Room[]>([]);
+  const [roomBlocksDb, setRoomBlocksDb] = useState<RoomBlock[]>([]);
+  const [reservationsDb, setReservationsDb] = useState<Reservation[]>([]);
+  const [availValues, setAvailValues] = useState<Record<string, string>>({}); // `${typeId}|${dow}` -> so phong muon dong
+  const [availKind, setAvailKind] = useState<"out_of_order" | "out_of_service">("out_of_order");
   const [showTypeFilter, setShowTypeFilter] = useState(false);
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -110,13 +143,38 @@ export default function BulkRatesPage() {
   // ---------- Supabase: load plans + daily prices on mount ----------
   useEffect(() => {
     (async () => {
-      const [typesRes, plansRes, baseRes, invRes] = await Promise.all([
+      const [typesRes, plansRes, baseRes, invRes, roomsRes] = await Promise.all([
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
+        supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID).order("number"),
       ]);
-      const loadErr = plansRes.error ?? baseRes.error ?? invRes.error;
+      // Don dat phong + phong da gan + lan chan phong (can de tinh phong con trong
+      // va kiem tra trung khi dong phong). Supabase tra toi da 1000 dong/lan — lay theo trang.
+      // Bang reservation_rooms khong co hotel_id nen tai het roi loc theo don cua khach san nay.
+      let allResRows: { id: string; guest_name: string; guest_phone: string; channel_code: string; payment_collector: string; room_type_id: string; rate_plan_id: string; check_in: string; check_out: string; adults: number; children: number; total_amount: number; paid_amount: number; status: string; booked_at: string; note: string }[] = [];
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).range(from, from + 999);
+        if (error) { setDbError(error.message ?? "Không đọc được đơn đặt phòng"); return; }
+        allResRows = [...allResRows, ...(data ?? [])];
+        if (!data || data.length < 1000) break;
+      }
+      let allRrRows: { reservation_id: string; room_number: string }[] = [];
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabase.from("reservation_rooms").select("reservation_id, room_number").range(from, from + 999);
+        if (error) { setDbError(error.message ?? "Không đọc được phòng đã gán"); return; }
+        allRrRows = [...allRrRows, ...(data ?? [])];
+        if (!data || data.length < 1000) break;
+      }
+      let allBlockRows: { id: string; room_number: string; from_date: string; to_date: string; kind: string; reason: string }[] = [];
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID).range(from, from + 999);
+        if (error) { setDbError(error.message ?? "Không đọc được lần chặn phòng"); return; }
+        allBlockRows = [...allBlockRows, ...(data ?? [])];
+        if (!data || data.length < 1000) break;
+      }
+      const loadErr = plansRes.error ?? baseRes.error ?? invRes.error ?? roomsRes.error;
       if (loadErr) {
         setDbError(loadErr.message ?? "Không đọc được dữ liệu");
         return;
@@ -218,7 +276,46 @@ export default function BulkRatesPage() {
         to: r.to_date,
         reason: r.reason ?? undefined,
       })));
-    })();
+      setRoomsDb((roomsRes.data ?? []).map((r) => ({
+        number: r.number,
+        roomTypeId: r.room_type_id,
+        housekeepingStatus: r.housekeeping_status as Room["housekeepingStatus"],
+      })));
+      setRoomBlocksDb(allBlockRows.map((b) => ({
+        id: b.id,
+        roomNumber: b.room_number,
+        from: b.from_date,
+        to: b.to_date,
+        kind: b.kind as RoomBlock["kind"],
+        reason: b.reason ?? "",
+      })));
+      const roomsMap = new Map<string, string[]>();
+      for (const row of allRrRows) {
+        const list = roomsMap.get(row.reservation_id) ?? [];
+        list.push(row.room_number);
+        roomsMap.set(row.reservation_id, list);
+      }
+      setReservationsDb(allResRows.map((r) => ({
+        id: r.id,
+        guestName: r.guest_name,
+        guestPhone: r.guest_phone ?? "",
+        channelCode: r.channel_code,
+        paymentCollector: r.payment_collector as Reservation["paymentCollector"],
+        roomNumbers: roomsMap.get(r.id) ?? [],
+        roomTypeId: r.room_type_id,
+        ratePlanId: r.rate_plan_id ?? "",
+        checkIn: r.check_in,
+        checkOut: r.check_out,
+        guests: (r.adults ?? 0) + (r.children ?? 0),
+        adults: r.adults,
+        children: r.children,
+        totalAmount: r.total_amount,
+        paidAmount: r.paid_amount,
+        status: r.status as Reservation["status"],
+        createdAt: String(r.booked_at).slice(0, 10),
+        note: r.note ?? undefined,
+      })));
+    })().finally(() => setLoading(false));
   }, []);
 
   // Prefill tu nut Sua nhanh o Lich gia: ?type=<id>&from=<yyyy-mm-dd>&to=<yyyy-mm-dd>&channel=<code>
@@ -237,7 +334,7 @@ export default function BulkRatesPage() {
     if (tab === "restrictions") {
       setBigTab("restrictions");
       if (mode === "stop_sell" || mode === "min_stay" || mode === "max_stay" || mode === "cta" || mode === "ctd") setRestrMode(mode as RestrMode);
-    }
+    } else if (tab === "availability") setBigTab("availability");
   }, []);
 
   // Gia hien thi cua 1 o: goi goc lay gia sua tay (neu co), khong co thi gia goc
@@ -558,11 +655,50 @@ export default function BulkRatesPage() {
     return false;
   }
 
+  // ---------- tab Phong trong ----------
+  // So phong con trong cua 1 loai phong vao 1 ngay — giong cong thuc o Lich gia
+  // (phong hong tru, phong tam dong khong tru, don dang giu tru).
+  const roomTypeOf = (num: string) => roomsDb.find((r) => r.number === num)?.roomTypeId;
+  function availOn(typeId: string, date: string): number {
+    const typeRooms = roomsDb.filter((r) => r.roomTypeId === typeId);
+    const sellable = typeRooms.filter((r) => !roomBlockOn(roomBlocksDb, r.number, date, "out_of_order")).length;
+    let used = 0;
+    for (const r of reservationsDb) {
+      if (!isActiveBooking(r)) continue;
+      if (!(r.checkIn <= date && date < r.checkOut)) continue;
+      const inType = r.roomNumbers.filter((n) => roomTypeOf(n) === typeId).length;
+      used += inType > 0 ? inType : r.roomNumbers.length === 0 && r.roomTypeId === typeId ? 1 : 0;
+    }
+    return sellable - used;
+  }
+  // So phong con trong nho nhat cua 1 thu trong khoang ngay — hien nho duoi o nhap.
+  function currentWeekdayAvail(typeId: string, dow: number): number | undefined {
+    if (!range.from || !range.to || range.to < range.from) return undefined;
+    let min: number | undefined = undefined;
+    for (const date of rangeDates(range.from, range.to)) {
+      if (dayParts(date).dow !== dow) continue;
+      const v = availOn(typeId, date);
+      min = min === undefined ? v : Math.min(min, v);
+    }
+    return min;
+  }
+  // Chep so phong Thu 2 sang cac ngay con lai (giong copyRestrMonday).
+  function copyAvailMonday(typeId: string) {
+    const mon = (availValues[`${typeId}|1`] ?? "").trim();
+    if (!mon) return;
+    setAvailValues((prev) => {
+      const next = { ...prev };
+      for (const dow of [2, 3, 4, 5, 6, 0]) next[`${typeId}|${dow}`] = mon;
+      return next;
+    });
+  }
+
   // Doi tab / doi che do thi xoa gia tri da nhap o tab/che do cu de khong luu nham.
-  function switchBigTab(tab: "price" | "restrictions") {
+  function switchBigTab(tab: "price" | "restrictions" | "availability") {
     if (tab === bigTab) return;
-    if (tab === "restrictions") setValues({});
-    else { setRestrValues({}); setMaxValues({}); setCtaValues({}); setCtdValues({}); setStopValues({}); }
+    if (tab === "restrictions") { setValues({}); setAvailValues({}); }
+    else if (tab === "availability") { setValues({}); setRestrValues({}); setMaxValues({}); setCtaValues({}); setCtdValues({}); setStopValues({}); }
+    else { setRestrValues({}); setMaxValues({}); setCtaValues({}); setCtdValues({}); setStopValues({}); setAvailValues({}); }
     setBigTab(tab);
   }
   function switchRestrMode(mode: RestrMode) {
@@ -573,6 +709,7 @@ export default function BulkRatesPage() {
     if (mode !== "ctd") setCtdValues({});
     if (mode !== "stop_sell") setStopValues({});
     setRestrMode(mode);
+    showToast(`Đã chọn: ${RESTR_MODE_LABEL[mode]}.`, "info");
   }
 
   // Chep so dem toi thieu Thu 2 sang cac ngay con lai (giong copyMonday cua tab Gia).
@@ -694,6 +831,39 @@ export default function BulkRatesPage() {
     return list;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bigTab, restrMode, selectedTypes, range, restrValues, maxValues, ctaValues, ctdValues, stopValues, invBlocks, channel, restrictions, plans]);
+
+  // So lan chan phong se tao (de mo/khoa nut Cap nhat): moi o nhap N phong
+  // tren 1 thu -> N phong x moi ngay co thu do trong khoang. Phong duoc chon
+  // tu dong (so nho truoc) trong so phong dang trong vao ngay do; ngay nao
+  // khong du phong trong thi chi dong so phong con lai (ghi vao shortfalls).
+  const availTargets = useMemo(() => {
+    const list: { typeId: string; roomNumber: string; date: string }[] = [];
+    const shortfalls: { typeId: string; date: string; wanted: number; got: number }[] = [];
+    if (bigTab !== "availability") return { list, shortfalls };
+    if (!range.from || !range.to || range.to < range.from) return { list, shortfalls };
+    for (const type of selectedTypes) {
+      const total = roomsDb.filter((r) => r.roomTypeId === type.id).length;
+      for (let dow = 0; dow <= 6; dow++) {
+        const raw = (availValues[`${type.id}|${dow}`] ?? "").trim();
+        if (!raw || !/^\d+$/.test(raw)) continue;
+        const want = Math.min(Number(raw), total);
+        if (want < 1) continue;
+        for (const date of rangeDates(range.from, range.to)) {
+          if (dayParts(date).dow !== dow) continue;
+          const free = roomsDb
+            .filter((r) => r.roomTypeId === type.id)
+            .map((r) => r.number)
+            .filter((num) => !roomBlockOn(roomBlocksDb, num, date) && !reservationsDb.some((res) => isActiveBooking(res) && res.roomNumbers.includes(num) && res.checkIn <= date && date < res.checkOut))
+            .sort();
+          const picked = free.slice(0, want);
+          if (picked.length < want) shortfalls.push({ typeId: type.id, date, wanted: want, got: picked.length });
+          for (const num of picked) list.push({ typeId: type.id, roomNumber: num, date });
+        }
+      }
+    }
+    return { list, shortfalls };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bigTab, selectedTypes, range, availValues, roomsDb, roomBlocksDb, reservationsDb]);
 
   // ---------- luu hang loat tab Han che (co Hoan tac) ----------
   async function saveRestrictions() {
@@ -1024,9 +1194,81 @@ export default function BulkRatesPage() {
     setProgress(0);
   }
 
+  // ---------- luu hang loat tab Phong trong (co Hoan tac) ----------
+  // Dong N phong / loai phong / thu: tao 1 dong room_blocks cho moi phong moi ngay.
+  // Phong co khach hoac da bi chan thi bo qua (validateBlock) va bao lai o thong bao.
+  async function saveAvailability() {
+    if (saving || availTargets.list.length === 0) return;
+    setSaving(true);
+    setProgress(0);
+    const createdIds: string[] = [];
+    const createdBlocks: RoomBlock[] = [];
+    const changedDates = new Set<string>();
+    const savedTypes = new Set<string>();
+    const savedRooms = new Set<string>();
+    let done = 0;
+    let skipped = 0;
+    for (const t of availTargets.list) {
+      const check = validateBlock(reservationsDb, t.roomNumber, t.date, t.date, roomBlocksDb);
+      if (!check.ok) { skipped++; continue; }
+      const nb: RoomBlock = {
+        id: `blk-${Date.now()}-${done}`,
+        roomNumber: t.roomNumber,
+        from: t.date,
+        to: t.date,
+        kind: availKind,
+        reason: "Đóng hàng loạt",
+      };
+      const { error } = await supabase.from("room_blocks").insert({
+        id: nb.id, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
+        room_number: nb.roomNumber, from_date: nb.from, to_date: nb.to, kind: nb.kind, reason: nb.reason,
+      });
+      if (error) { skipped++; continue; }
+      createdIds.push(nb.id);
+      createdBlocks.push(nb);
+      changedDates.add(t.date);
+      savedTypes.add(t.typeId);
+      savedRooms.add(t.roomNumber);
+      done++;
+      setProgress(Math.round((done / availTargets.list.length) * 100));
+    }
+    setProgress(100);
+    setRoomBlocksDb((prev) => [...prev, ...createdBlocks]);
+    if (availKind === "out_of_order") queueChannexDates([...changedDates], HOTEL_ID);
+    if (done > 0) {
+      const typeNames = [...savedTypes].map((id) => roomTypesDb.find((t) => t.id === id)?.name ?? id).join(", ");
+      writeAuditLog({
+        hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "room_blocked", entityType: "room_block", entityId: createdIds[0],
+        summary: `Đóng phòng hàng loạt ${typeNames} · ${availKind === "out_of_order" ? "Phòng hỏng" : "Tạm đóng"} · ${range.from} ~ ${range.to}: ${createdBlocks.length} lượt chặn (${[...savedRooms].sort().join(", ")})`,
+        details: { roomTypeIds: [...savedTypes], roomNumbers: [...savedRooms].sort(), from: range.from, to: range.to, kind: availKind, blocks: createdBlocks.length },
+      });
+    }
+    const shortNote = availTargets.shortfalls.length > 0
+      ? ` Có ${availTargets.shortfalls.length} ngày không đủ phòng trống để đóng (đã đóng số phòng còn trống).`
+      : "";
+    const skipNote = skipped > 0 ? ` ${skipped} lượt bị bỏ qua (phòng đã có khách hoặc đã bị chặn).` : "";
+    showToast(
+      `Đã đóng ${createdBlocks.length} lượt phòng cho ${savedTypes.size} loại phòng, ${changedDates.size} ngày.${shortNote}${skipNote}`,
+      "success",
+      () => {
+        setRoomBlocksDb((prev) => prev.filter((b) => !createdIds.includes(b.id)));
+        void (async () => {
+          await Promise.all(createdIds.map((id) => supabase.from("room_blocks").delete().eq("id", id)));
+          if (availKind === "out_of_order") queueChannexDates([...changedDates], HOTEL_ID);
+        })();
+        showToast("Đã hoàn tác.");
+      }
+    );
+    setAvailValues({});
+    setSaving(false);
+    setProgress(0);
+  }
+
   const rangeText = range.from && range.to ? `${range.from} ~ ${range.to}` : "";
   const shownChips = selectedTypes.slice(0, 3);
   const extraChips = selectedTypes.length - shownChips.length;
+
+  if (loading) return <p className="p-6 text-sm text-muted">Đang tải trang cập nhật giá...</p>;
 
   return (
     <div className="bg-surface px-5 pb-6 pt-4">
@@ -1037,19 +1279,18 @@ export default function BulkRatesPage() {
           </Link>
           <h1 className="mt-1 flex items-center gap-1.5 text-xl font-bold text-ink"><IconZap className="h-5 w-5" /> Cập nhật giá hàng loạt</h1>
         </div>
-        <button onClick={() => void (bigTab === "price" ? saveAll() : saveRestrictions())} disabled={saving || (bigTab === "price" ? targets.length === 0 : restrTargets.length === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
+        <button onClick={() => void (bigTab === "price" ? saveAll() : bigTab === "availability" ? saveAvailability() : saveRestrictions())} disabled={saving || (bigTab === "price" ? targets.length === 0 : bigTab === "availability" ? availTargets.list.length === 0 : restrTargets.length === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
           {saving ? `Đang lưu… ${progress}%` : "Cập nhật"}
         </button>
       </div>
 
       {dbError && <div className="mt-3 rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger">{dbError}</div>}
 
-      {/* Tab lon kieu ezCloud — "Gia" + "Han che" lam ngay trong trang nay; "Phong trong" + "Gioi han ban" van la Link */}
-      <div className="mt-4 grid grid-cols-4 border-b border-line text-center text-sm font-semibold">
-        <Link href={`/${HOTEL_ID}/inventory`} className="pb-2 text-muted hover:text-ink">Phòng trống</Link>
+      {/* Tab lon — ca 3 tab sua ngay trong trang nay, khong con tab nao nhay sang trang khac */}
+      <div className="mt-4 grid grid-cols-3 border-b border-line text-center text-sm font-semibold">
+        <button onClick={() => switchBigTab("availability")} className={bigTab === "availability" ? "border-b-2 border-primary pb-2 text-primary" : "pb-2 text-muted hover:text-ink"}>Phòng trống</button>
         <button onClick={() => switchBigTab("price")} className={bigTab === "price" ? "border-b-2 border-primary pb-2 text-primary" : "pb-2 text-muted hover:text-ink"}>Giá</button>
         <button onClick={() => switchBigTab("restrictions")} className={bigTab === "restrictions" ? "border-b-2 border-primary pb-2 text-primary" : "pb-2 text-muted hover:text-ink"}>Hạn chế</button>
-        <Link href={`/${HOTEL_ID}/inventory`} className="pb-2 text-muted hover:text-ink">Giới hạn bán</Link>
       </div>
 
       {/* Tab con — chi "Gia phong" lam viec duoc; an o tab Han che */}
@@ -1145,6 +1386,7 @@ export default function BulkRatesPage() {
 
       {/* Chon cap nhat o tab Han che + chon nhanh checkbox dong ban */}
       {bigTab === "restrictions" && (
+        <>
         <div className="mt-4 flex flex-wrap items-center gap-5 text-sm">
           <label className="flex items-center gap-2">
             <span className="font-bold text-ink">Chọn cập nhật</span>
@@ -1170,6 +1412,24 @@ export default function BulkRatesPage() {
               <button onClick={() => setBoolQuick(restrMode, "weekend")} className="font-semibold text-primary hover:underline">Chỉ cuối tuần (T7, CN)</button>
             </span>
           )}
+        </div>
+        <p className="mt-2 text-xs text-muted">
+          Đang sửa: <span className="font-semibold text-primary">{RESTR_MODE_LABEL[restrMode]}</span> — {RESTR_MODE_HINT[restrMode]}
+        </p>
+        </>
+      )}
+
+      {/* Chon loai dong phong o tab Phong trong */}
+      {bigTab === "availability" && (
+        <div className="mt-4 flex flex-wrap items-center gap-5 text-sm">
+          <label className="flex items-center gap-2">
+            <span className="font-bold text-ink">Đóng phòng dạng</span>
+            <select value={availKind} onChange={(e) => setAvailKind(e.target.value as "out_of_order" | "out_of_service")} className={`${inputCls} text-sm`} disabled={saving}>
+              <option value="out_of_order">Phòng hỏng (trừ tồn, đẩy lên kênh)</option>
+              <option value="out_of_service">Tạm đóng (chỉ nội bộ)</option>
+            </select>
+          </label>
+          <span className="text-xs text-muted">Chặn phòng áp dụng cho mọi kênh — phòng đã chặn thì kênh nào cũng không bán được. Mở lại phòng đã chặn ở trang Lịch phòng hoặc Chặn phòng &amp; Đóng bán.</span>
         </div>
       )}
 
@@ -1220,10 +1480,10 @@ export default function BulkRatesPage() {
                     <div key={dow} className="w-[104px]">
                       <input
                         type="text"
-                        inputMode="numeric"
+                        inputMode="decimal"
                         value={fmtInput(values[`${type.id}|${dow}`] ?? "")}
                         onChange={(e) => {
-                          const v = e.target.value.replace(/[^\d]/g, "");
+                          const v = parsePriceInput(e.target.value);
                           setValues((prev) => ({ ...prev, [`${type.id}|${dow}`]: v }));
                         }}
                         disabled={saving}
@@ -1409,12 +1669,76 @@ export default function BulkRatesPage() {
         </div>
       ))}
 
+      {/* Tung loai phong 1 khoi: phong trong — nhap so phong muon dong theo T2-CN */}
+      {bigTab === "availability" && selectedTypes.map((type) => {
+        const total = roomsDb.filter((r) => r.roomTypeId === type.id).length;
+        return (
+        <div key={type.id} className="border-t border-line py-3">
+          <div className="flex items-start justify-between gap-6">
+            <div className="shrink-0 pt-1">
+              <div className="text-[15px] font-bold text-primary">{type.name}</div>
+              <div className="mt-1 text-sm text-ink">{range.from && range.to ? `${range.from} - ${range.to}` : "Chưa chọn khoảng ngày"}</div>
+              <div className="mt-1 text-xs text-muted">{total > 0 ? `Có ${total} phòng` : "Chưa có phòng vật lý"}</div>
+            </div>
+            <div className="shrink-0">
+              <div className="mb-1 flex items-center justify-end gap-1.5 text-sm">
+                <span className="font-semibold text-ink">Đóng phòng</span>
+              </div>
+              <div className="flex items-start gap-2">
+                <button
+                  onClick={() => copyAvailMonday(type.id)}
+                  disabled={saving || !(availValues[`${type.id}|1`] ?? "").trim()}
+                  className="mt-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded bg-primary text-white disabled:opacity-40"
+                  title="Chép số phòng Thứ 2 sang các ngày còn lại trong hàng này"
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
+                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                </button>
+                {visibleDows.map((dow) => {
+                  const cur = currentWeekdayAvail(type.id, dow);
+                  return (
+                    <div key={dow} className="w-[104px]">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={availValues[`${type.id}|${dow}`] ?? ""}
+                        onChange={(e) => {
+                          const v = e.target.value.replace(/[^\d]/g, "");
+                          const n = v === "" ? "" : String(Math.min(Number(v), total));
+                          setAvailValues((prev) => ({ ...prev, [`${type.id}|${dow}`]: n }));
+                        }}
+                        disabled={saving || total === 0}
+                        placeholder="—"
+                        className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums`}
+                      />
+                      <span className="mt-0.5 block text-center text-[11px] text-subtle">
+                        {cur !== undefined ? `còn ${cur} phòng` : "—"}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+        );
+      })}
+
       {/* Nut luu cuoi trang — goi ham luu theo tab dang mo */}
       <div className="mt-4 flex items-center justify-end gap-3 border-t border-line pt-4">
         {bigTab === "price" ? (
           targets.length > 0 && (
             <span className="text-sm">
               Sẽ lưu <b>{targets.length} ô giá</b> · {chName}
+              {rangeText ? ` · ${rangeText}` : ""}
+            </span>
+          )
+        ) : bigTab === "availability" ? (
+          availTargets.list.length > 0 && (
+            <span className="text-sm">
+              Sẽ đóng <b>{availTargets.list.length} lượt phòng</b>
               {rangeText ? ` · ${rangeText}` : ""}
             </span>
           )
@@ -1426,7 +1750,7 @@ export default function BulkRatesPage() {
             </span>
           )
         )}
-        <button onClick={() => void (bigTab === "price" ? saveAll() : saveRestrictions())} disabled={saving || (bigTab === "price" ? targets.length === 0 : restrTargets.length === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
+        <button onClick={() => void (bigTab === "price" ? saveAll() : bigTab === "availability" ? saveAvailability() : saveRestrictions())} disabled={saving || (bigTab === "price" ? targets.length === 0 : bigTab === "availability" ? availTargets.list.length === 0 : restrTargets.length === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
           {saving ? `Đang lưu… ${progress}%` : "Cập nhật"}
         </button>
       </div>

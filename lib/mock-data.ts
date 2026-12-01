@@ -310,9 +310,12 @@ export const getFormula = (id?: string): PriceFormula | undefined => {
   return { id, name: value >= 0 ? `Cao hơn gói gốc ${value}%` : `Rẻ hơn gói gốc ${-value}%`, kind: "percent", value };
 };
 
-export const applyFormula = (price: number, formula: PriceFormula): number => {
+// Lam tron theo tien te: VND tron nghin (1.050.000), tien khac giu 2 so le
+// (USD 100 + 15% = 115,00 — tron nghin cu se thanh 0 roi mat gia).
+// Khong truyen currency thi mac dinh VND — moi cho goi cu giu nguyen.
+export const applyFormula = (price: number, formula: PriceFormula, currency = "VND"): number => {
   const raw = formula.kind === "percent" ? price * (1 + formula.value / 100) : price + formula.value;
-  return Math.round(raw / 1000) * 1000;
+  return currency === "VND" ? Math.round(raw / 1000) * 1000 : Math.round(raw * 100) / 100;
 };
 
 // Giai doan gia goc (Base Rate): 1 loai phong co nhieu giai doan (tu-den-gia).
@@ -331,7 +334,8 @@ export const resolvePlanPrice = (
   date: string,
   allPlans: RatePlan[],
   overrides?: Record<string, number>,
-  baseRatePeriods?: BaseRatePeriod[]
+  baseRatePeriods?: BaseRatePeriod[],
+  currency = "VND"
 ): number | undefined => {
   // Gia luu rieng (chi khi co gia that, khac null).
   const stored = plan.derivedFromId
@@ -341,7 +345,7 @@ export const resolvePlanPrice = (
   const period = baseRatePeriods?.find((x) => x.roomTypeId === plan.roomTypeId && x.from <= date && date <= x.to);
   if (!period) return undefined;
   const formula = getFormula(plan.formulaId);
-  return formula ? applyFormula(period.price, formula) : period.price;
+  return formula ? applyFormula(period.price, formula, currency) : period.price;
 };
 
 export const mealPlanLabel = (plan: RatePlan): string =>
@@ -380,6 +384,7 @@ export type Reservation = {
   status: ReservationStatus;
   createdAt: string; // date the booking was made ("Date Booked" column)
   note?: string;
+  channexBookingId?: string; // ma don ben kenh OTA (vd Booking.com ID)
 };
 
 export const RESERVATIONS: Reservation[] = [
