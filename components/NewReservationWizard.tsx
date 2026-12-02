@@ -20,6 +20,7 @@ import {
   type Reservation,
   type Room,
   type RoomBlock,
+  type RoomHold,
   type RoomType,
 } from "@/lib/mock-data";
 import {
@@ -47,6 +48,7 @@ type WizardProps = {
   ratePlans: RatePlan[];
   reservations: Reservation[];
   roomBlocks: RoomBlock[];
+  holds: RoomHold[];
   invBlocks: InventoryBlock[];
   priceOverrides: Record<string, number>;
   baseRatePeriods: BaseRatePeriod[];
@@ -101,6 +103,7 @@ export default function NewReservationWizard({
   ratePlans,
   reservations,
   roomBlocks,
+  holds,
   invBlocks,
   priceOverrides,
   baseRatePeriods,
@@ -131,6 +134,9 @@ export default function NewReservationWizard({
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
   const [createdCodes, setCreatedCodes] = useState<string[]>([]);
+  // Giu phong dang chuyen thanh don (mo tu Lich phong): loai no ra khoi
+  // ton khi kiem tra, de phong giu khong tu chan chinh no.
+  const [convertHold, setConvertHold] = useState<RoomHold | null>(null);
 
   // Ngay hom nay that theo gio dia phuong (tinh o client, sau khi mount).
   useEffect(() => {
@@ -138,6 +144,44 @@ export default function NewReservationWizard({
     setTodayStr(t);
     setCheckIn(t);
     setCheckOut(addDays(t, 1));
+    // Mo tu 1 giu phong tren Lich phong: dien san ten / sdt / ngay / phong.
+    let holdId: string | null = null;
+    try { holdId = window.sessionStorage.getItem("pms-hold-to-booking"); } catch { /* bo qua */ }
+    if (!holdId) return;
+    try { window.sessionStorage.removeItem("pms-hold-to-booking"); } catch { /* bo qua */ }
+    (async () => {
+      const { data } = await supabase.from("room_holds").select("*").eq("id", holdId).single();
+      if (!data || data.status !== "active") return;
+      const hold: RoomHold = {
+        id: data.id, roomNumber: data.room_number, from: data.from_date, to: data.to_date,
+        guestName: data.guest_name ?? "", guestPhone: data.guest_phone ?? "",
+        reason: data.reason ?? "", expiresAt: data.expires_at, status: data.status,
+      };
+      setConvertHold(hold);
+      setCheckIn(hold.from);
+      setCheckOut(addDays(hold.to, 1));
+      setGuestName(hold.guestName);
+      setGuestPhone(hold.guestPhone);
+      setSearched(true);
+      const room = rooms.find((r) => r.number === hold.roomNumber);
+      if (!room) return;
+      const plan = standardPlanFor("frontdesk", room.roomTypeId);
+      if (!plan) return;
+      const bd = priceBreakdown(plan, ratePlans, hold.from, addDays(hold.to, 1), 2, 0, priceOverrides, baseRatePeriods);
+      if (!bd || bd.unpriced.length > 0) return;
+      setCart([{
+        key: `ci-${Date.now()}`,
+        roomTypeId: room.roomTypeId,
+        planId: plan.id,
+        adults: 2,
+        children: 0,
+        roomNumber: hold.roomNumber,
+        status: "confirmed",
+      }]);
+      setStep(2);
+      setMaxStep(2);
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const nights = nightsBetween(checkIn, checkOut);
@@ -147,8 +191,8 @@ export default function NewReservationWizard({
       : `${Math.round(n).toLocaleString("vi-VN")}₫`;
 
   const avail: AvailabilityData = useMemo(
-    () => ({ rooms, reservations, blocks: roomBlocks, invBlocks }),
-    [rooms, reservations, roomBlocks, invBlocks],
+    () => ({ rooms, reservations, blocks: roomBlocks, invBlocks, holds: convertHold ? holds.filter((h) => h.id !== convertHold.id) : holds }),
+    [rooms, reservations, roomBlocks, invBlocks, holds, convertHold],
   );
 
   const plansFor = (channelCode: string, roomTypeId: string) =>
@@ -405,6 +449,18 @@ export default function NewReservationWizard({
         if (fiErr) showToast("Đơn đã tạo nhưng lưu dịch vụ thêm không thành công: " + fiErr.message, "error");
       }
     }
+    if (convertHold) {
+      await supabase.from("room_holds").update({ status: "converted" }).eq("id", convertHold.id);
+      await writeAuditLog({
+        hotelId, accountId,
+        action: "room_hold_converted",
+        entityType: "room_hold",
+        entityId: convertHold.id,
+        summary: `Giữ phòng ${convertHold.roomNumber} → đơn ${codes.join(", ")}`,
+        details: { holdId: convertHold.id, roomNumber: convertHold.roomNumber, reservationIds: codes },
+      });
+      setConvertHold(null);
+    }
     queueChannexDates(stayDates(checkIn, checkOut));
     setCreating(false);
     setCreatedCodes(codes);
@@ -415,6 +471,7 @@ export default function NewReservationWizard({
     setMaxStep(1);
     setSearched(false);
     setRowGuests({});
+    setConvertHold(null);
     setCart([]);
     setNote("");
     setGuestName("");

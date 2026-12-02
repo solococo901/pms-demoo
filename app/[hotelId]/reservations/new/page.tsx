@@ -11,7 +11,7 @@ import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import NewReservationWizard from "@/components/NewReservationWizard";
-import { type StayRestrictions } from "@/lib/booking-rules";
+import { isHoldLive, releaseExpiredHolds, type StayRestrictions } from "@/lib/booking-rules";
 import {
   resolvePlanPrice,
   type BaseRatePeriod,
@@ -20,6 +20,7 @@ import {
   type Reservation,
   type Room,
   type RoomBlock,
+  type RoomHold,
   type RoomType,
 } from "@/lib/mock-data";
 
@@ -38,6 +39,7 @@ export default function NewReservationPage() {
   const [ratePlans, setRatePlans] = useState<RatePlan[]>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [roomBlocks, setRoomBlocks] = useState<RoomBlock[]>([]);
+  const [holds, setHolds] = useState<RoomHold[]>([]);
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]);
   const [priceOverrides, setPriceOverrides] = useState<Record<string, number>>({});
   const [baseRatePeriods, setBaseRatePeriods] = useState<BaseRatePeriod[]>([]);
@@ -45,7 +47,8 @@ export default function NewReservationPage() {
 
   useEffect(() => {
     (async () => {
-      const [res, rr, typesRes, roomsRes, plansRes, blocksRes, invRes, baseRes] = await Promise.all([
+      void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
+      const [res, rr, typesRes, roomsRes, plansRes, blocksRes, invRes, baseRes, holdsRes] = await Promise.all([
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("booked_at", { ascending: false }),
         supabase.from("reservation_rooms").select("reservation_id, room_number"),
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
@@ -54,6 +57,7 @@ export default function NewReservationPage() {
         supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
+        supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
       ]);
       const firstErr =
         res.error ?? rr.error ?? typesRes.error ?? roomsRes.error ?? plansRes.error ?? blocksRes.error ?? invRes.error ?? baseRes.error;
@@ -100,6 +104,19 @@ export default function NewReservationPage() {
           reason: b.reason ?? "",
         })),
       );
+      setHolds(
+        (holdsRes.data ?? []).map((h) => ({
+          id: h.id,
+          roomNumber: h.room_number,
+          from: h.from_date,
+          to: h.to_date,
+          guestName: h.guest_name ?? "",
+          guestPhone: h.guest_phone ?? "",
+          reason: h.reason ?? "",
+          expiresAt: h.expires_at,
+          status: h.status,
+        })).filter((h) => isHoldLive(h)),
+      );
       setInvBlocks(
         (invRes.data ?? []).map((b) => ({
           id: b.id,
@@ -138,6 +155,7 @@ export default function NewReservationPage() {
           extraAdultFee: p.extra_adult_fee,
           extraChildFee: p.extra_child_fee,
           cancellationPolicy: p.cancellation_policy as RatePlan["cancellationPolicy"],
+          policyId: p.policy_id ?? undefined,
           derivedFromId: p.derived_from_id ?? undefined,
           formulaId: p.formula_id ?? undefined,
           prices,
@@ -231,6 +249,7 @@ export default function NewReservationPage() {
       ratePlans={ratePlans}
       reservations={reservations}
       roomBlocks={roomBlocks}
+      holds={holds}
       invBlocks={invBlocks}
       priceOverrides={priceOverrides}
       baseRatePeriods={baseRatePeriods}

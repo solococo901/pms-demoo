@@ -1,5 +1,4 @@
 "use client";
-// DEBTPAY36 — gop DEBT32 (don huy/khong den thi no = 0) + PAYFMT33 (o nhap tien hien 1.000).
 // ALERT2 — app/[hotelId]/reservations/[id]/page.tsx (Chi tiet don, sua loi kieu check.error)
 // check.error la string | undefined, setAlertMsg chi nhan string | null — them ?? "Có lỗi xảy ra." de het gach do.
 // Nut Nhan/Tra/Huy/Khong den tren trang chi tiet ghi vao audit_logs + nap lai tab Hoat dong.
@@ -9,15 +8,18 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import {
   getChannelName,
+  guestKey,
   resolvePlanPrice,
   type BaseRatePeriod,
   type FolioItem,
   type InventoryBlock,
   type RatePlan,
+  type RatePolicy,
   type Reservation,
   type ReservationStatus,
   type Room,
   type RoomBlock,
+  type RoomHold,
   type RoomType,
 } from "@/lib/mock-data";
 import { supabase } from "@/lib/supabase";
@@ -30,12 +32,19 @@ import AlertDialog from "@/components/AlertDialog";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { useToast } from "@/components/Toast";
 import { DatePicker } from "@/components/DatePicker";
+import { GuestTagChips } from "@/components/GuestTagChips";
+import { IconLock, IconLockOpen } from "@/components/icons";
 import {
   canCancel,
+  cancelFeeFor,
   canCheckIn,
   canCheckOut,
   canEdit,
+  channelPaidAmount,
+  isHoldLive,
   priceBreakdown,
+  releaseExpiredHolds,
+  transferableAmount,
   validateEdit,
   validateExtend,
   validatePayment,
@@ -88,6 +97,7 @@ export default function ReservationDetailPage() {
   const [loadError, setLoadError] = useState("");
   const [todayStr, setTodayStr] = useState("");
   const [roomBlocks, setRoomBlocks] = useState<RoomBlock[]>([]);
+  const [holds, setHolds] = useState<RoomHold[]>([]);
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]);
   const [priceOverrides, setPriceOverrides] = useState<Record<string, number>>({});
   const [baseRatePeriods, setBaseRatePeriods] = useState<BaseRatePeriod[]>([]);
@@ -98,6 +108,7 @@ export default function ReservationDetailPage() {
     rooms: [],
   });
   const [folioItems, setFolioItems] = useState<FolioItem[]>([]);
+  const [policies, setPolicies] = useState<RatePolicy[]>([]);
   const [notes, setNotes] = useState<Note[]>([]);
   const [activityLogs, setActivityLogs] = useState<AuditLog[]>([]);
   const [tab, setTab] = useState<TabKey>("stay");
@@ -107,6 +118,7 @@ export default function ReservationDetailPage() {
   const [extraAmount, setExtraAmount] = useState<number>(0);
   const [payAmount, setPayAmount] = useState<number>(0);
   const [payMethod, setPayMethod] = useState("Tiền mặt");
+  const [transferring, setTransferring] = useState(false);
   // Ghi chu.
   const [noteBody, setNoteBody] = useState("");
   // Sua don + gia han.
@@ -147,18 +159,48 @@ export default function ReservationDetailPage() {
   const detailExtras = detail ? folioItems.filter((f) => f.reservationId === detail.id) : [];
   // Chi cong dich vu (dong thu tien co method thi khong cong — tien thu tru o paidAmount).
   const extrasTotal = detailExtras.filter((f) => !f.method).reduce((a, f) => a + f.amount, 0);
-  const totalDue = detail ? detail.totalAmount + extrasTotal : 0;
-  // Don da huy / khach khong den thi khong con no — giong cach Tong quan tinh tien chua thu.
-  const balance = detail && !["cancelled", "no_show"].includes(detail.status) ? totalDue - detail.paidAmount : 0;
+  // Don da huy / khong den: tien phong + dich vu truoc luc huy khong con phai tra —
+  // chi con phi huy (neu co) la khoan no. Day cung la cho DEBT32 muon lam.
+  const cancelFeeTotal = detailExtras.filter((f) => !f.method && f.label === "Phí huỷ đơn").reduce((a, f) => a + f.amount, 0);
+  const isVoided = detail ? ["cancelled", "no_show"].includes(detail.status) : false;
+  const totalDue = detail ? (isVoided ? cancelFeeTotal : detail.totalAmount + extrasTotal) : 0;
+  const transferredAmount = detail?.transferredAmount ?? 0;
+  const balance = detail ? totalDue - detail.paidAmount - transferredAmount : 0;
+  const transferable = detail ? transferableAmount(detail, detailExtras, transferredAmount) : 0;
+  // Hinh thuc thu tien theo ben thu ho (kieu Cloudbeds: tien kenh tra ghi rieng, khach khong tra trung).
+  const payMethods = detail?.paymentCollector === "channel_collect" ? ["Thẻ", "Chuyển khoản"] : ["Tiền mặt", "Chuyển khoản", "Thẻ"];
+  const payMethodShown = payMethods.includes(payMethod) ? payMethod : payMethods[0];
+  const isChannelPay = detail?.paymentCollector === "channel_collect";
   const detailPlan = detail ? catalog.ratePlans.find((p) => p.id === detail.ratePlanId) : undefined;
   const detailBreakdown =
     detail && detailPlan
       ? priceBreakdown(detailPlan, catalog.ratePlans, detail.checkIn, detail.checkOut, detail.adults ?? detail.guests, detail.children ?? 0, priceOverrides, baseRatePeriods)
       : null;
+  // Tien phong kieu Cloudbeds: dem nao chua toi (tu hom nay tro di) thi o muc
+  // "Cho ghi (Pending)" — chua ghi so nhung van tinh vao tong phai thu / con no.
+  const roomNights: { date: string; price: number | null }[] =
+    detail && detailBreakdown && detailBreakdown.unpriced.length === 0
+      ? detailBreakdown.perNight.map((n) => ({ date: n.date, price: n.price }))
+      : detail
+        ? Array.from({ length: detailNights }, (_, i) => {
+            const base = Math.floor(detail.totalAmount / Math.max(1, detailNights));
+            const amount = i === detailNights - 1 ? detail.totalAmount - base * (detailNights - 1) : base;
+            return { date: addDays(detail.checkIn, i), price: amount };
+          })
+        : [];
+  const pendingNights = roomNights.filter((n) => n.date >= (todayStr || localToday()));
+  const postedNights = roomNights.filter((n) => n.date < (todayStr || localToday()));
+  const pendingTotal = pendingNights.reduce((a, n) => a + (n.price ?? 0), 0);
+  const roomNightRow = (n: { date: string; price: number | null }) => (
+    <div key={n.date} className="flex justify-between gap-3">
+      <span className="text-muted">Tiền phòng — đêm {fmtDate(n.date)}{(detail?.roomNumbers.length ?? 0) > 1 ? ` (${detail?.roomNumbers.length} phòng)` : ""}</span>
+      <span className="font-medium text-ink">{n.price === null ? "Chưa có giá" : `${fmt(n.price)}₫`}</span>
+    </div>
+  );
 
   const availData: AvailabilityData = useMemo(
-    () => ({ rooms: catalog.rooms, reservations, blocks: roomBlocks, invBlocks }),
-    [catalog.rooms, reservations, roomBlocks, invBlocks],
+    () => ({ rooms: catalog.rooms, reservations, blocks: roomBlocks, invBlocks, holds }),
+    [catalog.rooms, reservations, roomBlocks, invBlocks, holds],
   );
 
   useEffect(() => {
@@ -169,9 +211,10 @@ export default function ReservationDetailPage() {
   useEffect(() => {
     if (!HOTEL_ID || !RES_ID) return;
     (async () => {
-      const [res, rr, folio, typesRes, roomsRes, plansRes, blocksRes, invRes, notesRes, logsRes, baseRes] = await Promise.all([
+      void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
+      const [res, rr, folio, typesRes, roomsRes, plansRes, blocksRes, invRes, notesRes, logsRes, baseRes, arRes, gpRes, holdsRes, polRes] = await Promise.all([
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("booked_at", { ascending: false }),
-        supabase.from("reservation_rooms").select("reservation_id, room_number"),
+        supabase.from("reservation_rooms").select("reservation_id, room_number, locked"),
         supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID),
@@ -181,6 +224,12 @@ export default function ReservationDetailPage() {
         supabase.from("reservation_notes").select("id, author, body, created_at").eq("reservation_id", RES_ID).order("created_at", { ascending: true }),
         supabase.from("audit_logs").select("id, actor_name, action, summary, created_at").eq("hotel_id", HOTEL_ID).eq("entity_type", "reservation").eq("entity_id", RES_ID).order("created_at", { ascending: false }).limit(100),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
+        // Bang moi (SQL 28) — chua chay SQL thi coi nhu chua chuyen gi (khong chan load trang).
+        supabase.from("ar_entries").select("reservation_id, amount, status").eq("hotel_id", HOTEL_ID),
+        supabase.from("guest_profiles").select("key, tags").eq("hotel_id", HOTEL_ID),
+        supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
+        // Chinh sach gia (SQL 15) — chua chay SQL thi coi nhu chua co chinh sach (phi huy tinh theo loai huy cua goi).
+        supabase.from("rate_policies").select("*").eq("hotel_id", HOTEL_ID),
       ]);
       const err = res.error ?? rr.error ?? folio.error ?? typesRes.error ?? roomsRes.error ?? plansRes.error ?? blocksRes.error ?? invRes.error ?? notesRes.error ?? logsRes.error;
       if (err) {
@@ -189,11 +238,24 @@ export default function ReservationDetailPage() {
         return;
       }
       const roomsMap = new Map<string, string[]>();
+      const lockedMap = new Map<string, string[]>();
       for (const row of rr.data ?? []) {
         const list = roomsMap.get(row.reservation_id) ?? [];
         list.push(row.room_number);
         roomsMap.set(row.reservation_id, list);
+        if (row.locked) {
+          const lockedList = lockedMap.get(row.reservation_id) ?? [];
+          lockedList.push(row.room_number);
+          lockedMap.set(row.reservation_id, lockedList);
+        }
       }
+      const arMap = new Map<string, number>();
+      for (const row of arRes.data ?? []) {
+        if (row.status === "void") continue;
+        arMap.set(row.reservation_id, (arMap.get(row.reservation_id) ?? 0) + Number(row.amount));
+      }
+      const tagsMap = new Map<string, string[]>();
+      for (const row of gpRes.data ?? []) tagsMap.set(row.key, row.tags ?? []);
       setReservations(
         (res.data ?? []).map((r) => ({
           id: r.id,
@@ -202,6 +264,7 @@ export default function ReservationDetailPage() {
           channelCode: r.channel_code,
           paymentCollector: r.payment_collector,
           roomNumbers: roomsMap.get(r.id) ?? [],
+          lockedRooms: lockedMap.get(r.id) ?? [],
           roomTypeId: r.room_type_id,
           ratePlanId: r.rate_plan_id ?? "",
           checkIn: r.check_in,
@@ -211,6 +274,8 @@ export default function ReservationDetailPage() {
           children: r.children,
           totalAmount: r.total_amount,
           paidAmount: r.paid_amount,
+          transferredAmount: arMap.get(r.id) ?? 0,
+          tags: tagsMap.get(guestKey(r.guest_name, r.guest_phone ?? "")) ?? [],
           status: r.status,
           createdAt: String(r.booked_at).slice(0, 10),
           note: r.note ?? undefined,
@@ -228,6 +293,19 @@ export default function ReservationDetailPage() {
       setRoomBlocks(
         (blocksRes.data ?? []).map((b) => ({ id: b.id, roomNumber: b.room_number, from: b.from_date, to: b.to_date, kind: b.kind, reason: b.reason ?? "" }))
       );
+      setHolds(
+        (holdsRes.data ?? []).map((h) => ({
+          id: h.id,
+          roomNumber: h.room_number,
+          from: h.from_date,
+          to: h.to_date,
+          guestName: h.guest_name ?? "",
+          guestPhone: h.guest_phone ?? "",
+          reason: h.reason ?? "",
+          expiresAt: h.expires_at,
+          status: h.status,
+        })).filter((h) => isHoldLive(h)),
+      );
       setInvBlocks(
         (invRes.data ?? []).map((b) => ({
           id: b.id,
@@ -239,12 +317,23 @@ export default function ReservationDetailPage() {
           reason: b.reason ?? undefined,
         }))
       );
+      setPolicies(
+        (polRes.data ?? []).map((x) => ({
+          id: x.id,
+          name: x.name,
+          cancellationPolicy: x.cancellation_policy,
+          mealPlan: x.meal_plan,
+          note: x.note ?? undefined,
+          rules: x.rules ?? null,
+        })),
+      );
       const dbPlans: RatePlan[] = (plansRes.data ?? []).map((row) => ({
         id: row.id,
         channelCode: row.channel_code,
         roomTypeId: row.room_type_id,
         name: row.name,
         cancellationPolicy: row.cancellation_policy as RatePlan["cancellationPolicy"],
+        policyId: row.policy_id ?? undefined,
         prices: {},
         publicName: row.public_name ?? undefined,
         mealPlan: row.meal_plan as RatePlan["mealPlan"],
@@ -373,9 +462,21 @@ export default function ReservationDetailPage() {
   const ALL_STATUSES: ReservationStatus[] = ["pending", "confirmed", "in_house", "checked_out", "no_show", "cancelled"];
   const statusOptions = (s: ReservationStatus): ReservationStatus[] => ALL_STATUSES.filter((x) => x !== s);
 
+  // ---------- khoa / mo khoa phong (LOCK2) ----------
+  // Chi khoa phong da gan: khoa chan keo-tha tren Lich phong.
+  async function toggleLock(roomNumber: string) {
+    if (!detail) return;
+    const locked = (detail.lockedRooms ?? []).includes(roomNumber);
+    const { error } = await supabase.from("reservation_rooms").update({ locked: !locked }).eq("reservation_id", detail.id).eq("room_number", roomNumber);
+    if (error) { showToast("Đổi khoá phòng không thành công: " + error.message, "error"); return; }
+    setReservations((prev) => prev.map((r) => (r.id === detail.id ? { ...r, lockedRooms: locked ? (r.lockedRooms ?? []).filter((n) => n !== roomNumber) : [...(r.lockedRooms ?? []), roomNumber] } : r)));
+    showToast(locked ? `Đã mở khoá phòng ${roomNumber}.` : `Đã khoá phòng ${roomNumber}.`, "success");
+  }
+
   async function changeStatus(id: string, status: ReservationStatus) {
     const r = reservations.find((x) => x.id === id);
     if (!r) return;
+    let cancelFee: { fee: number; reason: string } | null = null;
     if (["checked_out", "cancelled", "no_show"].includes(r.status)) {
       setAlertMsg("Đơn đã trả phòng / đã huỷ / khách không đến không đổi trạng thái được.");
       return;
@@ -385,18 +486,26 @@ export default function ReservationDetailPage() {
       if (!check.ok) { setAlertMsg(check.error ?? "Có lỗi xảy ra."); return; }
       if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`, "Nhận phòng"))) return;
     } else if (status === "checked_out") {
-      const check = canCheckOut(r);
+      const items = folioItems.filter((f) => f.reservationId === r.id);
+      const ex = items.filter((f) => !f.method).reduce((a, f) => a + f.amount, 0);
+      const chDue = Math.max(0, r.totalAmount - channelPaidAmount(items) - (r.transferredAmount ?? 0));
+      const check = canCheckOut(r, r.totalAmount + ex - r.paidAmount - (r.transferredAmount ?? 0), chDue);
       if (!check.ok) { setAlertMsg(check.error ?? "Có lỗi xảy ra."); return; }
       if (check.warnings.length > 0 && !(await askConfirm(check.warnings.join("\n"), "Trả phòng"))) return;
     } else if (status === "cancelled") {
       const check = canCancel(r);
       if (!check.ok) { setAlertMsg(check.error ?? "Có lỗi xảy ra."); return; }
-      if (!(await askConfirm(`Huỷ đơn ${r.id} của ${r.guestName}?`, "Huỷ đơn"))) return;
+      // Phi huy theo chinh sach cua goi gia (muc 10) — hien cho le tan xac nhan truoc khi huy.
+      const plan = catalog.ratePlans.find((x) => x.id === r.ratePlanId);
+      const firstNight = detailBreakdown?.perNight?.[0]?.price ?? Math.floor(r.totalAmount / Math.max(1, nightsOf(r)));
+      cancelFee = cancelFeeFor(plan, policies, r.checkIn, todayStr || localToday(), r.totalAmount, firstNight);
+      if (!(await askConfirm(`Huỷ đơn ${r.id} của ${r.guestName}?\n${cancelFee.fee > 0 ? `Phí huỷ: ${fmt(cancelFee.fee)}₫ — ${cancelFee.reason}` : `Miễn phí huỷ — ${cancelFee.reason}`}`, "Huỷ đơn"))) return;
     } else if (status === "no_show") {
       if (r.status !== "confirmed") { setAlertMsg("Chỉ đánh dấu không đến cho đơn đã xác nhận."); return; }
       if (!(await askConfirm(`Đánh dấu khách không đến cho đơn ${r.id} của ${r.guestName}?`, "Đánh dấu không đến"))) return;
     }
     const ok = await patchReservation(id, { status });
+    if (ok && status === "cancelled" && cancelFee && cancelFee.fee > 0) await addCancelFee(id, cancelFee.fee);
     if (ok) {
       // Ghi log doi trang thai don (AUDIT) roi nap lai tab Hoat dong (cho ghi xong moi nap de thay dong moi ngay).
       const logAction = status === "cancelled" ? "booking_cancelled" : status === "in_house" ? "booking_checked_in" : status === "checked_out" ? "booking_checked_out" : "booking_updated";
@@ -409,7 +518,7 @@ export default function ReservationDetailPage() {
         entityType: "reservation",
         entityId: id,
         summary: `${logLabel} ${r.guestName} · ${dShort(r.checkIn)} → ${dShort(r.checkOut)}${r.roomNumbers.length > 0 ? ` · phòng ${r.roomNumbers.join(", ")}` : ""}`,
-        details: { reservationId: id, guestName: r.guestName, checkIn: r.checkIn, checkOut: r.checkOut, roomNumbers: r.roomNumbers, oldStatus: r.status, newStatus: status, totalAmount: r.totalAmount },
+        details: { reservationId: id, guestName: r.guestName, checkIn: r.checkIn, checkOut: r.checkOut, roomNumbers: r.roomNumbers, oldStatus: r.status, newStatus: status, totalAmount: r.totalAmount, cancelFee: cancelFee?.fee ?? 0 },
       });
       if (id === RES_ID) await loadActivityLogs();
     }
@@ -431,6 +540,17 @@ export default function ReservationDetailPage() {
     setExtraAmount(0);
   }
 
+  // Phi huy (muc 10): dong khong co method — hien trong Folio, tinh vao con no cua don da huy.
+  async function addCancelFee(reservationId: string, fee: number) {
+    const item: FolioItem = { id: `fi-fee-${Date.now()}`, reservationId, date: localToday(), label: "Phí huỷ đơn", amount: fee };
+    const { error } = await supabase.from("folio_items").insert({
+      id: item.id, reservation_id: item.reservationId, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
+      date: item.date, label: item.label, amount: item.amount,
+    });
+    if (error) { showToast("Ghi phí huỷ không thành công: " + error.message, "error"); return; }
+    setFolioItems((prev) => [...prev, item]);
+  }
+
   async function deleteExtra(id: string) {
     const { error } = await supabase.from("folio_items").delete().eq("id", id);
     if (error) { showToast("Xoá khoản dịch vụ không thành công: " + error.message, "error"); return; }
@@ -442,7 +562,7 @@ export default function ReservationDetailPage() {
     const check = validatePayment(payAmount, balance);
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
     // Ghi dong thu tien vao folio TRUOC (kem hinh thuc) — loi thi dung, chua doi so da thu.
-    const item: FolioItem = { id: `fi-pay-${Date.now()}`, reservationId: detail.id, date: localToday(), label: "Thanh toán", amount: payAmount, method: payMethod };
+    const item: FolioItem = { id: `fi-pay-${Date.now()}`, reservationId: detail.id, date: localToday(), label: isChannelPay ? "Kênh trả tiền" : "Thanh toán", amount: payAmount, method: payMethodShown };
     const { error } = await supabase.from("folio_items").insert({
       id: item.id, reservation_id: item.reservationId, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
       date: item.date, label: item.label, amount: item.amount, method: item.method,
@@ -452,7 +572,7 @@ export default function ReservationDetailPage() {
     if (!ok) { await supabase.from("folio_items").delete().eq("id", item.id); return; }
     setFolioItems((prev) => [...prev, item]);
     setPayAmount(0);
-    showToast(`Đã ghi nhận thanh toán ${fmt(payAmount)}₫ (${payMethod}).`);
+    showToast(isChannelPay ? `Đã ghi nhận tiền kênh trả ${fmt(payAmount)}₫ (${payMethodShown}).` : `Đã ghi nhận thanh toán ${fmt(payAmount)}₫ (${payMethodShown}).`);
     const dShort = (d: string) => d.split("-").reverse().join("/");
     await writeAuditLog({
       hotelId: HOTEL_ID,
@@ -460,9 +580,42 @@ export default function ReservationDetailPage() {
       action: "payment_added",
       entityType: "reservation",
       entityId: detail.id,
-      summary: `Thu tiền ${fmt(payAmount)}₫ (${payMethod}) — ${detail.guestName} · ${dShort(detail.checkIn)} → ${dShort(detail.checkOut)}${detail.roomNumbers.length > 0 ? ` · phòng ${detail.roomNumbers.join(", ")}` : ""}`,
-      details: { reservationId: detail.id, guestName: detail.guestName, amount: payAmount, method: payMethod, checkIn: detail.checkIn, checkOut: detail.checkOut, roomNumbers: detail.roomNumbers },
+      summary: `${isChannelPay ? "Kênh trả" : "Thu tiền"} ${fmt(payAmount)}₫ (${payMethodShown}) — ${detail.guestName} · ${dShort(detail.checkIn)} → ${dShort(detail.checkOut)}${detail.roomNumbers.length > 0 ? ` · phòng ${detail.roomNumbers.join(", ")}` : ""}`,
+      details: { reservationId: detail.id, guestName: detail.guestName, amount: payAmount, method: payMethodShown, checkIn: detail.checkIn, checkOut: detail.checkOut, roomNumbers: detail.roomNumbers },
     });
+  }
+
+  // Chuyen phan tien phong kenh chua tra sang so phai thu (kieu Cloudbeds):
+  // folio ve 0 de tra phong duoc, kenh van no — tien kenh tra sau ghi trong So phai thu.
+  async function transferToAr() {
+    if (!detail || transferring) return;
+    const amount = transferableAmount(detail, detailExtras, detail.transferredAmount ?? 0);
+    if (amount <= 0) return;
+    if (!(await askConfirm(`Chuyển ${fmt(amount)}₫ tiền kênh chưa trả sang sổ phải thu (${getChannelName(detail.channelCode)})? Sau khi chuyển, Folio về 0 và trả phòng được; tiền kênh trả sau sẽ ghi trong Sổ phải thu.`, "Chuyển sang phải thu"))) return;
+    setTransferring(true);
+    try {
+      const entryId = `ar-${Date.now()}`;
+      const { error } = await supabase.from("ar_entries").insert({
+        id: entryId, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
+        reservation_id: detail.id, debtor_type: "channel", debtor_name: detail.channelCode,
+        amount, paid_amount: 0, status: "open",
+      });
+      if (error) { showToast("Chuyển sang phải thu không thành công: " + error.message, "error"); return; }
+      setReservations((prev) => prev.map((r) => (r.id === detail.id ? { ...r, transferredAmount: (r.transferredAmount ?? 0) + amount } : r)));
+      showToast(`Đã chuyển ${fmt(amount)}₫ sang sổ phải thu (${getChannelName(detail.channelCode)}).`);
+      const dShort = (d: string) => d.split("-").reverse().join("/");
+      await writeAuditLog({
+        hotelId: HOTEL_ID,
+        accountId: ACCOUNT_ID,
+        action: "ar_transferred",
+        entityType: "ar_entry",
+        entityId: entryId,
+        summary: `Chuyển phải thu ${fmt(amount)}₫ (${getChannelName(detail.channelCode)}) — ${detail.guestName} · ${dShort(detail.checkIn)} → ${dShort(detail.checkOut)}`,
+        details: { reservationId: detail.id, guestName: detail.guestName, amount, debtorName: detail.channelCode },
+      });
+    } finally {
+      setTransferring(false);
+    }
   }
 
   // ---------- ghi chu (mau BookingPopup) ----------
@@ -546,7 +699,7 @@ export default function ReservationDetailPage() {
       adults: eAdults, children: eChildren, guests: eAdults + eChildren,
       roomTypeId: eType, ratePlanId: plan.id,
       totalAmount: editTotal, note: eNote || undefined,
-      ...(typeChanged && assigned ? { roomNumbers: [] as string[] } : {}),
+      ...(typeChanged && assigned ? { roomNumbers: [] as string[], lockedRooms: [] as string[] } : {}),
     });
     if (ok) {
       const dShort = (d: string) => d.split("-").reverse().join("/");
@@ -647,7 +800,7 @@ export default function ReservationDetailPage() {
               {balance > 0 && (
                 <span className="rounded-full bg-danger-soft px-3 py-1 text-xs font-semibold text-danger">Còn nợ {fmt(balance)}₫</span>
               )}
-              {balance <= 0 && detail.totalAmount > 0 && !["cancelled", "no_show"].includes(detail.status) && (
+              {balance <= 0 && detail.totalAmount > 0 && (
                 <span className="rounded-full bg-success-soft px-3 py-1 text-xs font-semibold text-success">Đã thanh toán đủ</span>
               )}
             </div>
@@ -655,6 +808,9 @@ export default function ReservationDetailPage() {
               Đơn {detail.id} · {getChannelName(detail.channelCode)} · {fmtDate(detail.checkIn)} → {fmtDate(detail.checkOut)} ({detailNights} đêm) · {roomTypeName(detail.roomTypeId)}
               {detail.roomNumbers.length > 0 ? ` · Phòng ${detail.roomNumbers.join(", ")}` : " · Chưa gán phòng"}
             </p>
+            {(detail.tags ?? []).length > 0 && (
+              <div className="mt-2"><GuestTagChips tags={detail.tags ?? []} /></div>
+            )}
           </div>
           <div className="flex flex-wrap gap-2">
             {detail.status === "pending" && (
@@ -678,6 +834,21 @@ export default function ReservationDetailPage() {
             {["pending", "confirmed"].includes(detail.status) && (
               <button onClick={() => changeStatus(detail.id, "cancelled")} className="rounded-lg border border-danger px-4 py-2 text-sm font-semibold text-danger hover:bg-danger-soft">Huỷ đơn</button>
             )}
+            {/* Nut khoa phong (LOCK2b): nut gon, cung hang voi cac nut hanh dong. */}
+            {detail.roomNumbers.map((n) => {
+              const locked = (detail.lockedRooms ?? []).includes(n);
+              return (
+                <button
+                  key={n}
+                  onClick={() => toggleLock(n)}
+                  title={locked ? "Bấm để mở khoá phòng" : "Bấm để khoá phòng, tránh kéo nhầm trên Lịch phòng"}
+                  className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-4 py-2 text-sm font-semibold ${locked ? "border-primary bg-primary-soft text-primary" : "border-line bg-surface text-ink hover:bg-surface-muted"}`}
+                >
+                  {locked ? <IconLock className="h-4 w-4" /> : <IconLockOpen className="h-4 w-4" />}
+                  {locked ? `Đã khoá ${n}` : `Khoá ${n}`}
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>
@@ -854,24 +1025,22 @@ export default function ReservationDetailPage() {
         <div className="cb-card mt-4 p-5 text-sm">
           <div className="text-base font-bold text-ink">Folio — hoá đơn chi tiết</div>
           <div className="mt-3 space-y-1.5">
-            {detailBreakdown && detailBreakdown.unpriced.length === 0 ? (
-              detailBreakdown.perNight.map((n) => (
-                <div key={n.date} className="flex justify-between gap-3">
-                  <span className="text-muted">Tiền phòng — đêm {fmtDate(n.date)}{detail.roomNumbers.length > 1 ? ` (${detail.roomNumbers.length} phòng)` : ""}</span>
-                  <span className="font-medium text-ink">{n.price === null ? "Chưa có giá" : `${fmt(n.price)}₫`}</span>
-                </div>
-              ))
+            {pendingNights.length === 0 ? (
+              roomNights.map(roomNightRow)
             ) : (
-              Array.from({ length: detailNights }, (_, i) => {
-                const base = Math.floor(detail.totalAmount / Math.max(1, detailNights));
-                const amount = i === detailNights - 1 ? detail.totalAmount - base * (detailNights - 1) : base;
-                return (
-                  <div key={i} className="flex justify-between gap-3">
-                    <span className="text-muted">Tiền phòng — đêm {fmtDate(addDays(detail.checkIn, i))}{detail.roomNumbers.length > 1 ? ` (${detail.roomNumbers.length} phòng)` : ""}</span>
-                    <span className="font-medium text-ink">{fmt(amount)}₫</span>
-                  </div>
-                );
-              })
+              <>
+                {postedNights.length > 0 && (
+                  <>
+                    <div className="pt-1 text-xs font-semibold uppercase tracking-wide text-muted">Đã ghi</div>
+                    {postedNights.map(roomNightRow)}
+                  </>
+                )}
+                <div className="flex justify-between gap-3 pt-1">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-muted">Chờ ghi (Pending) · {pendingNights.length} đêm</span>
+                  <span className="text-xs font-semibold text-muted">{fmt(pendingTotal)}₫</span>
+                </div>
+                {pendingNights.map(roomNightRow)}
+              </>
             )}
             {detailExtras.filter((f) => !f.method).map((f) => (
               <div key={f.id} className="flex items-center justify-between gap-3">
@@ -895,26 +1064,38 @@ export default function ReservationDetailPage() {
             <button onClick={addExtra} className="cb-btn-ghost px-3 py-2 text-sm">+ Thêm</button>
           </div>
           <div className="mt-3 space-y-1.5 border-t border-[var(--nui-bg)] pt-3">
-            <div className="flex justify-between"><span className="text-muted">Tổng phải thu (phòng + dịch vụ)</span><span className="font-semibold text-ink">{fmt(totalDue)}₫</span></div>
+            <div className="flex justify-between"><span className="text-muted">{isVoided ? "Tổng phải thu (phí huỷ)" : "Tổng phải thu (phòng + dịch vụ)"}</span><span className="font-semibold text-ink">{fmt(totalDue)}₫</span></div>
             <div className="flex justify-between"><span className="text-muted">Đã thanh toán{detail.paymentCollector === "channel_collect" ? " (kênh thu hộ)" : ""}</span><span className="font-semibold text-ink">{fmt(detail.paidAmount)}₫</span></div>
-            <div className="flex justify-between"><span className="font-semibold text-ink">Còn nợ</span><span className={`font-bold ${balance > 0 ? "text-danger" : "text-success"}`}>{balance > 0 ? fmt(balance) + "₫" : !["cancelled", "no_show"].includes(detail.status) ? "Đã thanh toán đủ" : "—"}</span></div>
+            {transferredAmount > 0 && (
+              <div className="flex justify-between"><span className="text-muted">Đã chuyển sang phải thu</span><span className="font-semibold text-ink">{fmt(transferredAmount)}₫</span></div>
+            )}
+            <div className="flex justify-between"><span className="font-semibold text-ink">Còn nợ</span><span className={`font-bold ${balance > 0 ? "text-danger" : "text-success"}`}>{balance > 0 ? fmt(balance) + "₫" : "Đã thanh toán đủ"}</span></div>
+            {pendingTotal > 0 && (
+              <p className="text-xs text-muted">Trong đó {fmt(pendingTotal)}₫ là tiền phòng các đêm chưa tới (chờ ghi) — vẫn tính vào tổng phải thu và còn nợ, như Cloudbeds.</p>
+            )}
             {detail.totalAmount === 0 && detailNights > 0 && !["cancelled", "no_show"].includes(detail.status) && (
               <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">⚠ Tổng đơn đang là 0₫ — có thể do chưa nhập giá cho các đêm này ở Lịch giá. Kiểm tra giá theo kênh rồi sửa đơn.</p>
             )}
           </div>
-          {balance > 0 && detail.paymentCollector === "hotel_collect" && (
+          {balance > 0 && (
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              <input type="text" inputMode="numeric" value={payAmount ? fmt(payAmount) : ""} onChange={(e) => setPayAmount(Number(e.target.value.replace(/\D/g, "")) || 0)} placeholder="Số tiền khách trả" className="w-36 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary" />
-              <select value={payMethod} onChange={(e) => setPayMethod(e.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none">
-                <option>Tiền mặt</option>
-                <option>Chuyển khoản</option>
-                <option>Thẻ</option>
+              <input type="text" inputMode="numeric" value={payAmount ? fmt(payAmount) : ""} onChange={(e) => setPayAmount(Number(e.target.value.replace(/\D/g, "")) || 0)} placeholder={isChannelPay ? "Số tiền kênh trả" : "Số tiền khách trả"} className="w-36 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary" />
+              <select value={payMethodShown} onChange={(e) => setPayMethod(e.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none">
+                {payMethods.map((m) => (
+                  <option key={m}>{m}</option>
+                ))}
               </select>
-              <button onClick={recordPayment} className="cb-btn-primary px-3 py-2 text-sm">Ghi nhận thanh toán ({payMethod})</button>
+              <button onClick={recordPayment} className="cb-btn-primary px-3 py-2 text-sm">{isChannelPay ? `Ghi nhận tiền kênh trả (${payMethodShown})` : `Ghi nhận thanh toán (${payMethodShown})`}</button>
+            </div>
+          )}
+          {transferable > 0 && ["in_house", "checked_out"].includes(detail.status) && (
+            <div className="mt-3">
+              <button onClick={transferToAr} disabled={transferring} className="cb-btn-ghost px-3 py-2 text-sm">{transferring ? "Đang chuyển..." : `Chuyển sang phải thu (${fmt(transferable)}₫)`}</button>
+              <p className="mt-1 text-xs text-muted">Kênh chưa trả kịp mà cần trả phòng: chuyển phần tiền phòng kênh chưa trả sang sổ phải thu, Folio về 0; tiền kênh trả sau ghi trong Sổ phải thu.</p>
             </div>
           )}
           {detail.paymentCollector === "channel_collect" && (
-            <p className="mt-2 text-xs text-muted">Đơn này do kênh thu hộ tiền của khách — khách sạn nhận tiền từ kênh sau, không thu thêm tại quầy.</p>
+            <p className="mt-2 text-xs text-muted">Đơn này do kênh thu hộ tiền của khách — khách sạn nhận tiền từ kênh sau, không thu thêm tại quầy. Kênh trả bằng thẻ ảo (khách sạn tự trừ trên extranet của kênh) hoặc chuyển khoản; khi tiền đã về thì ghi nhận ở ô trên, hoặc chuyển sang phải thu rồi ghi trong Sổ phải thu.</p>
           )}
         </div>
       )}

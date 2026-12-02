@@ -4,13 +4,18 @@
 // cung ten + so dien thoai tinh la 1 khach. Tim theo ten/sdt; bam 1 khach
 // xem lich su o (ngay, loai phong, kenh, trang thai, tien) + link sang don.
 
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useSearchParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
-import { getChannelName } from "@/lib/mock-data";
+import { getChannelName, guestKey } from "@/lib/mock-data";
 import { STATUS_LABELS } from "@/components/ReservationBar";
+import { useToast } from "@/components/Toast";
+import { GuestTagChips } from "@/components/GuestTagChips";
+
+// Tai khoan demo dung chung (giong cac trang dat phong).
+const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
 const DAY_MS = 86_400_000;
 const toTime = (d: string) => new Date(d + "T00:00:00Z").getTime();
@@ -44,7 +49,10 @@ type Guest = {
   bookings: DbBooking[];
 };
 
-export default function GuestsPage() {
+// Ghi chu gan theo ho so khach (bang guest_notes): chi luu tru, khong xoa.
+type GuestNote = { id: string; note: string; archived: boolean; createdAt: string };
+
+function GuestsPageInner() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
   const [bookings, setBookings] = useState<DbBooking[] | null>(null);
@@ -52,18 +60,42 @@ export default function GuestsPage() {
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [openKey, setOpenKey] = useState<string | null>(null);
+  const [tagsMap, setTagsMap] = useState<Record<string, string[]>>({});
+  const [tagDraft, setTagDraft] = useState<Record<string, string>>({});
+  const [savingTag, setSavingTag] = useState<string | null>(null);
+  const [profileIds, setProfileIds] = useState<Record<string, string>>({});
+  const [notesMap, setNotesMap] = useState<Record<string, GuestNote[]>>({});
+  const [noteDraft, setNoteDraft] = useState<Record<string, string>>({});
+  const [showArchived, setShowArchived] = useState<Record<string, boolean>>({});
+  const [savingNote, setSavingNote] = useState<string | null>(null);
+  const { showToast } = useToast();
 
   useEffect(() => {
     (async () => {
-      const [res, types] = await Promise.all([
+      const [res, types, gp, gn] = await Promise.all([
         supabase.from("reservations").select("id, guest_name, guest_phone, channel_code, check_in, check_out, total_amount, paid_amount, status, room_type_id").eq("hotel_id", HOTEL_ID).order("check_in", { ascending: false }),
         supabase.from("room_types").select("id, name").eq("hotel_id", HOTEL_ID),
+        supabase.from("guest_profiles").select("id, key, tags").eq("hotel_id", HOTEL_ID),
+        supabase.from("guest_notes").select("id, guest_profile_id, note, archived, created_at").eq("hotel_id", HOTEL_ID).order("created_at", { ascending: false }),
       ]);
       if (res.error || types.error) {
         setError((res.error ?? types.error)?.message ?? "Không đọc được dữ liệu");
         return;
       }
       setBookings((res.data ?? []) as DbBooking[]);
+      const tm: Record<string, string[]> = {};
+      const pm: Record<string, string> = {};
+      const pidToKey: Record<string, string> = {};
+      for (const row of gp.data ?? []) { tm[row.key] = row.tags ?? []; pm[row.key] = row.id; pidToKey[row.id] = row.key; }
+      setTagsMap(tm);
+      setProfileIds(pm);
+      const nm: Record<string, GuestNote[]> = {};
+      for (const row of gn.data ?? []) {
+        const k = pidToKey[row.guest_profile_id];
+        if (!k) continue;
+        (nm[k] ??= []).push({ id: row.id, note: row.note, archived: row.archived, createdAt: row.created_at });
+      }
+      setNotesMap(nm);
       const m: Record<string, string> = {};
       for (const t of types.data ?? []) m[t.id] = t.name;
       setTypeNames(m);
@@ -94,15 +126,84 @@ export default function GuestsPage() {
     return [...map.values()].sort((a, b) => (b.lastCheckOut < a.lastCheckOut ? -1 : b.lastCheckOut > a.lastCheckOut ? 1 : a.name.localeCompare(b.name)));
   }, [bookings]);
 
+  // Mo tu o tim toan cuc (?q=ten khach): loc theo ten + mo san hang khach do.
+  const searchParams = useSearchParams();
+  const qParam = searchParams.get("q") ?? "";
+  useEffect(() => { if (qParam) setQuery(qParam); }, [qParam]);
+  useEffect(() => {
+    if (!qParam || guests.length === 0) return;
+    const hit = guests.find((g) => g.name.toLowerCase().includes(qParam.trim().toLowerCase()));
+    if (hit) setOpenKey(hit.key);
+  }, [guests, qParam]);
+
   const q = query.trim().toLowerCase();
   const qDigits = normPhone(query);
   const filtered = guests.filter((g) => {
     if (!q) return true;
     if (g.name.toLowerCase().includes(q)) return true;
     if (qDigits && normPhone(g.phone).includes(qDigits)) return true;
+    if ((tagsMap[g.key] ?? []).some((t) => t.toLowerCase().includes(q))) return true;
     return false;
   });
   const totalStays = guests.reduce((a, g) => a + g.stays, 0);
+
+  // Luu nhan vao ho so khach (upsert theo khoa ten+sdt — chua co ho so thi tao moi).
+  async function saveTags(g: Guest, tags: string[]): Promise<boolean> {
+    setSavingTag(g.key);
+    const { error } = await supabase.from("guest_profiles").upsert(
+      { id: `gp-${Date.now()}`, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID, key: g.key, name: g.name, phone_digits: normPhone(g.phone), tags },
+      { onConflict: "hotel_id,key" },
+    );
+    setSavingTag(null);
+    if (error) { showToast("Lưu nhãn không thành công: " + error.message, "error"); return false; }
+    setTagsMap((prev) => ({ ...prev, [g.key]: tags }));
+    return true;
+  }
+  async function addTag(g: Guest) {
+    const label = (tagDraft[g.key] ?? "").trim();
+    if (!label) return;
+    const cur = tagsMap[g.key] ?? [];
+    setTagDraft((prev) => ({ ...prev, [g.key]: "" }));
+    if (cur.includes(label)) return;
+    if (await saveTags(g, [...cur, label])) showToast(`Đã thêm nhãn ${label} cho ${g.name}.`);
+  }
+  async function removeTag(g: Guest, tag: string) {
+    await saveTags(g, (tagsMap[g.key] ?? []).filter((t) => t !== tag));
+  }
+
+  // Ho so khach chua co thi tao moi (upsert theo khoa ten+sdt, tra ve id).
+  async function ensureProfile(g: Guest): Promise<string | null> {
+    const existing = profileIds[g.key];
+    if (existing) return existing;
+    const { data, error } = await supabase.from("guest_profiles").upsert(
+      { id: `gp-${Date.now()}`, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID, key: g.key, name: g.name, phone_digits: normPhone(g.phone), tags: tagsMap[g.key] ?? [] },
+      { onConflict: "hotel_id,key" },
+    ).select("id").single();
+    if (error || !data) { showToast("Không tạo được hồ sơ khách: " + (error?.message ?? ""), "error"); return null; }
+    setProfileIds((prev) => ({ ...prev, [g.key]: data.id }));
+    return data.id;
+  }
+  async function addNote(g: Guest) {
+    const text = (noteDraft[g.key] ?? "").trim();
+    if (!text) return;
+    setSavingNote(g.key);
+    const pid = await ensureProfile(g);
+    if (!pid) { setSavingNote(null); return; }
+    const noteId = `gn-${Date.now()}`;
+    const { error } = await supabase.from("guest_notes").insert(
+      { id: noteId, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID, guest_profile_id: pid, note: text },
+    );
+    setSavingNote(null);
+    if (error) { showToast("Lưu ghi chú không thành công: " + error.message, "error"); return; }
+    setNotesMap((prev) => ({ ...prev, [g.key]: [{ id: noteId, note: text, archived: false, createdAt: new Date().toISOString() }, ...(prev[g.key] ?? [])] }));
+    setNoteDraft((prev) => ({ ...prev, [g.key]: "" }));
+    showToast(`Đã thêm ghi chú cho ${g.name}.`);
+  }
+  async function archiveNote(g: Guest, noteId: string, archived: boolean) {
+    const { error } = await supabase.from("guest_notes").update({ archived }).eq("id", noteId);
+    if (error) { showToast("Không lưu được: " + error.message, "error"); return; }
+    setNotesMap((prev) => ({ ...prev, [g.key]: (prev[g.key] ?? []).map((n) => n.id === noteId ? { ...n, archived } : n) }));
+  }
 
   if (error) {
     return (
@@ -148,6 +249,7 @@ export default function GuestsPage() {
               <thead className="bg-primary-soft">
                 <tr>
                   <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Khách</th>
+                  <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Nhãn</th>
                   <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Số điện thoại</th>
                   <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Số lần ở</th>
                   <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Tổng đêm</th>
@@ -157,10 +259,27 @@ export default function GuestsPage() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((g) => (
+                {filtered.map((g) => {
+                  const allNotes = notesMap[g.key] ?? [];
+                  const activeNotes = allNotes.filter((n) => !n.archived);
+                  const archivedNotes = allNotes.filter((n) => n.archived);
+                  return (
                   <Fragment key={g.key}>
                     <tr className="cursor-pointer border-t border-[var(--nui-bg)] hover:bg-[var(--nui-bg)]" onClick={() => setOpenKey(openKey === g.key ? null : g.key)}>
-                      <td className="px-3 py-3 font-medium">{openKey === g.key ? "▾" : "▸"} {g.name}</td>
+                      <td className="px-3 py-3 font-medium">{openKey === g.key ? "▾" : "▸"} {g.name}{activeNotes.length > 0 && (<span className="ml-1 text-xs font-normal text-muted">· {activeNotes.length} ghi chú</span>)}</td>
+                      <td className="px-3 py-3" onClick={(e) => e.stopPropagation()}>
+                        <span className="flex flex-wrap items-center gap-1">
+                          <GuestTagChips tags={tagsMap[g.key] ?? []} onRemove={(t) => removeTag(g, t)} />
+                          <input
+                            value={tagDraft[g.key] ?? ""}
+                            onChange={(e) => setTagDraft((prev) => ({ ...prev, [g.key]: e.target.value }))}
+                            onKeyDown={(e) => { if (e.key === "Enter") addTag(g); }}
+                            disabled={savingTag === g.key}
+                            placeholder="+ Thêm nhãn"
+                            className="w-24 rounded-full border border-line bg-surface px-2 py-0.5 text-xs outline-none focus:border-primary"
+                          />
+                        </span>
+                      </td>
                       <td className="px-3 py-3">{g.phone || "—"}</td>
                       <td className="px-3 py-3">{g.stays}</td>
                       <td className="px-3 py-3">{g.nights}</td>
@@ -170,7 +289,7 @@ export default function GuestsPage() {
                     </tr>
                     {openKey === g.key && (
                       <tr key={`${g.key}-detail`} className="border-t border-[var(--nui-bg)] bg-[var(--nui-bg)]">
-                        <td colSpan={7} className="px-3 py-3">
+                        <td colSpan={8} className="px-3 py-3">
                           <div className="text-xs font-semibold text-muted">LỊCH SỬ Ở ({g.bookings.length} đơn)</div>
                           <div className="mt-2 space-y-1">
                             {g.bookings.map((b) => (
@@ -187,16 +306,70 @@ export default function GuestsPage() {
                               </div>
                             ))}
                           </div>
+                          <div className="mt-3 border-t border-[var(--nui-bg)] pt-3">
+                            <div className="text-xs font-semibold text-muted">GHI CHÚ ({activeNotes.length})</div>
+                            {activeNotes.length === 0 ? (
+                              <p className="mt-1 text-sm text-muted">Chưa có ghi chú nào.</p>
+                            ) : (
+                              <div className="mt-2 space-y-1">
+                                {activeNotes.map((n) => (
+                                  <div key={n.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+                                    <span className="text-muted">{fmtDate(n.createdAt.slice(0, 10))}</span>
+                                    <span className="flex-1">{n.note}</span>
+                                    <button onClick={() => archiveNote(g, n.id, true)} className="text-xs text-muted hover:underline">Lưu trữ</button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {archivedNotes.length > 0 && (
+                              <>
+                                <button onClick={() => setShowArchived((prev) => ({ ...prev, [g.key]: !prev[g.key] }))} className="mt-2 text-xs font-medium text-primary hover:underline">
+                                  {showArchived[g.key] ? "Ẩn ghi chú đã lưu trữ" : `Xem ghi chú đã lưu trữ (${archivedNotes.length})`}
+                                </button>
+                                {showArchived[g.key] && (
+                                  <div className="mt-2 space-y-1">
+                                    {archivedNotes.map((n) => (
+                                      <div key={n.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted">
+                                        <span>{fmtDate(n.createdAt.slice(0, 10))}</span>
+                                        <span className="flex-1 line-through">{n.note}</span>
+                                        <button onClick={() => archiveNote(g, n.id, false)} className="text-xs hover:underline">Khôi phục</button>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </>
+                            )}
+                            <div className="mt-2 flex gap-2">
+                              <input
+                                value={noteDraft[g.key] ?? ""}
+                                onChange={(e) => setNoteDraft((prev) => ({ ...prev, [g.key]: e.target.value }))}
+                                onKeyDown={(e) => { if (e.key === "Enter") addNote(g); }}
+                                disabled={savingNote === g.key}
+                                placeholder="Thêm ghi chú cho khách này... (vd dị ứng đậu phộng, thích tầng cao)"
+                                className="min-w-0 flex-1 rounded-lg border border-line bg-surface px-3 py-1.5 text-sm text-ink outline-none focus:border-primary"
+                              />
+                              <button onClick={() => addNote(g)} disabled={savingNote === g.key} className="cb-btn-primary px-3 py-1.5 text-sm">Thêm</button>
+                            </div>
+                          </div>
                         </td>
                       </tr>
                     )}
                   </Fragment>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
         </div>
       )}
     </div>
+  );
+}
+
+export default function GuestsPage() {
+  return (
+    <Suspense>
+      <GuestsPageInner />
+    </Suspense>
   );
 }

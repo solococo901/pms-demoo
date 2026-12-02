@@ -15,11 +15,18 @@ export type AuditAction =
   | "restriction_updated"
   | "room_blocked"
   | "room_unblocked"
+  | "room_hold_created"
+  | "room_hold_released"
+  | "room_hold_converted"
   | "stop_sell_set"
   | "stop_sell_removed"
-  | "payment_added";
+  | "payment_added"
+  | "ar_transferred" // chuyen no kenh sang so phai thu
+  | "ar_payment" // kenh tra tien cho khoan no trong so phai thu
+  | "ar_voided" // huy khoan no trong so phai thu
+  | "policy_updated"; // them/sua/xoa chinh sach gia
 
-export type AuditEntityType = "reservation" | "rate_price" | "room_block" | "room" | "inventory_block";
+export type AuditEntityType = "reservation" | "rate_price" | "room_block" | "room" | "inventory_block" | "ar_entry" | "room_hold";
 
 export interface AuditEntry {
   hotelId: string;

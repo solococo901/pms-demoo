@@ -14,6 +14,7 @@ import {
 } from "@/lib/mock-data";
 import { STATUS_LABELS } from "./ReservationBar";
 import { IconLock, IconLockOpen, IconChevronRight } from "./icons";
+import { GuestTagChips } from "./GuestTagChips";
 
 type Note = { id: string; author: string; body: string; createdAt: string };
 
@@ -81,7 +82,7 @@ export default function BookingPopup({
     currency === "USD"
       ? `$${Math.round(n).toLocaleString("en-US")}`
       : `${Math.round(n).toLocaleString("vi-VN")}₫`;
-  const balance = r.totalAmount - r.paidAmount;
+  const balance = r.totalAmount + (r.extrasTotal ?? 0) - r.paidAmount - (r.transferredAmount ?? 0);
 
   const loadNotes = async () => {
     const { data, error } = await supabase
@@ -158,6 +159,9 @@ export default function BookingPopup({
             <div className="text-base font-bold leading-tight">
               {r.guestName} – {STATUS_LABELS[r.status] ?? r.status}
             </div>
+            {(r.tags ?? []).length > 0 && (
+              <div className="mt-1"><GuestTagChips tags={r.tags ?? []} /></div>
+            )}
             <div className="text-xs opacity-90">
               {r.id} – {getChannelName(r.channelCode)}
             </div>

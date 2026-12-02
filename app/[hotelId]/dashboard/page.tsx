@@ -11,8 +11,10 @@ import { useParams } from "next/navigation";
 import Link from "next/link";
 import {
   getChannelName,
+  type FolioItem,
   type Reservation,
   type Room,
+  type RoomHold,
 } from "@/lib/mock-data";
 
 import { STATUS_LABELS } from "@/components/ReservationBar";
@@ -20,6 +22,9 @@ import { IconCalendar } from "@/components/icons";
 import {
   canCheckIn,
   canCheckOut,
+  channelPaidAmount,
+  isHoldLive,
+  releaseExpiredHolds,
   type AvailabilityData,
 } from "@/lib/booking-rules";
 import { useToast } from "@/components/Toast";
@@ -246,6 +251,7 @@ function DashboardPage() {
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [rooms, setRooms] = useState<Room[]>([]);
   const [blocks, setBlocks] = useState<Block[]>([]);
+  const [holds, setHolds] = useState<RoomHold[]>([]);
   const [hotelName, setHotelName] = useState("");
   const [typeNames, setTypeNames] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
@@ -278,7 +284,7 @@ function DashboardPage() {
   let unpaidCount = 0;
   for (const r of reservations) {
     if (r.status === "cancelled" || r.status === "no_show") continue;
-    const bal = (r.totalAmount ?? 0) - (r.paidAmount ?? 0);
+    const bal = (r.totalAmount ?? 0) + (r.extrasTotal ?? 0) - (r.paidAmount ?? 0) - (r.transferredAmount ?? 0);
     if (bal > 0) { unpaidTotal += bal; unpaidCount++; }
   }
   const roomTypeOf = useMemo(() => {
@@ -311,20 +317,26 @@ function DashboardPage() {
         reason: "",
       })),
       invBlocks: [],
+      holds,
     }),
-    [rooms, reservations, blocks],
+    [rooms, reservations, blocks, holds],
   );
 
   // ----- LOAD this hotel's rooms + reservations + blocks -----
   useEffect(() => {
     (async () => {
       setLoading(true);
-      const [hotelRes, roomsRes, resRes, blocksRes, typesRes] = await Promise.all([
+      void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
+      const [hotelRes, roomsRes, resRes, blocksRes, typesRes, arRes, folioRes, holdsRes] = await Promise.all([
         supabase.from("hotels").select("name").eq("id", HOTEL_ID).single(),
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_types").select("id, name").eq("hotel_id", HOTEL_ID),
+        // Bang moi (SQL 28) — chua chay SQL thi coi nhu chua chuyen gi (khong chan load trang).
+        supabase.from("ar_entries").select("reservation_id, amount, status").eq("hotel_id", HOTEL_ID),
+        supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID),
+        supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
       ]);
       const err =
         hotelRes.error ?? roomsRes.error ?? resRes.error ?? blocksRes.error ?? typesRes.error;
@@ -347,11 +359,36 @@ function DashboardPage() {
         roomNumber: b.room_number, fromDate: b.from_date,
         toDate: b.to_date, kind: b.kind,
       })));
+      setHolds(
+        (holdsRes.data ?? []).map((h) => ({
+          id: h.id,
+          roomNumber: h.room_number,
+          from: h.from_date,
+          to: h.to_date,
+          guestName: h.guest_name ?? "",
+          guestPhone: h.guest_phone ?? "",
+          reason: h.reason ?? "",
+          expiresAt: h.expires_at,
+          status: h.status,
+        })).filter((h) => isHoldLive(h)),
+      );
       const roomsByRes = new Map<string, string[]>();
       for (const rr of rrData ?? []) {
         const list = roomsByRes.get(rr.reservation_id) ?? [];
         list.push(rr.room_number);
         roomsByRes.set(rr.reservation_id, list);
+      }
+      const arMap = new Map<string, number>();
+      for (const row of arRes.data ?? []) {
+        if (row.status === "void") continue;
+        arMap.set(row.reservation_id, (arMap.get(row.reservation_id) ?? 0) + Number(row.amount));
+      }
+      const folioByRes = new Map<string, FolioItem[]>();
+      for (const f of folioRes.data ?? []) {
+        const item: FolioItem = { id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined };
+        const list = folioByRes.get(f.reservation_id) ?? [];
+        list.push(item);
+        folioByRes.set(f.reservation_id, list);
       }
       setReservations((resRes.data ?? []).map((row) => ({
         id: row.id, guestName: row.guest_name, guestPhone: row.guest_phone ?? "", channelCode: row.channel_code,
@@ -361,7 +398,9 @@ function DashboardPage() {
         checkIn: row.check_in, checkOut: row.check_out,
         guests: (row.adults ?? 1) + (row.children ?? 0),
         adults: row.adults ?? undefined, children: row.children ?? undefined,
-        totalAmount: row.total_amount, paidAmount: row.paid_amount,
+        totalAmount: row.total_amount, paidAmount: row.paid_amount, transferredAmount: arMap.get(row.id) ?? 0,
+        extrasTotal: (folioByRes.get(row.id) ?? []).filter((f) => !f.method).reduce((a, f) => a + f.amount, 0),
+        channelDue: Math.max(0, row.total_amount - channelPaidAmount(folioByRes.get(row.id) ?? []) - (arMap.get(row.id) ?? 0)),
         status: row.status as Reservation["status"],
         createdAt: (row.booked_at ?? "").slice(0, 10),
         note: row.note ?? undefined,
@@ -498,7 +537,7 @@ function DashboardPage() {
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
       if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`, "Nhận phòng"))) return;
     } else if (status === "checked_out") {
-      const check = canCheckOut(r);
+      const check = canCheckOut(r, r.totalAmount + (r.extrasTotal ?? 0) - r.paidAmount - (r.transferredAmount ?? 0), r.channelDue);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
       if (check.warnings.length > 0 && !(await askConfirm(check.warnings.join("\n"), "Trả phòng"))) return;
     }

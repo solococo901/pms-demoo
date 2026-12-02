@@ -16,7 +16,7 @@ export default function ConfirmDialog({ message, confirmLabel = "Xác nhận", o
       <div className="w-full max-w-sm rounded-xl border border-line bg-surface p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-start gap-3">
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-warning-soft text-base text-warning">⚠</span>
-          <p className="pt-1.5 text-sm leading-relaxed text-ink">{message}</p>
+          <p className="whitespace-pre-line pt-1.5 text-sm leading-relaxed text-ink">{message}</p>
         </div>
         <div className="mt-5 flex justify-end gap-2">
           <button onClick={onCancel} className="cb-btn-ghost px-4 py-2 text-sm">Huỷ</button>

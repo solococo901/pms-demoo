@@ -44,11 +44,14 @@ type Props = {
   draggable?: boolean;
   /** true = phong nay dang khoa (hien o khoa, khong keo duoc) */
   locked?: boolean;
+  /** true = thanh dang duoc keo (mo di de phan biet voi bong xem truoc) */
+  dimmed?: boolean;
   onDragStart: () => void;
+  onDragEnd?: () => void;
   onClick: (e: { clientX: number; clientY: number }) => void;
 };
 
-export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, onDragStart, onClick }: Props) {
+export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, onDragStart, onDragEnd, onClick }: Props) {
   const balance = reservation.totalAmount - reservation.paidAmount;
   const showRight = balance > 0 || !!hasNotes || locked;
 
@@ -56,9 +59,10 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
     <div
       draggable={draggable}
       onDragStart={draggable ? onDragStart : undefined}
+      onDragEnd={draggable ? onDragEnd : undefined}
       onClick={onClick}
       title={`${reservation.guestName} — ${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${balance.toLocaleString("vi-VN")}₫` : ""}${locked ? " · Phòng đã khoá" : ""}`}
-      className={`absolute bottom-1 top-1 z-10 flex items-center overflow-hidden whitespace-nowrap px-3 text-[11px] leading-tight ${draggable ? "cursor-grab active:cursor-grabbing" : ""} ${STATUS_STYLES[reservation.status]}`}
+      className={`absolute bottom-1 top-1 z-10 flex items-center overflow-hidden whitespace-nowrap px-3 text-[11px] leading-tight ${draggable ? "cursor-grab active:cursor-grabbing" : ""} ${dimmed ? "opacity-40" : ""} ${STATUS_STYLES[reservation.status]}`}
       style={{
         left: startHalf ? "calc(50% + 2px)" : "4px",
         width: `calc(${span * 100}% - ${startHalf ? 6 : 8}px)`,

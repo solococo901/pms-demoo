@@ -26,9 +26,10 @@ import {
   type Reservation,
   type Room,
   type RoomBlock,
+  type RoomHold,
   type RoomType,
 } from "@/lib/mock-data";
-import { isActiveBooking, validateBlock } from "@/lib/booking-rules";
+import { holdOn, isActiveBooking, isHoldLive, validateBlock } from "@/lib/booking-rules";
 import { supabase } from "@/lib/supabase";
 import { writeAuditLog } from "@/lib/audit-log";
 import { currentHotelId } from "@/lib/current-hotel";
@@ -122,6 +123,7 @@ export default function BulkRatesPage() {
   const [stopValues, setStopValues] = useState<Record<string, "block" | "unblock">>({}); // `${typeId}|${dow}` -> "block" = dong ban, "unblock" = mo lai (khong co = giu nguyen)
   const [roomsDb, setRoomsDb] = useState<Room[]>([]);
   const [roomBlocksDb, setRoomBlocksDb] = useState<RoomBlock[]>([]);
+  const [holdsDb, setHoldsDb] = useState<RoomHold[]>([]);
   const [reservationsDb, setReservationsDb] = useState<Reservation[]>([]);
   const [availValues, setAvailValues] = useState<Record<string, string>>({}); // `${typeId}|${dow}` -> so phong muon dong
   const [availKind, setAvailKind] = useState<"out_of_order" | "out_of_service">("out_of_order");
@@ -172,6 +174,13 @@ export default function BulkRatesPage() {
         const { data, error } = await supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID).range(from, from + 999);
         if (error) { setDbError(error.message ?? "Không đọc được lần chặn phòng"); return; }
         allBlockRows = [...allBlockRows, ...(data ?? [])];
+        if (!data || data.length < 1000) break;
+      }
+      let allHoldRows: { id: string; room_number: string; from_date: string; to_date: string; guest_name: string | null; guest_phone: string | null; reason: string | null; expires_at: string; status: string }[] = [];
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID).range(from, from + 999);
+        if (error) { setDbError(error.message ?? "Không đọc được lần giữ phòng"); return; }
+        allHoldRows = [...allHoldRows, ...(data ?? [])];
         if (!data || data.length < 1000) break;
       }
       const loadErr = plansRes.error ?? baseRes.error ?? invRes.error ?? roomsRes.error;
@@ -289,6 +298,17 @@ export default function BulkRatesPage() {
         kind: b.kind as RoomBlock["kind"],
         reason: b.reason ?? "",
       })));
+      setHoldsDb(allHoldRows.map((h) => ({
+        id: h.id,
+        roomNumber: h.room_number,
+        from: h.from_date,
+        to: h.to_date,
+        guestName: h.guest_name ?? "",
+        guestPhone: h.guest_phone ?? "",
+        reason: h.reason ?? "",
+        expiresAt: h.expires_at,
+        status: h.status as RoomHold["status"],
+      })).filter((h) => isHoldLive(h)));
       const roomsMap = new Map<string, string[]>();
       for (const row of allRrRows) {
         const list = roomsMap.get(row.reservation_id) ?? [];
@@ -662,6 +682,7 @@ export default function BulkRatesPage() {
   function availOn(typeId: string, date: string): number {
     const typeRooms = roomsDb.filter((r) => r.roomTypeId === typeId);
     const sellable = typeRooms.filter((r) => !roomBlockOn(roomBlocksDb, r.number, date, "out_of_order")).length;
+    const held = typeRooms.filter((r) => holdOn(holdsDb, r.number, date)).length;
     let used = 0;
     for (const r of reservationsDb) {
       if (!isActiveBooking(r)) continue;
@@ -669,7 +690,7 @@ export default function BulkRatesPage() {
       const inType = r.roomNumbers.filter((n) => roomTypeOf(n) === typeId).length;
       used += inType > 0 ? inType : r.roomNumbers.length === 0 && r.roomTypeId === typeId ? 1 : 0;
     }
-    return sellable - used;
+    return sellable - held - used;
   }
   // So phong con trong nho nhat cua 1 thu trong khoang ngay — hien nho duoi o nhap.
   function currentWeekdayAvail(typeId: string, dow: number): number | undefined {
