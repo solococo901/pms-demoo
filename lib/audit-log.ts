@@ -1,3 +1,4 @@
+// DÁN VÀO: lib/audit-log.ts (bản UPGRADE1)
 // AUDIT8 — lib/audit-log.ts (nhat ky kiem tra, SQL 24)
 // Them action "booking_pulled" (keo don tu Channex ve) de ghi log moi lan keo don.
 // Viet 1 dong log vao bang audit_logs. Ham nay KHONG BAO GIO nem loi:
@@ -10,6 +11,8 @@ export type AuditAction =
   | "booking_checked_in"
   | "booking_checked_out"
   | "booking_updated"
+  | "booking_upgraded"
+  | "booking_extended"
   | "booking_pulled"
   | "price_updated"
   | "restriction_updated"
@@ -23,8 +26,7 @@ export type AuditAction =
   | "payment_added"
   | "ar_transferred" // chuyen no kenh sang so phai thu
   | "ar_payment" // kenh tra tien cho khoan no trong so phai thu
-  | "ar_voided" // huy khoan no trong so phai thu
-  | "policy_updated"; // them/sua/xoa chinh sach gia
+  | "ar_voided"; // huy khoan no trong so phai thu
 
 export type AuditEntityType = "reservation" | "rate_price" | "room_block" | "room" | "inventory_block" | "ar_entry" | "room_hold";
 

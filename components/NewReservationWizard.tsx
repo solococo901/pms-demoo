@@ -1,4 +1,5 @@
 "use client";
+// DÁN VÀO: components/NewReservationWizard.tsx (bản CTA1)
 // PRICE4 — components/NewReservationWizard.tsx (Tao don 5 buoc)
 // Chon goi chuan nhu luoi gia: goi goc room_only truoc, roi goi suy ra theo cong thuc kenh.
 // Buoc 1 them tung phong vao gio (moi phong = 1 don rieng); buoc 2-4 xac nhan, khach, dich vu them; buoc 5 Payment chua lam.
@@ -27,6 +28,8 @@ import {
   fittingRooms,
   nightsBetween,
   priceBreakdown,
+  arrivalError,
+  departureError,
   roomFits,
   roomsLeftRange,
   stayLengthError,
@@ -94,6 +97,8 @@ const addDays = (iso: string, n: number) => {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
 };
 
+type ExtendPrefill = { sourceBookingId: string; guestName: string; guestPhone: string; roomTypeId: string; roomNumber: string; checkIn: string; checkOut: string; adults: number; children: number };
+
 export default function NewReservationWizard({
   hotelId,
   accountId,
@@ -137,6 +142,9 @@ export default function NewReservationWizard({
   // Giu phong dang chuyen thanh don (mo tu Lich phong): loai no ra khoi
   // ton khi kiem tra, de phong giu khong tu chan chinh no.
   const [convertHold, setConvertHold] = useState<RoomHold | null>(null);
+  // Gia han don kenh: dem them tao thanh don moi (nguon Le tan) — giu
+  // don goc de ghi nhat ky sau khi tao don moi xong.
+  const [extendSource, setExtendSource] = useState<ExtendPrefill | null>(null);
 
   // Ngay hom nay that theo gio dia phuong (tinh o client, sau khi mount).
   useEffect(() => {
@@ -147,6 +155,37 @@ export default function NewReservationWizard({
     // Mo tu 1 giu phong tren Lich phong: dien san ten / sdt / ngay / phong.
     let holdId: string | null = null;
     try { holdId = window.sessionStorage.getItem("pms-hold-to-booking"); } catch { /* bo qua */ }
+    let extJson: string | null = null;
+    try { extJson = window.sessionStorage.getItem("pms-extend-to-booking"); } catch { /* bo qua */ }
+    if (!holdId && !extJson) return;
+    if (extJson) {
+      try { window.sessionStorage.removeItem("pms-extend-to-booking"); } catch { /* bo qua */ }
+      try {
+        const ext = JSON.parse(extJson) as ExtendPrefill;
+        if (ext.checkIn && ext.checkOut && ext.checkOut > ext.checkIn) {
+          setExtendSource(ext);
+          setSource("frontdesk");
+          setCheckIn(ext.checkIn);
+          setCheckOut(ext.checkOut);
+          setGuestName(ext.guestName ?? "");
+          setGuestPhone(ext.guestPhone ?? "");
+          setAdults(ext.adults || 2);
+          setChildren(ext.children || 0);
+          setNote(`Gia hạn từ đơn ${ext.sourceBookingId} — đêm thêm bán trực tiếp (nguồn Lễ tân).`);
+          setSearched(true);
+          const room = ext.roomNumber ? rooms.find((r) => r.number === ext.roomNumber) : undefined;
+          const plan = standardPlanFor("frontdesk", ext.roomTypeId);
+          if (room && plan) {
+            const bd = priceBreakdown(plan, ratePlans, ext.checkIn, ext.checkOut, ext.adults || 2, ext.children || 0, priceOverrides, baseRatePeriods);
+            if (bd && bd.unpriced.length === 0) {
+              setCart([{ key: `ci-${Date.now()}`, roomTypeId: ext.roomTypeId, planId: plan.id, adults: ext.adults || 2, children: ext.children || 0, roomNumber: room.number, status: "confirmed" }]);
+              setStep(2);
+              setMaxStep(2);
+            }
+          }
+        }
+      } catch { /* bo qua */ }
+    }
     if (!holdId) return;
     try { window.sessionStorage.removeItem("pms-hold-to-booking"); } catch { /* bo qua */ }
     (async () => {
@@ -222,7 +261,8 @@ export default function NewReservationWizard({
           ? priceBreakdown(plan, ratePlans, checkIn, checkOut, g.adults, g.children, priceOverrides, baseRatePeriods)
           : null;
         const stayErr = plan ? stayLengthError(restrictions, plan.id, checkIn, nights) : undefined;
-        return { type: t, plan, left: left.minLeft, worstDate: left.worstDate, bd, guests: g, stayErr };
+        const blockErr = stayErr ?? (plan ? arrivalError(restrictions, plan.id, checkIn) : undefined) ?? (plan ? departureError(restrictions, plan.id, checkOut) : undefined);
+        return { type: t, plan, left: left.minLeft, worstDate: left.worstDate, bd, guests: g, blockErr };
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searched, nights, roomTypes, source, checkIn, checkOut, adults, children, rowGuests, avail, ratePlans, priceOverrides, baseRatePeriods, restrictions]);
@@ -461,6 +501,17 @@ export default function NewReservationWizard({
       });
       setConvertHold(null);
     }
+    if (extendSource) {
+      await writeAuditLog({
+        hotelId, accountId,
+        action: "booking_extended",
+        entityType: "reservation",
+        entityId: extendSource.sourceBookingId,
+        summary: `Gia hạn đơn ${extendSource.sourceBookingId} → đơn mới ${codes.join(", ")} (${dShort(extendSource.checkIn)} → ${dShort(extendSource.checkOut)}, nguồn Lễ tân)`,
+        details: { sourceBookingId: extendSource.sourceBookingId, reservationIds: codes, checkIn: extendSource.checkIn, checkOut: extendSource.checkOut },
+      });
+      setExtendSource(null);
+    }
     queueChannexDates(stayDates(checkIn, checkOut));
     setCreating(false);
     setCreatedCodes(codes);
@@ -472,6 +523,7 @@ export default function NewReservationWizard({
     setSearched(false);
     setRowGuests({});
     setConvertHold(null);
+    setExtendSource(null);
     setCart([]);
     setNote("");
     setGuestName("");
@@ -741,7 +793,7 @@ export default function NewReservationWizard({
                     const unpriced = o.bd !== null && o.bd.unpriced.length > 0;
                     const already = cart.filter((i) => i.roomTypeId === o.type.id).length;
                     const soldOut = o.left - already < 1;
-                    const disabled = noPlan || unpriced || soldOut || overCapacity || !!o.stayErr;
+                    const disabled = noPlan || unpriced || soldOut || overCapacity || !!o.blockErr;
                     const minNight =
                       o.bd && o.bd.perNight.length > 0
                         ? Math.min(...o.bd.perNight.map((n) => n.price ?? Number.POSITIVE_INFINITY))
@@ -763,8 +815,8 @@ export default function NewReservationWizard({
                               Chưa có giá đêm {o.bd.unpriced.map(fmtDate).join(", ")} — nhập giá ở Lịch giá.
                             </div>
                           )}
-                          {o.stayErr && (
-                            <div className="mt-1 text-xs text-warning">{o.stayErr}</div>
+                          {o.blockErr && (
+                            <div className="mt-1 text-xs text-warning">{o.blockErr}</div>
                           )}
                           {soldOut && !noPlan && !unpriced && (
                             <div className="mt-1 text-xs text-danger">

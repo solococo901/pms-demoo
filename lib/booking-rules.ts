@@ -1,3 +1,4 @@
+// DÁN VÀO: lib/booking-rules.ts (bản CTA1)
 // ============================================================
 // lib/booking-rules.ts — BO KIEM TRA DUNG CHUNG (quy tac rang buoc)
 //
@@ -20,6 +21,7 @@
 
 import {
   extraFeesPerNight,
+  getChannelName,
   inventoryBlockOn,
   resolvePlanPrice,
   roomBlockOn,
@@ -27,8 +29,6 @@ import {
   type FolioItem,
   type InventoryBlock,
   type RatePlan,
-  type RatePolicy,
-  type RatePolicyRules,
   type Reservation,
   type Room,
   type RoomBlock,
@@ -264,7 +264,7 @@ export function priceBreakdown(
 // ---------- o toi thieu / toi da ----------
 
 /** Han che o toi thieu / toi da theo goi gia + ngay (tu rate_prices). Khoa: `${planId}|${date}`. */
-export type StayRestriction = { minStay?: number; maxStay?: number };
+export type StayRestriction = { minStay?: number; maxStay?: number; cta?: boolean; ctd?: boolean };
 export type StayRestrictions = Record<string, StayRestriction>;
 
 /** Kiem tra so dem theo han che cua ngay nhan phong. Tra ve loi neu vi pham. */
@@ -283,6 +283,32 @@ export function stayLengthError(
   return undefined;
 }
 
+/** Ngay den da dong (CTA): khong nhan phong moi vao ngay nay (goi gia dang dat). Don da co giu nguyen ngay den thi khong chan. */
+export function arrivalError(
+  restrictions: StayRestrictions | undefined,
+  planId: string,
+  checkIn: string,
+  existingCheckIn?: string,
+): string | undefined {
+  if (existingCheckIn === checkIn) return undefined;
+  if (restrictions?.[`${planId}|${checkIn}`]?.cta)
+    return `Ngày ${fmtDateShort(checkIn)} đã đóng ngày đến (CTA) — khách không được nhận phòng vào ngày này.`;
+  return undefined;
+}
+
+/** Ngay di da dong (CTD): khong tra phong vao ngay nay (goi gia dang dat). Don da co giu nguyen ngay di thi khong chan. */
+export function departureError(
+  restrictions: StayRestrictions | undefined,
+  planId: string,
+  checkOut: string,
+  existingCheckOut?: string,
+): string | undefined {
+  if (existingCheckOut === checkOut) return undefined;
+  if (restrictions?.[`${planId}|${checkOut}`]?.ctd)
+    return `Ngày ${fmtDateShort(checkOut)} đã đóng ngày đi (CTD) — khách không được trả phòng vào ngày này.`;
+  return undefined;
+}
+
 // ---------- tao don moi ----------
 
 export type CreateInput = {
@@ -298,6 +324,8 @@ export type CreateInput = {
   overrides?: Record<string, number>;
   baseRatePeriods?: BaseRatePeriod[];
   restrictions?: StayRestrictions;
+  existingCheckIn?: string; // ngay den cua don dang sua (neu co) — CTA khong chan ngay den cu
+  existingCheckOut?: string; // ngay di cua don dang sua (neu co) — CTD khong chan ngay di cu
   channelCode: string;
   roomNumber?: string; // gan phong ngay (neu co)
   today: string;
@@ -339,6 +367,10 @@ export function validateCreate(
     return { ...fail("Tổng đơn đang là 0₫ — kiểm tra lại giá các đêm ở Lịch giá."), breakdown };
   const stayErr = stayLengthError(input.restrictions, input.plan.id, input.checkIn, nightsBetween(input.checkIn, input.checkOut));
   if (stayErr) return { ...fail(stayErr), breakdown };
+  const arrErr = arrivalError(input.restrictions, input.plan.id, input.checkIn, input.existingCheckIn);
+  if (arrErr) return { ...fail(arrErr), breakdown };
+  const depErr = departureError(input.restrictions, input.plan.id, input.checkOut, input.existingCheckOut);
+  if (depErr) return { ...fail(depErr), breakdown };
   if (input.roomNumber) {
     const room = input.data.rooms.find((rm) => rm.number === input.roomNumber);
     if (!room) return { ...fail(`Không tìm thấy phòng ${input.roomNumber}.`), breakdown };
@@ -371,11 +403,13 @@ export function validateEdit(
 ): RuleResult & { breakdown?: PriceBreakdown } {
   const editable = canEdit(input.booking);
   if (!editable.ok) return editable;
+  const nightErr = channelNightChangeError(input.booking, input.checkIn, input.checkOut);
+  if (!nightErr.ok) return nightErr;
   const dataWithoutSelf: AvailabilityData = {
     ...input.data,
     reservations: input.data.reservations.filter((r) => r.id !== input.booking.id),
   };
-  return validateCreate({ ...input, data: dataWithoutSelf });
+  return validateCreate({ ...input, data: dataWithoutSelf, existingCheckIn: input.booking.checkIn, existingCheckOut: input.booking.checkOut });
 }
 
 /** Khong sua don da tra phong / da huy / khach khong den. */
@@ -383,6 +417,45 @@ export function canEdit(booking: Reservation): RuleResult {
   if (["checked_out", "cancelled", "no_show"].includes(booking.status))
     return fail("Không sửa được đơn đã trả phòng / đã huỷ / khách không đến.");
   return pass();
+}
+
+/** Don kenh (keo ve tu Channex): doi ngay giu nguyen so dem thi sua trong PMS duoc (TH1 — giai quyet voi khach, khong can bao OTA); doi so dem thi phai lam tren OTA (TH2 — doi tien) — sua o day roi lan keo sau revision moi tu kenh se de lai. */
+export function channelNightChangeError(booking: Reservation, newCheckIn: string, newCheckOut: string): RuleResult {
+  if (!booking.channexBookingId) return pass();
+  const oldNights = nightsBetween(booking.checkIn, booking.checkOut);
+  const newNights = nightsBetween(newCheckIn, newCheckOut);
+  if (newNights === oldNights) return pass();
+  const label = getChannelName(booking.channelCode);
+  return fail(`Đơn này của ${label} — đổi số đêm (từ ${oldNights} đêm thành ${newNights} đêm) phải làm trên ${label}: khách request trên ${label}, không được thì lễ tân hỗ trợ request. Đổi ở đây rồi lần kéo đơn mới về, ${label} sẽ đè lại ngày cũ.`);
+}
+
+/** Goi chuan cua 1 kenh + 1 loai phong (goi khong ke thua, uu tien chi phong khong kem an; roi den goi suy ra). */
+export function standardPlanFor(allPlans: RatePlan[], channelCode: string, roomTypeId: string): RatePlan | undefined {
+  const list = allPlans.filter((p) => p.channelCode === channelCode && p.roomTypeId === roomTypeId);
+  return (
+    list.find((p) => !p.derivedFromId && p.mealPlan === "room_only") ??
+    list.find((p) => !p.derivedFromId) ??
+    list.find((p) => p.derivedFromId) ??
+    list[0]
+  );
+}
+
+/** Cac don dang chiem 1 phong vat ly trong khoang ngay (de hien cho le tan khi gia han bi chan). */
+export function blockingReservations(
+  data: AvailabilityData,
+  roomNumber: string,
+  checkIn: string,
+  checkOut: string,
+  excludeReservationId?: string,
+): Reservation[] {
+  return data.reservations.filter(
+    (r) =>
+      r.id !== excludeReservationId &&
+      isActiveBooking(r) &&
+      r.roomNumbers.includes(roomNumber) &&
+      r.checkIn < checkOut &&
+      checkIn < r.checkOut,
+  );
 }
 
 // ---------- gia han ----------
@@ -398,7 +471,7 @@ export function validateExtend(
   channelCode: string,
   baseRatePeriods?: BaseRatePeriod[],
   restrictions?: StayRestrictions,
-): RuleResult & { addedTotal?: number } {
+): RuleResult & { addedTotal?: number; blockers?: Reservation[] } {
   if (!["pending", "confirmed", "in_house"].includes(booking.status))
     return fail("Chỉ gia hạn được đơn đang chờ, đã xác nhận hoặc đang ở.");
   if (nightsBetween(booking.checkOut, newCheckOut) <= 0)
@@ -419,12 +492,15 @@ export function validateExtend(
     );
   const stayErr = stayLengthError(restrictions, plan.id, booking.checkIn, nightsBetween(booking.checkIn, newCheckOut));
   if (stayErr) return fail(stayErr);
+  const depErr = departureError(restrictions, plan.id, newCheckOut);
+  if (depErr) return fail(depErr);
   if (booking.roomNumbers.length > 0) {
     for (const n of booking.roomNumbers) {
       const room = data.rooms.find((rm) => rm.number === n);
       if (!room) continue;
       const fits = roomFits(data, room, booking.roomTypeId, booking.checkOut, newCheckOut, booking.id);
-      if (!fits.ok) return fits;
+      if (!fits.ok)
+        return { ...fits, blockers: blockingReservations(data, n, booking.checkOut, newCheckOut, booking.id) };
     }
   } else {
     const { minLeft, worstDate } = roomsLeftRange(
@@ -539,6 +615,7 @@ export function validateDrop(
   newCheckIn: string,
   newCheckOut: string,
   today: string,
+  restrictions?: StayRestrictions,
 ): RuleResult {
   if (["checked_out", "cancelled", "no_show"].includes(booking.status))
     return fail("Không kéo được đơn đã trả phòng / đã huỷ / khách không đến.");
@@ -549,6 +626,18 @@ export function validateDrop(
   // trong khi khach van dang o do.
   if (booking.status === "in_house" && newCheckIn !== booking.checkIn)
     return fail("Đơn đang ở không đổi được ngày đến — chỉ đổi phòng được.");
+  const nightErr = channelNightChangeError(booking, newCheckIn, newCheckOut);
+  if (!nightErr.ok) return nightErr;
+  // CTA/CTD chi chan ngay MOI (keo sang ngay khac) — don giu nguyen
+  // ngay den/di cu thi khong chan (han che dat sau khi don da co).
+  if (newCheckIn !== booking.checkIn) {
+    const arrErr = arrivalError(restrictions, booking.ratePlanId, newCheckIn);
+    if (arrErr) return fail(arrErr);
+  }
+  if (newCheckOut !== booking.checkOut) {
+    const depErr = departureError(restrictions, booking.ratePlanId, newCheckOut);
+    if (depErr) return fail(depErr);
+  }
   const room = data.rooms.find((rm) => rm.number === targetRoomNumber);
   if (!room) return fail(`Không tìm thấy phòng ${targetRoomNumber}.`);
   if (room.roomTypeId !== booking.roomTypeId)
@@ -638,44 +727,6 @@ export function validateHold(
       return fail(`Phòng ${room.number} đã được giữ cho ${h.guestName || "khách"} (${fmtDateShort(h.from)} → ${fmtDateShort(h.to)}).`);
   }
   return pass();
-}
-
-/** Quy tac phi huy mac dinh theo loai chinh sach (khi goi/chinh sach chua co rules rieng). */
-export function defaultCancelRules(cancellationPolicy: "flexible" | "non_refundable" | undefined): RatePolicyRules {
-  return cancellationPolicy === "non_refundable"
-    ? { freeDaysBefore: 0, feePercent: 100, feeBasis: "total" }
-    : { freeDaysBefore: 3, feePercent: 50, feeBasis: "first_night" };
-}
-
-/** Phi huy 1 don: mien phi neu huy truoc X ngay, neu khong thi % tren dem dau / tong tien. */
-export function cancellationFee(
-  rules: RatePolicyRules | null | undefined,
-  checkIn: string,
-  today: string,
-  totalAmount: number,
-  firstNightAmount?: number,
-): { fee: number; reason: string } {
-  const r = rules ?? defaultCancelRules("flexible");
-  const daysBefore = nightsBetween(today, checkIn);
-  if (daysBefore >= r.freeDaysBefore)
-    return { fee: 0, reason: `Huỷ trước ${r.freeDaysBefore} ngày: miễn phí.` };
-  const base = r.feeBasis === "total" ? totalAmount : (firstNightAmount ?? totalAmount);
-  const fee = Math.round((base * r.feePercent) / 100);
-  return { fee, reason: `Trong ${r.freeDaysBefore} ngày: phí ${r.feePercent}% ${r.feeBasis === "total" ? "tổng tiền" : "đêm đầu"}.` };
-}
-
-/** Tim chinh sach cua goi gia roi tinh phi huy (dung chung cho ca 4 duong huy). */
-export function cancelFeeFor(
-  plan: RatePlan | undefined,
-  policies: RatePolicy[],
-  checkIn: string,
-  today: string,
-  totalAmount: number,
-  firstNightAmount?: number,
-): { fee: number; reason: string } {
-  const policy = plan?.policyId ? policies.find((x) => x.id === plan.policyId) : undefined;
-  const rules = policy?.rules ?? defaultCancelRules(policy?.cancellationPolicy ?? plan?.cancellationPolicy);
-  return cancellationFee(rules, checkIn, today, totalAmount, firstNightAmount);
 }
 
 export function validatePayment(amount: number, balance: number): RuleResult {

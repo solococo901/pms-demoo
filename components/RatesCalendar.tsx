@@ -1792,6 +1792,7 @@ export default function RatesCalendar() {
     const saved = plan ? justSaved.has(keyOf(plan.id, date)) : false;
     const badges: string[] = [];
     if (r?.minStay !== undefined && r.minStay > 1) badges.push(`*${r.minStay}`);
+    if (r?.maxStay !== undefined) badges.push(`≤${r.maxStay}`);
     if (r?.cta) badges.push("CTA");
     if (r?.ctd) badges.push("CTD");
     const hasRestr = !!r && Object.keys(r).length > 0;

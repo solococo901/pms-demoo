@@ -145,8 +145,11 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
         for (const pr of priceRows) {
           const plan = plans.find((pl) => pl.id === pr.rate_plan_id);
           if (!plan) continue;
-          if (plan.derivedFromId) ov[`${pr.rate_plan_id}|${pr.date}`] = pr.price;
-          else plan.prices[pr.date] = pr.price;
+          // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides / plan.prices.
+          if (pr.price != null) {
+            if (plan.derivedFromId) ov[`${pr.rate_plan_id}|${pr.date}`] = pr.price;
+            else plan.prices[pr.date] = pr.price;
+          }
         }
         setOverrides(ov);
       }

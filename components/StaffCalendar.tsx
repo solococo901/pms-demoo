@@ -15,7 +15,6 @@ import {
   type FolioItem,
   type InventoryBlock,
   type RatePlan,
-  type RatePolicy,
   type Reservation,
   type Room,
   type RoomBlock,
@@ -24,7 +23,6 @@ import {
 import ConfirmDialog from "@/components/ConfirmDialog";
 import {
   canCancel,
-  cancelFeeFor,
   canCheckIn,
   canCheckOut,
   channelPaidAmount,
@@ -134,7 +132,6 @@ export default function StaffCalendar() {
   // Goi gia + gia rieng (goi ke thua) — phuc vu tinh lai tien khi
   // keo doi ngay / gan sang loai phong khac.
   const [planObjs, setPlanObjs] = useState<RatePlan[]>([]);
-  const [policies, setPolicies] = useState<RatePolicy[]>([]);
   const [priceOverrides, setPriceOverrides] = useState<Record<string, number>>({});
   const [basePeriods, setBasePeriods] = useState<BaseRatePeriod[]>([]);
   const [restrictions, setRestrictions] = useState<StayRestrictions>({});
@@ -213,7 +210,7 @@ export default function StaffCalendar() {
   useEffect(() => {
     (async () => {
       void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
-      const [roomsRes, resRes, rrRes, blocksRes, typesRes, hotelRes, plansRes, invRes, baseRes, arRes, folioRes, gpRes, holdsRes, polRes] = await Promise.all([
+      const [roomsRes, resRes, rrRes, blocksRes, typesRes, hotelRes, plansRes, invRes, baseRes, arRes, folioRes, gpRes, holdsRes] = await Promise.all([
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID).order("number"),
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("reservation_rooms").select("reservation_id, room_number, locked"),
@@ -228,8 +225,6 @@ export default function StaffCalendar() {
         supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("guest_profiles").select("key, tags").eq("hotel_id", HOTEL_ID),
         supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
-        // Chinh sach gia (SQL 15) — chua chay SQL thi coi nhu chua co chinh sach (phi huy tinh theo loai huy cua goi).
-        supabase.from("rate_policies").select("*").eq("hotel_id", HOTEL_ID),
       ]);
       const err = roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error;
       if (err) return setDbError(err.message);
@@ -363,7 +358,6 @@ export default function StaffCalendar() {
         extraAdultFee: p.extra_adult_fee,
         extraChildFee: p.extra_child_fee,
         cancellationPolicy: p.cancellation_policy as RatePlan["cancellationPolicy"],
-        policyId: p.policy_id ?? undefined,
         prices: {},
         derivedFromId: p.derived_from_id ?? undefined,
         formulaId: p.formula_id ?? undefined,
@@ -409,8 +403,11 @@ export default function StaffCalendar() {
         for (const row of priceRows) {
           const pl = planObjs.find((x) => x.id === row.rate_plan_id);
           if (!pl) continue;
-          if (pl.derivedFromId) overrides[`${pl.id}|${row.date}`] = row.price;
-          else pl.prices[row.date] = row.price;
+          // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides / plan.prices.
+          if (row.price != null) {
+            if (pl.derivedFromId) overrides[`${pl.id}|${row.date}`] = row.price;
+            else pl.prices[row.date] = row.price;
+          }
           if (row.min_stay != null || row.max_stay != null) {
             restr[`${row.rate_plan_id}|${row.date}`] = {
               minStay: row.min_stay ?? undefined,
@@ -431,16 +428,6 @@ export default function StaffCalendar() {
         }
         setRack(rackMap);
         setPlanObjs(planObjs);
-      setPolicies(
-        (polRes.data ?? []).map((x) => ({
-          id: x.id,
-          name: x.name,
-          cancellationPolicy: x.cancellation_policy,
-          mealPlan: x.meal_plan,
-          note: x.note ?? undefined,
-          rules: x.rules ?? null,
-        })),
-      );
         setPriceOverrides(overrides);
       }
     })();
@@ -979,7 +966,6 @@ export default function StaffCalendar() {
   async function setStatus(id: string, status: Reservation["status"]): Promise<boolean> {
     const r = reservations.find((x) => x.id === id);
     if (!r) return false;
-    let cancelFee: { fee: number; reason: string } | null = null;
     // Chay qua bo kiem tra dung chung truoc khi doi trang thai
     // (giong trang Dat phong): nhan phong chan khi chua gan phong,
     // phong hong hoac phong chua don; tra phong chan khi con no;
@@ -995,25 +981,13 @@ export default function StaffCalendar() {
     } else if (status === "cancelled") {
       const check = canCancel(r);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return false; }
-      // Phi huy theo chinh sach cua goi gia (muc 10) — hien cho le tan xac nhan truoc khi huy.
-      const plan = planObjs.find((x) => x.id === r.ratePlanId);
-      const bd = plan ? priceBreakdown(plan, planObjs, r.checkIn, r.checkOut, r.adults ?? r.guests, r.children ?? 0, priceOverrides, basePeriods) : null;
-      const firstNight = bd && bd.unpriced.length === 0 ? (bd.perNight[0]?.price ?? 0) : Math.floor(r.totalAmount / Math.max(1, nightsBetween(r.checkIn, r.checkOut)));
-      cancelFee = cancelFeeFor(plan, policies, r.checkIn, todayStr, r.totalAmount, firstNight);
-      if (!(await askConfirm(`Huỷ đơn ${r.id} của ${r.guestName}?\n${cancelFee.fee > 0 ? `Phí huỷ: ${cancelFee.fee.toLocaleString("vi-VN")}₫ — ${cancelFee.reason}` : `Miễn phí huỷ — ${cancelFee.reason}`}`, "Huỷ đơn"))) return false;
+      if (!(await askConfirm(`Huỷ đơn ${r.id} của ${r.guestName}?`, "Huỷ đơn"))) return false;
     } else if (status === "no_show") {
       if (r.status !== "confirmed") { showToast("Chỉ đánh dấu không đến cho đơn đã xác nhận.", "error"); return false; }
       if (!(await askConfirm(`Đánh dấu khách không đến cho đơn ${r.id} của ${r.guestName}?`, "Đánh dấu không đến"))) return false;
     }
     const { error } = await supabase.from("reservations").update({ status }).eq("id", id);
     if (error) { showToast("Lưu trạng thái không thành công: " + error.message, "error"); return false; }
-    if (status === "cancelled" && cancelFee && cancelFee.fee > 0) {
-      const { error: feeErr } = await supabase.from("folio_items").insert({
-        id: `fi-fee-${id}`, reservation_id: id, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
-        date: todayStr, label: "Phí huỷ đơn", amount: cancelFee.fee,
-      });
-      if (feeErr) showToast("Ghi phí huỷ không thành công: " + feeErr.message, "error");
-    }
     setReservations((prev) => prev.map((x) => (x.id === id ? { ...x, status } : x)));
     // Ghi log doi trang thai don (AUDIT): huy / nhan / tra phong / khong den.
     const logAction = status === "cancelled" ? "booking_cancelled" : status === "in_house" ? "booking_checked_in" : status === "checked_out" ? "booking_checked_out" : "booking_updated";
@@ -1026,7 +1000,7 @@ export default function StaffCalendar() {
       entityType: "reservation",
       entityId: id,
       summary: `${logLabel} ${r.guestName} · ${dShort(r.checkIn)} → ${dShort(r.checkOut)}${r.roomNumbers.length > 0 ? ` · phòng ${r.roomNumbers.join(", ")}` : ""}`,
-      details: { reservationId: id, guestName: r.guestName, checkIn: r.checkIn, checkOut: r.checkOut, roomNumbers: r.roomNumbers, oldStatus: r.status, newStatus: status, totalAmount: r.totalAmount, cancelFee: cancelFee?.fee ?? 0 },
+      details: { reservationId: id, guestName: r.guestName, checkIn: r.checkIn, checkOut: r.checkOut, roomNumbers: r.roomNumbers, oldStatus: r.status, newStatus: status, totalAmount: r.totalAmount },
     });
     // Huy don thi dong popup + thanh booking bien khoi lich ngay
     if (status === "cancelled") closePopup();

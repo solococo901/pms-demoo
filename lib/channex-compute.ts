@@ -147,8 +147,11 @@ export async function computeChannexValues(
     for (const pr of priceRows) {
       const plan = planObjs.find((x) => x.id === pr.rate_plan_id);
       if (!plan) continue;
-      if (plan.derivedFromId) overrides[`${pr.rate_plan_id}|${pr.date}`] = pr.price;
-      else plan.prices[pr.date] = pr.price;
+      // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides / plan.prices.
+      if (pr.price != null) {
+        if (plan.derivedFromId) overrides[`${pr.rate_plan_id}|${pr.date}`] = pr.price;
+        else plan.prices[pr.date] = pr.price;
+      }
       rowMap.set(`${pr.rate_plan_id}|${pr.date}`, {
         minStay: pr.min_stay,
         maxStay: pr.max_stay,

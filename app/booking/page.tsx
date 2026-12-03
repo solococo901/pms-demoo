@@ -226,10 +226,12 @@ export default function BookingPage() {
       }
       for (const row of priceRows) {
         const plan = dbPlans.find((p) => p.id === row.rate_plan_id);
-        if (plan && !plan.derivedFromId) plan.prices[row.date] = Number(row.price);
+        if (plan && !plan.derivedFromId && row.price != null) plan.prices[row.date] = Number(row.price);
       }
       const dbOverrides: Record<string, number> = {};
       for (const row of priceRows) {
+        // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides.
+        if (row.price == null) continue;
         const plan = dbPlans.find((p) => p.id === row.rate_plan_id);
         if (plan?.derivedFromId && resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods) !== Number(row.price)) {
           dbOverrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
@@ -370,7 +372,7 @@ export default function BookingPage() {
     const freshPlans = plansDb.map((p) => {
       if (!priceIds.includes(p.id)) return p;
       const prices: Record<string, number> = {};
-      for (const row of freshPriceRows ?? []) if (row.rate_plan_id === p.id) prices[row.date] = Number(row.price);
+      for (const row of freshPriceRows ?? []) if (row.rate_plan_id === p.id && row.price != null) prices[row.date] = Number(row.price);
       return { ...p, prices };
     });
     const freshPlan = freshPlans.find((p) => p.id === plan.id);
@@ -397,6 +399,8 @@ export default function BookingPage() {
     const freshOverrides: Record<string, number> = { ...priceOverrides };
     for (const d of nightsList) for (const id of priceIds) delete freshOverrides[`${id}|${d}`];
     for (const row of freshPriceRows ?? []) {
+      // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides.
+      if (row.price == null) continue;
       const p = freshPlans.find((x) => x.id === row.rate_plan_id);
       if (p?.derivedFromId && resolvePlanPrice(p, row.date, freshPlans, {}, freshBasePeriods) !== Number(row.price)) {
         freshOverrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);

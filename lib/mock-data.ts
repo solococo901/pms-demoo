@@ -198,22 +198,6 @@ export type RoomHold = {
   status: "active" | "released" | "converted";
 };
 
-// Chinh sach gia (muc 10): 1 chinh sach = ten + loai huy + quy tac
-// tinh phi huy (luu o cot rules jsonb cua rate_policies, SQL 15).
-export type RatePolicyRules = {
-  freeDaysBefore: number; // huy truoc X ngay so voi ngay den: mien phi
-  feePercent: number; // trong X ngay: phi % (0-100)
-  feeBasis: "first_night" | "total"; // % tren dem dau hay tren tong tien
-};
-export type RatePolicy = {
-  id: string;
-  name: string;
-  cancellationPolicy: "flexible" | "non_refundable";
-  mealPlan: string;
-  note?: string;
-  rules: RatePolicyRules | null;
-};
-
 export const ROOM_BLOCKS: RoomBlock[] = [
   { id: "blk-103", roomNumber: "103", from: "2026-10-01", to: "2026-11-30", kind: "out_of_order", reason: "Sửa điều hoà" },
   { id: "blk-302", roomNumber: "302", from: "2026-10-28", to: "2026-10-30", kind: "out_of_service", reason: "Sơn lại tường" },
@@ -256,7 +240,7 @@ export type RatePlan = {
   roomTypeId: string;
   name: string; // internal name, e.g. "BDC - Flexible"
   cancellationPolicy: "flexible" | "non_refundable";
-  policyId?: string; // id in rate_policies (SQL 15); snapshot — editing a policy does not retro-update plans
+  policyId?: string; // id in rate_policies (SQL 15) — hien khong dung (chinh sach huy nam tren OTA/website, khong giu trong PMS)
   prices: Record<string, number>;
   // --- selling details (shown to guests / used by the rates grid) ---
   publicName?: string; // guest-facing name on the booking engine
