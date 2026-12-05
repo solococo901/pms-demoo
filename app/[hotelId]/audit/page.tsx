@@ -17,14 +17,22 @@ const ACTION_LABELS: Record<string, string> = {
   booking_checked_in: "Nhận phòng",
   booking_checked_out: "Trả phòng",
   booking_updated: "Đổi trạng thái",
+  booking_upgraded: "Nâng hạng phòng",
+  booking_extended: "Gia hạn → đơn mới",
   booking_pulled: "Kéo đơn từ kênh",
   price_updated: "Đổi giá",
   restriction_updated: "Đổi hạn chế",
   room_blocked: "Chặn phòng",
   room_unblocked: "Mở phòng",
+  room_hold_created: "Giữ phòng",
+  room_hold_released: "Hủy giữ phòng",
+  room_hold_converted: "Giữ phòng → đơn",
   stop_sell_set: "Đóng bán",
   stop_sell_removed: "Mở bán",
   payment_added: "Thu tiền",
+  ar_transferred: "Chuyển phải thu",
+  ar_payment: "Kênh trả nợ",
+  ar_voided: "Hủy khoản nợ",
 };
 
 const p2 = (n: number) => String(n).padStart(2, "0");

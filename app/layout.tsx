@@ -63,12 +63,13 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import "./globals.css";
-import { Suspense, useEffect, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import AuthGate from "@/components/AuthGate";
 import UserBox from "@/components/UserBox";
 import ChannexOutbox from "@/components/ChannexOutbox";
 import PageTransition from "@/components/PageTransition";
 import { ToastProvider } from "@/components/Toast";
+import { GuestTagChips } from "@/components/GuestTagChips";
 import { IconBed, IconBell, IconCalendar, IconDroplet, IconPlus } from "@/components/icons";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId, DEFAULT_HOTEL_ID, HOTEL_STORAGE_KEY } from "@/lib/current-hotel";
@@ -92,12 +93,14 @@ const MENU = [
   { label: "6. Lịch giá", href: "/rates", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "Giá gốc (Base Rate)", href: "/rates/base", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "Giá kênh bán", href: "/rates/ota", icon: "channels", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Chính sách giá", href: "/policies", icon: "policy", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "7. Chặn phòng & Đóng bán", href: "/inventory", icon: "archive", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "Tổng quan", href: "/dashboard", icon: "dashboard", group: "Vận hành" },
   { label: "Lịch phòng", href: "/calendar", icon: "calendar", group: "Vận hành" },
   { label: "Đặt phòng", href: "/reservations", icon: "reservations", group: "Vận hành" },
   { label: "Buồng phòng", href: "/housekeeping", icon: "housekeeping", group: "Vận hành" },
   { label: "Khách hàng", href: "/guests", icon: "user", group: "Vận hành" },
+  { label: "Sổ phải thu", href: "/receivables", icon: "wallet", group: "Vận hành" },
   { label: "Báo cáo", href: "/reports", icon: "reports", group: "Quản lí", adminOnly: true },
   { label: "Nhật ký thao tác", href: "/audit", icon: "reservations", group: "Quản lí", adminOnly: true },
   { label: "Cài đặt", href: "/settings", icon: "settings", group: "Quản lí", adminOnly: true },
@@ -122,8 +125,10 @@ const ICONS: Record<string, string> = {
   image: "M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zM8.5 10a1.5 1.5 0 1 0 0-0.01M21 15l-5-5L5 21",
   layers: "M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5",
   archive: "M21 8v13H3V8M1 3h22v5H1zM10 12h4",
+  policy: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M16 13H8M16 17H8M10 9H8",
   user: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
   housekeeping: "M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z",
+  wallet: "M21 12V7H5a2 2 0 0 1 0-4h14v4M3 5v14a2 2 0 0 0 2 2h16v-5M18 12a2 2 0 0 0 0 4h4v-4z",
 };
 function MenuIcon({ name }: { name: string }) {
   return (
@@ -136,7 +141,7 @@ function MenuIcon({ name }: { name: string }) {
 // Cac duong dan chi admin duoc vao (staff go thang cung bi chan).
 // "/hotels/" (co dau / cuoi) chi chan trang con /hotels/[id] — trang
 // danh sach /hotels mo cho ca nhan vien de chon khach san lam viec.
-const ADMIN_ROUTES = ["/hotels/", "/rates", "/channels", "/reports", "/settings", "/audit"];
+const ADMIN_ROUTES = ["/hotels/", "/rates", "/channels", "/reports", "/settings", "/audit", "/policies"];
 
 // Bell helpers: ngày "hôm nay" theo giờ máy lễ tân. Chỉ tính sau khi
 // mount (xem Shell) để server/client không lệch nhau vì múi giờ.
@@ -290,6 +295,52 @@ function Shell({ children }: { children: ReactNode }) {
   };
   const [bellItems, setBellItems] = useState<BellItem[]>([]);
   const [bellOpen, setBellOpen] = useState(false);
+
+  // ----- SEARCH8: tim kiem toan cuc tren thanh tren -----
+  // Go ten khach / sdt / ma don -> goi y toi da 8 (5 don + 3 khach),
+  // bam vao mo luon don hoac ho so khach. Tim sau khi dung go 300ms.
+  type SearchBooking = { id: string; guestName: string; checkIn: string; checkOut: string };
+  type SearchGuest = { key: string; name: string; phone: string; tags: string[] };
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [searchBookings, setSearchBookings] = useState<SearchBooking[]>([]);
+  const [searchGuests, setSearchGuests] = useState<SearchGuest[]>([]);
+  const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const runSearch = (q: string) => {
+    const query = q.trim();
+    if (query.length < 2 || !menuHotel) { setSearchBookings([]); setSearchGuests([]); setSearching(false); return; }
+    const safe = ["%", "(", ")", ",", '"', "\\"].reduce((acc, ch) => acc.split(ch).join(""), query);
+    const digits = query.replace(/\D/g, "");
+    const resOr = [`guest_name.ilike.%${safe}%`, `guest_phone.ilike.%${safe}%`, `id.ilike.%${safe}%`];
+    if (digits && digits !== safe) resOr.push(`guest_phone.ilike.%${digits}%`);
+    const gpOr = [`name.ilike.%${safe}%`];
+    if (digits) gpOr.push(`phone_digits.ilike.%${digits}%`);
+    setSearching(true);
+    Promise.all([
+      supabase.from("reservations").select("id, guest_name, check_in, check_out").eq("hotel_id", menuHotel).or(resOr.join(",")).order("check_in", { ascending: false }).limit(5),
+      supabase.from("guest_profiles").select("key, name, phone_digits, tags").eq("hotel_id", menuHotel).or(gpOr.join(",")).limit(3),
+    ]).then(([rb, gp]) => {
+      setSearchBookings((rb.data ?? []).map((r) => ({ id: r.id, guestName: r.guest_name, checkIn: r.check_in, checkOut: r.check_out })));
+      setSearchGuests((gp.data ?? []).map((g) => ({ key: g.key, name: g.name, phone: g.phone_digits ?? "", tags: g.tags ?? [] })));
+      setSearching(false);
+    });
+  };
+  useEffect(() => {
+    if (searchTimer.current) clearTimeout(searchTimer.current);
+    if (searchQuery.trim().length < 2) { setSearchBookings([]); setSearchGuests([]); setSearching(false); return; }
+    searchTimer.current = setTimeout(() => runSearch(searchQuery), 300);
+    return () => { if (searchTimer.current) clearTimeout(searchTimer.current); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery]);
+  const openSearchBooking = (id: string) => {
+    setSearchOpen(false); setSearchQuery("");
+    router.push(`/${menuHotel}/reservations/${id}`);
+  };
+  const openSearchGuest = (name: string) => {
+    setSearchOpen(false); setSearchQuery("");
+    router.push(`/${menuHotel}/guests?q=${encodeURIComponent(name)}`);
+  };
   const [bellLoading, setBellLoading] = useState(false);
   const [bellError, setBellError] = useState(false);
   const loadBellItems = () => {
@@ -531,12 +582,62 @@ function Shell({ children }: { children: ReactNode }) {
 
             <HotelSwitcher />
 
-            {/* Pill search, centered like Cloudbeds (desktop only) */}
-            <div className="hidden flex-1 justify-center md:flex">
-              <input
-                className="cb-input-pill w-full max-w-xl px-4 py-2 text-sm"
-                placeholder="Tìm đặt phòng, khách, và hơn nữa..."
-              />
+            {/* Pill search — SEARCH8: go ten khach / sdt / ma don, hien toi da 8 goi y */}
+            {searchOpen && <div className="fixed inset-0 z-40" onClick={() => setSearchOpen(false)} />}
+            <div className="relative z-50 hidden flex-1 justify-center md:flex">
+              <div className="relative w-full max-w-xl">
+                <input
+                  value={searchQuery}
+                  onChange={(e) => { setSearchQuery(e.target.value); setSearchOpen(true); }}
+                  onFocus={() => setSearchOpen(true)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") { setSearchOpen(false); return; }
+                    if (e.key === "Enter") {
+                      if (searchBookings[0]) openSearchBooking(searchBookings[0].id);
+                      else if (searchGuests[0]) openSearchGuest(searchGuests[0].name);
+                    }
+                  }}
+                  className="cb-input-pill w-full px-4 py-2 text-sm"
+                  placeholder="Tìm đặt phòng, khách, và hơn nữa..."
+                />
+                {searchOpen && searchQuery.trim().length >= 2 && (
+                  <div className="absolute left-0 right-0 top-full z-50 mt-1 max-h-96 overflow-y-auto rounded-xl border border-line bg-surface shadow-lg">
+                    {searching && searchBookings.length === 0 && searchGuests.length === 0 && (
+                      <div className="px-4 py-3 text-sm text-muted">Đang tìm...</div>
+                    )}
+                    {!searching && searchBookings.length === 0 && searchGuests.length === 0 && (
+                      <div className="px-4 py-3 text-sm text-muted">Không tìm thấy kết quả nào.</div>
+                    )}
+                    {searchBookings.length > 0 && (
+                      <>
+                        <div className="px-4 pb-1 pt-3 text-xs font-semibold text-muted">ĐẶT PHÒNG</div>
+                        {searchBookings.map((b) => (
+                          <button key={b.id} onClick={() => openSearchBooking(b.id)} className="flex w-full items-center gap-3 px-4 py-2 text-left text-sm text-ink hover:bg-[var(--nui-bg)]">
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate font-medium">{b.guestName}</span>
+                              <span className="block truncate text-xs text-muted">{b.id} · {b.checkIn.split("-").reverse().join("/")} – {b.checkOut.split("-").reverse().join("/")}</span>
+                            </span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                    {searchGuests.length > 0 && (
+                      <>
+                        <div className="px-4 pb-1 pt-3 text-xs font-semibold text-muted">KHÁCH HÀNG</div>
+                        {searchGuests.map((g) => (
+                          <button key={g.key} onClick={() => openSearchGuest(g.key)} className="flex w-full items-center gap-3 px-4 py-2 text-left text-sm text-ink hover:bg-[var(--nui-bg)]">
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate font-medium">{g.name}</span>
+                              <span className="block truncate text-xs text-muted">{g.phone || "—"}</span>
+                            </span>
+                            {g.tags.length > 0 && <GuestTagChips tags={g.tags.slice(0, 2)} />}
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Round "+" create button — opens the staff New Reservation wizard (Cloudbeds style) */}

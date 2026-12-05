@@ -1,4 +1,5 @@
 "use client";
+// DÁN VÀO: app/[hotelId]/reservations/new/page.tsx (bản CTA1)
 // ============================================================
 // app/[hotelId]/reservations/new/page.tsx — Trang tao don moi
 // kieu Cloudbeds (4 buoc; buoc Payment chen sau).
@@ -11,7 +12,7 @@ import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import NewReservationWizard from "@/components/NewReservationWizard";
-import { type StayRestrictions } from "@/lib/booking-rules";
+import { isHoldLive, releaseExpiredHolds, type StayRestrictions } from "@/lib/booking-rules";
 import {
   resolvePlanPrice,
   type BaseRatePeriod,
@@ -20,6 +21,7 @@ import {
   type Reservation,
   type Room,
   type RoomBlock,
+  type RoomHold,
   type RoomType,
 } from "@/lib/mock-data";
 
@@ -38,6 +40,7 @@ export default function NewReservationPage() {
   const [ratePlans, setRatePlans] = useState<RatePlan[]>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [roomBlocks, setRoomBlocks] = useState<RoomBlock[]>([]);
+  const [holds, setHolds] = useState<RoomHold[]>([]);
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]);
   const [priceOverrides, setPriceOverrides] = useState<Record<string, number>>({});
   const [baseRatePeriods, setBaseRatePeriods] = useState<BaseRatePeriod[]>([]);
@@ -45,7 +48,8 @@ export default function NewReservationPage() {
 
   useEffect(() => {
     (async () => {
-      const [res, rr, typesRes, roomsRes, plansRes, blocksRes, invRes, baseRes] = await Promise.all([
+      void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
+      const [res, rr, typesRes, roomsRes, plansRes, blocksRes, invRes, baseRes, holdsRes] = await Promise.all([
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("booked_at", { ascending: false }),
         supabase.from("reservation_rooms").select("reservation_id, room_number"),
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
@@ -54,6 +58,7 @@ export default function NewReservationPage() {
         supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
+        supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
       ]);
       const firstErr =
         res.error ?? rr.error ?? typesRes.error ?? roomsRes.error ?? plansRes.error ?? blocksRes.error ?? invRes.error ?? baseRes.error;
@@ -100,6 +105,19 @@ export default function NewReservationPage() {
           reason: b.reason ?? "",
         })),
       );
+      setHolds(
+        (holdsRes.data ?? []).map((h) => ({
+          id: h.id,
+          roomNumber: h.room_number,
+          from: h.from_date,
+          to: h.to_date,
+          guestName: h.guest_name ?? "",
+          guestPhone: h.guest_phone ?? "",
+          reason: h.reason ?? "",
+          expiresAt: h.expires_at,
+          status: h.status,
+        })).filter((h) => isHoldLive(h)),
+      );
       setInvBlocks(
         (invRes.data ?? []).map((b) => ({
           id: b.id,
@@ -112,12 +130,12 @@ export default function NewReservationPage() {
         })),
       );
       // Bang gia theo ngay (Supabase tra toi da 1000 dong/lan).
-      let priceRows: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null }[] = [];
+      let priceRows: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[] = [];
       if ((plansRes.data ?? []).length > 0) {
         for (let from = 0; ; from += 1000) {
           const { data: page } = await supabase
             .from("rate_prices")
-            .select("rate_plan_id, date, price, min_stay, max_stay")
+            .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
             .in("rate_plan_id", (plansRes.data ?? []).map((p) => p.id))
             .range(from, from + 999);
           priceRows = [...priceRows, ...(page ?? [])];
@@ -126,7 +144,7 @@ export default function NewReservationPage() {
       }
       const dbPlans: RatePlan[] = (plansRes.data ?? []).map((p) => {
         const prices: Record<string, number> = {};
-        for (const pr of priceRows) if (pr.rate_plan_id === p.id) prices[pr.date] = pr.price;
+        for (const pr of priceRows) if (pr.rate_plan_id === p.id && pr.price != null) prices[pr.date] = Number(pr.price);
         return {
           id: p.id,
           channelCode: p.channel_code,
@@ -155,10 +173,12 @@ export default function NewReservationPage() {
       // Han che o toi thieu / toi da theo goi gia + ngay.
       const restr: StayRestrictions = {};
       for (const row of priceRows) {
-        if (row.min_stay != null || row.max_stay != null) {
+        if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd) {
           restr[`${row.rate_plan_id}|${row.date}`] = {
             minStay: row.min_stay ?? undefined,
             maxStay: row.max_stay ?? undefined,
+            cta: row.cta ?? undefined,
+            ctd: row.ctd ?? undefined,
           };
         }
       }
@@ -166,6 +186,8 @@ export default function NewReservationPage() {
       // Gia rieng cua goi ke thua (gia luu khac gia tinh theo cong thuc).
       const dbOverrides: Record<string, number> = {};
       for (const row of priceRows) {
+        // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides.
+        if (row.price == null) continue;
         const plan = dbPlans.find((p) => p.id === row.rate_plan_id);
         if (plan?.derivedFromId && resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods) !== Number(row.price)) {
           dbOverrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
@@ -231,6 +253,7 @@ export default function NewReservationPage() {
       ratePlans={ratePlans}
       reservations={reservations}
       roomBlocks={roomBlocks}
+      holds={holds}
       invBlocks={invBlocks}
       priceOverrides={priceOverrides}
       baseRatePeriods={baseRatePeriods}

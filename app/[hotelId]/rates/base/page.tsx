@@ -30,6 +30,12 @@ const todayStr = () => {
   return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
 };
 const fmt = (n: number) => n.toLocaleString("vi-VN");
+
+// Nhap gia: "456.23" chi lay phan nguyen 456; dau "." sau 3 chu so van la phan cach nghin (1.050.000).
+const parsePriceInput = (raw: string) => {
+  const m = raw.match(/^(\d+)[.,](\d{1,2})$/);
+  return m ? m[1] : raw.replace(/[^\d]/g, "");
+};
 // Sap xep giai doan theo ngay bat dau, roi theo loai phong, roi ngay ket thuc
 // (ham so sanh phai tra 0 khi bang nhau, neu khong thu tu se lech va
 // nut Xac nhan cu hien la "co thay doi" du khong doi gi).
@@ -134,7 +140,7 @@ export default function BaseRatePage() {
   function submitAdd(typeId: string) {
     if (!addFrom || !addTo) { setErr("Chọn đủ ngày bắt đầu và ngày kết thúc."); return; }
     if (addTo < addFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
-    const price = Number(addPrice.replace(/[^\d]/g, ""));
+    const price = Number(parsePriceInput(addPrice));
     if (!addPrice || price < 0) { setErr("Nhập giá cho giai đoạn (số tiền, tối thiểu 0)."); return; }
     // Chan giai doan trung nhau cua cung loai phong.
     const overlap = periods.some((p) => p.roomTypeId === typeId && !(addTo < p.from || addFrom > p.to));
@@ -158,7 +164,7 @@ export default function BaseRatePage() {
     if (!editId) return;
     if (!editFrom || !editTo) { setErr("Chọn đủ ngày bắt đầu và ngày kết thúc."); return; }
     if (editTo < editFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
-    const price = Number(editPrice.replace(/[^\d]/g, ""));
+    const price = Number(parsePriceInput(editPrice));
     if (!editPrice || price < 0) { setErr("Nhập giá cho giai đoạn (số tiền, tối thiểu 0)."); return; }
     // Chan trung ngay voi giai doan KHAC cua cung loai phong (tru chinh no).
     const overlap = periods.some((p) => p.roomTypeId === typeId && p.id !== editId && !(editTo < p.from || editFrom > p.to));
@@ -469,9 +475,9 @@ export default function BaseRatePage() {
                   <label className="font-medium">Giá</label>
                   <input
                     type="text"
-                    inputMode="numeric"
+                    inputMode="decimal"
                     value={editPrice === "" ? "" : fmt(Number(editPrice))}
-                    onChange={(e) => setEditPrice(e.target.value.replace(/[^\d]/g, ""))}
+                    onChange={(e) => setEditPrice(parsePriceInput(e.target.value))}
                     placeholder="Nhập giá"
                     className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
                   />
@@ -489,9 +495,9 @@ export default function BaseRatePage() {
                   <label className="font-medium">Giá</label>
                   <input
                     type="text"
-                    inputMode="numeric"
+                    inputMode="decimal"
                     value={addPrice === "" ? "" : fmt(Number(addPrice))}
-                    onChange={(e) => setAddPrice(e.target.value.replace(/[^\d]/g, ""))}
+                    onChange={(e) => setAddPrice(parsePriceInput(e.target.value))}
                     placeholder="Nhập giá"
                     className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
                   />

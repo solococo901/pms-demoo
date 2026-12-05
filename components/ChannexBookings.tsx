@@ -7,11 +7,11 @@ import { useParams } from "next/navigation";
 import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
 
-// AUDIT8 — components/ChannexBookings.tsx (nhan don tu Channex)
+// CHANPAY40 — components/ChannexBookings.tsx (nhan don tu Channex)
 // Moi lan keo don ve (moi / sua / huy) deu ghi 1 dong vao audit_logs (action booking_pulled),
 // don sua ghi ro ngay cu -> ngay moi de thay ngay bi kenh de ve.
 // Keo revision tu Channex → doi chieu mapping → ghi don vao Supabase → ghi nhat ky revision → ack; don moi = confirmed, sua = cap nhat, huy = cancelled.
-// Doi sang token toi gian 2026-11-21.
+// Don kenh thu ho bat dau voi da thu = 0 (kenh no tien KS); keo lai khong bao gio ghi de paid_amount.
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -298,7 +298,7 @@ export default function ChannexBookings() {
             note,
           };
           if (a.status === "cancelled") patch.status = "cancelled";
-          else if (collector === "channel_collect") patch.paid_amount = total;
+          // paid_amount khong ghi de khi keo lai: tien kenh tra chi ghi khi thuc su nhan duoc.
           const { error: upErr } = await supabase
             .from("reservations")
             .update(patch)
@@ -321,7 +321,8 @@ export default function ChannexBookings() {
             adults,
             children,
             total_amount: total,
-            paid_amount: collector === "channel_collect" ? total : 0,
+            // Don kenh thu ho cung bat dau voi da thu = 0: kenh no tien KS, ghi tien chi khi kenh thuc su tra (Folio) — giong Cloudbeds.
+            paid_amount: 0,
             status: a.status === "cancelled" ? "cancelled" : "confirmed",
             note,
             booked_at: a.inserted_at ?? new Date().toISOString(),

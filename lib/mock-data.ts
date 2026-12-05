@@ -184,6 +184,20 @@ export type RoomBlock = {
   reason: string;
 };
 
+// Giu phong tam (muc 1): le tan giu 1 phong cho khach dang can nhac.
+// Chi chan trong PMS, KHONG day len kenh. Het gio giu thi tu nha.
+export type RoomHold = {
+  id: string;
+  roomNumber: string;
+  from: string; // dem giu dau tien
+  to: string; // dem giu cuoi cung (tinh ca dem nay)
+  guestName: string;
+  guestPhone: string;
+  reason: string;
+  expiresAt: string; // ISO — qua gio nay thi tu nha
+  status: "active" | "released" | "converted";
+};
+
 export const ROOM_BLOCKS: RoomBlock[] = [
   { id: "blk-103", roomNumber: "103", from: "2026-10-01", to: "2026-11-30", kind: "out_of_order", reason: "Sửa điều hoà" },
   { id: "blk-302", roomNumber: "302", from: "2026-10-28", to: "2026-10-30", kind: "out_of_service", reason: "Sơn lại tường" },
@@ -226,7 +240,7 @@ export type RatePlan = {
   roomTypeId: string;
   name: string; // internal name, e.g. "BDC - Flexible"
   cancellationPolicy: "flexible" | "non_refundable";
-  policyId?: string; // id in rate_policies (SQL 15); snapshot — editing a policy does not retro-update plans
+  policyId?: string; // id in rate_policies (SQL 15) — hien khong dung (chinh sach huy nam tren OTA/website, khong giu trong PMS)
   prices: Record<string, number>;
   // --- selling details (shown to guests / used by the rates grid) ---
   publicName?: string; // guest-facing name on the booking engine
@@ -384,6 +398,12 @@ export type Reservation = {
   status: ReservationStatus;
   createdAt: string; // date the booking was made ("Date Booked" column)
   note?: string;
+  channexBookingId?: string; // ma don ben kenh OTA (vd Booking.com ID)
+  lockedRooms?: string[]; // phong dang khoa (khoa chan keo-tha tren Lich phong)
+  transferredAmount?: number; // tien kenh chua tra da chuyen sang so phai thu (AR)
+  extrasTotal?: number; // tong dich vu them trong folio (de tinh dung so con no khi tra phong)
+  channelDue?: number; // phan tien phong kenh con no (sau khi tru tien kenh da tra + da chuyen)
+  tags?: string[]; // nhan cua khach (VIP, Khach quen...) — tu ho so khach (guest_profiles)
 };
 
 export const RESERVATIONS: Reservation[] = [
@@ -865,6 +885,21 @@ export type FolioItem = {
   method?: string; // hinh thuc thu tien — chi co o dong thu tien, dong dich vu de trong
 };
 
+// ---------- SO PHAI THU (Accounts Receivable, kieu Cloudbeds) ----------
+// Khoan no kenh: don kenh thu ho tra phong ma kenh chua tra tien thi
+// chuyen phan tien phong kenh chua tra sang day; folio ve 0, kenh van no.
+export type ArEntry = {
+  id: string;
+  reservationId: string;
+  debtorType: string; // 'channel' (v1 chi co kenh)
+  debtorName: string; // channel_code, vd 'agoda'
+  amount: number; // so no goc
+  paidAmount: number; // so kenh da tra cho khoan no nay
+  status: "open" | "settled" | "void";
+  createdAt: string;
+  settledAt?: string;
+};
+
 export const FOLIO_ITEMS: FolioItem[] = [
   { id: "fi-kim-shuttle", reservationId: "66C5PUWKAE", date: "2026-10-21", label: "Đưa đón sân bay", amount: 350000 },
   { id: "fi-hanh-laundry", reservationId: "65SMRHVHEP", date: "2026-10-22", label: "Giặt ủi", amount: 120000 },
@@ -883,6 +918,25 @@ export const extraFeesPerNight = (plan: RatePlan, adults: number, children: numb
 // ---------- HELPERS ----------
 export const getChannelName = (code: string) =>
   CHANNELS.find((c) => c.code === code)?.name ?? code;
+
+// Khoa dinh danh 1 khach = ten (bo khoang trang, chu thuong) + so dien thoai
+// (chi giu chu so) — phai giong het cong thuc o trang Khach hang.
+export const guestKey = (name: string, phone: string): string =>
+  `${name.trim().toLowerCase()}|${phone.replace(/\D/g, "")}`;
+
+// Mau nhan khach (kieu Cloudbeds: cung 1 nhan thi cung 1 mau o moi cho).
+const TAG_COLORS = [
+  "bg-primary-soft text-primary",
+  "bg-success-soft text-success",
+  "bg-warning-soft text-warning",
+  "bg-danger-soft text-danger",
+  "bg-surface-muted text-ink",
+];
+export function tagChipClass(tag: string): string {
+  let h = 0;
+  for (const ch of tag) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return TAG_COLORS[h % TAG_COLORS.length];
+}
 
 export const getRoomTypeName = (id: string) =>
   ROOM_TYPES.find((r) => r.id === id)?.name ?? id;

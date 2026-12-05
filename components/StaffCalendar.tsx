@@ -8,27 +8,34 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   TODAY,
   getChannelName,
+  guestKey,
   resolvePlanPrice,
   roomBlockOn,
   type BaseRatePeriod,
+  type FolioItem,
   type InventoryBlock,
   type RatePlan,
   type Reservation,
   type Room,
   type RoomBlock,
+  type RoomHold,
 } from "@/lib/mock-data";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import {
   canCancel,
   canCheckIn,
   canCheckOut,
+  channelPaidAmount,
   nightsBetween,
   priceBreakdown,
   roomFits,
   stayLengthError,
+  isHoldLive,
+  releaseExpiredHolds,
   validateAssign,
   validateBlock,
   validateDrop,
+  validateHold,
   type AvailabilityData,
   type StayRestrictions,
 } from "@/lib/booking-rules";
@@ -36,7 +43,7 @@ import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { markRoomsDirtyAfterCheckout } from "@/lib/checkout-housekeeping";
 import { writeAuditLog } from "@/lib/audit-log";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { queueChannexDates, rangeDates, stayDates } from "@/lib/channex-outbox";
 import ReservationBar, { STATUS_STYLES, STATUS_LABELS } from "./ReservationBar";
 import { DatePicker, DateRangePicker } from "@/components/DatePicker";
@@ -68,7 +75,7 @@ const fmtStayDay = (iso: string) => {
 };
 const overlaps = (aIn: string, aOut: string, bIn: string, bOut: string) => aIn < bOut && bIn < aOut;
 
-const WINDOW = 28; // so ngay hien tren truc (Cloudbeds ~4 tuan)
+const WINDOW = 20; // so ngay hien tren truc — cot rong hon de doc ten don
 
 const HK_DOT: Record<string, string> = {
   clean: "bg-success",
@@ -93,12 +100,28 @@ export default function StaffCalendar() {
   // Khach san lay tu URL /h/[hotelId] khi co; neu khong (duong dan cu)
   // thi dung khach san da luu theo tab.
   const params = useParams();
+  const router = useRouter();
   const { showToast } = useToast();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
   const [rooms, setRooms] = useState<Room[]>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [blocks, setBlocks] = useState<RoomBlock[]>([]);
+  // Phong dang khoa, dang "donId|soPhong" (LOCK1).
+  const [lockedSet, setLockedSet] = useState<Set<string>>(new Set<string>());
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]);
+  // Giu phong tam (muc 1): phong dang giu cho khach can nhac.
+  const [holds, setHolds] = useState<RoomHold[]>([]);
+  const [showHoldForm, setShowHoldForm] = useState(false);
+  const [hfRoom, setHfRoom] = useState("");
+  const [hfFrom, setHfFrom] = useState(TODAY);
+  const [hfTo, setHfTo] = useState(TODAY);
+  const [hfGuest, setHfGuest] = useState("");
+  const [hfPhone, setHfPhone] = useState("");
+  const [hfReason, setHfReason] = useState("");
+  const [hfHours, setHfHours] = useState(24);
+  const holdFormRef = useRef<HTMLDivElement>(null);
+  const [selectedHoldId, setSelectedHoldId] = useState<string | null>(null);
+  const selectedHold = holds.find((h) => h.id === selectedHoldId) ?? null;
   const [typeNames, setTypeNames] = useState<Record<string, string>>({});
 // Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
   const [confirmReq, setConfirmReq] = useState<{ message: string; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
@@ -115,12 +138,15 @@ export default function StaffCalendar() {
 
   // Du lieu dung chung cho bo kiem tra: phong + don + chan phong + dong ban.
   const availData: AvailabilityData = useMemo(
-    () => ({ rooms, reservations, blocks, invBlocks }),
-    [rooms, reservations, blocks, invBlocks],
+    () => ({ rooms, reservations, blocks, invBlocks, holds }),
+    [rooms, reservations, blocks, invBlocks, holds],
   );
   const [currency, setCurrency] = useState("VND");
   const [dbError, setDbError] = useState("");
   const [dragging, setDragging] = useState<DragItem | null>(null);
+  // O lich dang re chuot qua khi keo (de ve "bong" xem don se roi vao dau).
+  const [dragOver, setDragOver] = useState<{ roomNumber: string; dayIndex: number } | null>(null);
+  function clearDrag() { setDragging(null); setDragOver(null); }
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [popupAnchor, setPopupAnchor] = useState<{ x: number; y: number } | null>(null);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
@@ -139,8 +165,13 @@ export default function StaffCalendar() {
   // Ref toi form chan phong (de cuon toi khi mo ra).
   const blockFormRef = useRef<HTMLDivElement>(null);
 
+
   const selectedBlock = blocks.find((b) => b.id === selectedBlockId) ?? null;
   const typeName = (tid: string) => typeNames[tid] ?? tid;
+  // Don da ket thuc (tra phong / khong den) — thanh cua no ve DUOI khi
+  // trung o voi don dang hoat dong (vd tra phong trong ngay roi co
+  // khach moi vao ngay phong do: thanh don moi phai thay duoc).
+  const ended = (r: Reservation) => r.status === "checked_out" || r.status === "no_show";
 
   // Khi form chan phong mo ra (tao moi hay sua), cuon toi cho no
   // de nguoi dung thay ngay no vua xuat hien (form nam tren dau
@@ -150,6 +181,12 @@ export default function StaffCalendar() {
       blockFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }, [showBlockForm, editingBlock]);
+
+  useEffect(() => {
+    if (showHoldForm) {
+      holdFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [showHoldForm]);
 
   const days = useMemo(
     () => Array.from({ length: WINDOW }, (_, i) => addDays(startDate, i)),
@@ -172,16 +209,22 @@ export default function StaffCalendar() {
   // ---------- load everything from Supabase ----------
   useEffect(() => {
     (async () => {
-      const [roomsRes, resRes, rrRes, blocksRes, typesRes, hotelRes, plansRes, invRes, baseRes] = await Promise.all([
+      void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
+      const [roomsRes, resRes, rrRes, blocksRes, typesRes, hotelRes, plansRes, invRes, baseRes, arRes, folioRes, gpRes, holdsRes] = await Promise.all([
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID).order("number"),
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("reservation_rooms").select("reservation_id, room_number"),
+        supabase.from("reservation_rooms").select("reservation_id, room_number, locked"),
         supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_types").select("id, name").eq("hotel_id", HOTEL_ID),
         supabase.from("hotels").select("currency").eq("id", HOTEL_ID).single(),
         supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
+        // Bang moi (SQL 28) — chua chay SQL thi coi nhu chua chuyen gi (khong chan load lich).
+        supabase.from("ar_entries").select("reservation_id, amount, status").eq("hotel_id", HOTEL_ID),
+        supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID),
+        supabase.from("guest_profiles").select("key, tags").eq("hotel_id", HOTEL_ID),
+        supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
       ]);
       const err = roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error;
       if (err) return setDbError(err.message);
@@ -192,23 +235,57 @@ export default function StaffCalendar() {
           housekeepingStatus: r.housekeeping_status,
         }))
       );
-      if ((roomsRes.data ?? []).length > 0) setBfRoom((prev) => prev || roomsRes.data![0].number);
+      if ((roomsRes.data ?? []).length > 0) {
+        setBfRoom((prev) => prev || roomsRes.data![0].number);
+        setHfRoom((prev) => prev || roomsRes.data![0].number);
+      }
+      setHolds(
+        (holdsRes.data ?? []).map((h) => ({
+          id: h.id,
+          roomNumber: h.room_number,
+          from: h.from_date,
+          to: h.to_date,
+          guestName: h.guest_name ?? "",
+          guestPhone: h.guest_phone ?? "",
+          reason: h.reason ?? "",
+          expiresAt: h.expires_at,
+          status: h.status,
+        })).filter((h) => isHoldLive(h)),
+      );
       const tnames: Record<string, string> = {};
       for (const t of typesRes.data ?? []) tnames[t.id] = t.name;
       setTypeNames(tnames);
       if (hotelRes.data?.currency) setCurrency(hotelRes.data.currency);
       const roomsMap = new Map<string, string[]>();
+      const locked = new Set<string>();
       for (const row of rrRes.data ?? []) {
         const list = roomsMap.get(row.reservation_id) ?? [];
         list.push(row.room_number);
         roomsMap.set(row.reservation_id, list);
+        if (row.locked) locked.add(`${row.reservation_id}|${row.room_number}`);
       }
+      setLockedSet(locked);
+      const arMap = new Map<string, number>();
+      for (const row of arRes.data ?? []) {
+        if (row.status === "void") continue;
+        arMap.set(row.reservation_id, (arMap.get(row.reservation_id) ?? 0) + Number(row.amount));
+      }
+      const folioByRes = new Map<string, FolioItem[]>();
+      for (const f of folioRes.data ?? []) {
+        const item: FolioItem = { id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined };
+        const list = folioByRes.get(f.reservation_id) ?? [];
+        list.push(item);
+        folioByRes.set(f.reservation_id, list);
+      }
+      const tagsMap = new Map<string, string[]>();
+      for (const row of gpRes.data ?? []) tagsMap.set(row.key, row.tags ?? []);
       setReservations(
         (resRes.data ?? []).map((r) => ({
           id: r.id,
           guestName: r.guest_name,
           guestPhone: r.guest_phone ?? "",
           channelCode: r.channel_code,
+          channexBookingId: r.channex_booking_id ?? undefined,
           paymentCollector: r.payment_collector,
           roomNumbers: roomsMap.get(r.id) ?? [],
           roomTypeId: r.room_type_id,
@@ -220,6 +297,10 @@ export default function StaffCalendar() {
           children: r.children,
           totalAmount: r.total_amount,
           paidAmount: r.paid_amount,
+          transferredAmount: arMap.get(r.id) ?? 0,
+          extrasTotal: (folioByRes.get(r.id) ?? []).filter((f) => !f.method).reduce((a, f) => a + f.amount, 0),
+          channelDue: Math.max(0, r.total_amount - channelPaidAmount(folioByRes.get(r.id) ?? []) - (arMap.get(r.id) ?? 0)),
+          tags: tagsMap.get(guestKey(r.guest_name, r.guest_phone ?? "")) ?? [],
           status: r.status,
           createdAt: String(r.booked_at).slice(0, 10),
           note: r.note ?? undefined,
@@ -322,8 +403,11 @@ export default function StaffCalendar() {
         for (const row of priceRows) {
           const pl = planObjs.find((x) => x.id === row.rate_plan_id);
           if (!pl) continue;
-          if (pl.derivedFromId) overrides[`${pl.id}|${row.date}`] = row.price;
-          else pl.prices[row.date] = row.price;
+          // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides / plan.prices.
+          if (row.price != null) {
+            if (pl.derivedFromId) overrides[`${pl.id}|${row.date}`] = row.price;
+            else pl.prices[row.date] = row.price;
+          }
           if (row.min_stay != null || row.max_stay != null) {
             restr[`${row.rate_plan_id}|${row.date}`] = {
               minStay: row.min_stay ?? undefined,
@@ -358,6 +442,89 @@ export default function StaffCalendar() {
     setBfKind("out_of_order");
     setBfReason("");
     setShowBlockForm(true);
+  }
+
+  // Mo form giu phong o che do tao moi.
+  function openNewHold() {
+    setHfRoom("");
+    setHfFrom(TODAY);
+    setHfTo(TODAY);
+    setHfGuest("");
+    setHfPhone("");
+    setHfReason("");
+    setHfHours(24);
+    setShowHoldForm(true);
+  }
+
+  // Luu giu phong tam: kiem tra trung phong / phong hong / giu khac truoc khi luu.
+  async function saveHold() {
+    if (!hfRoom || !hfFrom || !hfTo) return;
+    const check = validateHold(availData, hfRoom, hfFrom, hfTo);
+    if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
+    const dShort = (d: string) => d.split("-").reverse().join("/");
+    const expiresAt = new Date(Date.now() + hfHours * 3600_000).toISOString();
+    const nh: RoomHold = {
+      id: `hld-${Date.now()}`,
+      roomNumber: hfRoom,
+      from: hfFrom,
+      to: hfTo,
+      guestName: hfGuest.trim(),
+      guestPhone: hfPhone.trim(),
+      reason: hfReason.trim() || "Giữ phòng tạm",
+      expiresAt,
+      status: "active",
+    };
+    const { error } = await supabase.from("room_holds").insert({
+      id: nh.id, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
+      room_number: nh.roomNumber, from_date: nh.from, to_date: nh.to,
+      guest_name: nh.guestName || null, guest_phone: nh.guestPhone || null,
+      reason: nh.reason, expires_at: nh.expiresAt, status: "active",
+    });
+    if (error) { showToast("Giữ phòng không thành công: " + error.message, "error"); return; }
+    setHolds((prev) => [...prev, nh]);
+    writeAuditLog({
+      hotelId: HOTEL_ID,
+      accountId: ACCOUNT_ID,
+      action: "room_hold_created",
+      entityType: "room_hold",
+      entityId: nh.id,
+      summary: `Giữ phòng ${nh.roomNumber} cho ${nh.guestName || "khách"} · ${dShort(nh.from)} → ${dShort(nh.to)} (hết hạn sau ${hfHours} giờ)`,
+      details: { holdId: nh.id, roomNumber: nh.roomNumber, from: nh.from, to: nh.to, guestName: nh.guestName, guestPhone: nh.guestPhone, reason: nh.reason, expiresAt: nh.expiresAt },
+    });
+    showToast(`Đã giữ phòng ${nh.roomNumber} · ${dShort(nh.from)} → ${dShort(nh.to)} (hết hạn sau ${hfHours} giờ).`, "success");
+    setShowHoldForm(false);
+  }
+
+  // Huy giu phong tam (nha phong ra ban tiep).
+  async function releaseHold(id: string) {
+    const h = holds.find((x) => x.id === id);
+    if (!h) return;
+    if (!(await askConfirm(`Hủy giữ phòng ${h.roomNumber} cho ${h.guestName || "khách"} (${h.from} → ${h.to})? Phòng sẽ mở bán lại.`, "Hủy giữ"))) return;
+    const { error } = await supabase.from("room_holds").update({ status: "released" }).eq("id", id);
+    if (error) { showToast("Hủy giữ không thành công: " + error.message, "error"); return; }
+    setHolds((prev) => prev.filter((x) => x.id !== id));
+    setSelectedHoldId(null);
+    writeAuditLog({
+      hotelId: HOTEL_ID,
+      accountId: ACCOUNT_ID,
+      action: "room_hold_released",
+      entityType: "room_hold",
+      entityId: h.id,
+      summary: `Hủy giữ phòng ${h.roomNumber} cho ${h.guestName || "khách"} · ${h.from} → ${h.to}`,
+      details: { holdId: h.id, roomNumber: h.roomNumber, from: h.from, to: h.to },
+    });
+    showToast(`Đã hủy giữ phòng ${h.roomNumber}.`, "success");
+  }
+
+  // Mo trang tao don voi thong tin giu san (ten, sdt, ngay, phong).
+  function convertHoldToBooking(h: RoomHold) {
+    try {
+      window.sessionStorage.setItem("pms-hold-to-booking", h.id);
+    } catch {
+      // bo qua — van mo trang tao don binh thuong
+    }
+    setSelectedHoldId(null);
+    router.push(`/${HOTEL_ID}/reservations/new`);
   }
 
   // Mo form chan phong o che do sua lan co san.
@@ -684,17 +851,49 @@ export default function StaffCalendar() {
     else if (done < panelUnassigned.length) showToast(`Đã tự gán ${done}/${panelUnassigned.length} đơn, còn lại không đủ phòng trống phù hợp.`, "error");
   }
 
+  // ---------- khoa phong (LOCK1) ----------
+  // Khoa la theo tung phong da gan (don + so phong): phong khoa thi
+  // khong keo doi phong/ngay duoc; mo khoa truoc roi keo. Tu gan
+  // (autoAssignAll) khong can chan vi no chi gan don chua co phong.
+  const isLocked = (reservationId: string, roomNumber: string) =>
+    lockedSet.has(`${reservationId}|${roomNumber}`);
+
+  async function toggleLock(reservationId: string, roomNumber: string) {
+    const key = `${reservationId}|${roomNumber}`;
+    const next = !lockedSet.has(key);
+    const { error } = await supabase
+      .from("reservation_rooms")
+      .update({ locked: next })
+      .eq("reservation_id", reservationId)
+      .eq("room_number", roomNumber);
+    if (error) { showToast("Không lưu được trạng thái khoá: " + error.message, "error"); return; }
+    setLockedSet((prev) => {
+      const s = new Set(prev);
+      if (next) s.add(key); else s.delete(key);
+      return s;
+    });
+    showToast(next ? `Đã khoá phòng ${roomNumber}.` : `Đã mở khoá phòng ${roomNumber}.`, "success");
+  }
+
   // ---------- drop logic (kieu Cloudbeds: keo doi phong/ngay) ----------
   async function handleDrop(roomNumber: string, dayIndex: number) {
     if (!dragging) return;
     const res = reservations.find((r) => r.id === dragging.reservationId);
-    setDragging(null);
+    clearDrag();
     if (!res) return;
 
     const shift = dragging.roomNumber === null ? 0 : dayIndex - dragging.visibleStart;
     const newCheckIn = addDays(res.checkIn, shift);
     const newCheckOut = addDays(res.checkOut, shift);
 
+    // Tha dung cho cu: khong co gi doi thi thoat luon (khong ghi lai, khong day Channex).
+    if (dragging.roomNumber !== null && dragging.roomNumber === roomNumber && shift === 0) return;
+
+    // Phong dang khoa thi khong keo duoc (doi phong hay doi ngay cung vay).
+    if (dragging.roomNumber !== null && isLocked(res.id, dragging.roomNumber)) {
+      showToast(`Phòng ${dragging.roomNumber} đang khoá — mở khoá trước rồi kéo.`, "error");
+      return;
+    }
     // Kiem tra dung chung: don con keo duoc / ngay khong qua khu /
     // cung loai phong / khong phong hong / khong trung don khac.
     const check = validateDrop(availData, res, roomNumber, newCheckIn, newCheckOut, todayStr);
@@ -725,18 +924,30 @@ export default function StaffCalendar() {
       .update({ check_in: newCheckIn, check_out: newCheckOut, ...(newTotal !== res.totalAmount ? { total_amount: newTotal } : {}) })
       .eq("id", res.id);
     if (e1) { showToast("Lưu thay đổi không thành công: " + e1.message, "error"); return; }
+    // Ghi phong: neu buoc nay loi sau khi da doi ngay o tren thi tra
+    // ngay ve cu, de don khong do dang (ngay moi - phong cu).
+    let roomErr: { message: string } | null = null;
+    let roomErrLabel = "";
     if (dragging.roomNumber === null) {
       const { error: e2 } = await supabase
         .from("reservation_rooms")
         .insert({ reservation_id: res.id, room_number: roomNumber });
-      if (e2) { showToast("Gán phòng không thành công: " + e2.message, "error"); return; }
+      if (e2) { roomErr = e2; roomErrLabel = "Gán phòng"; }
     } else if (dragging.roomNumber !== roomNumber) {
       const { error: e2 } = await supabase
         .from("reservation_rooms")
         .update({ room_number: roomNumber })
         .eq("reservation_id", res.id)
         .eq("room_number", dragging.roomNumber);
-      if (e2) { showToast("Đổi phòng không thành công: " + e2.message, "error"); return; }
+      if (e2) { roomErr = e2; roomErrLabel = "Đổi phòng"; }
+    }
+    if (roomErr) {
+      await supabase
+        .from("reservations")
+        .update({ check_in: res.checkIn, check_out: res.checkOut, total_amount: res.totalAmount })
+        .eq("id", res.id);
+      showToast(`${roomErrLabel} không thành công: ${roomErr.message} — đã giữ nguyên ngày cũ.`, "error");
+      return;
     }
 
     setReservations((prev) =>
@@ -752,31 +963,31 @@ export default function StaffCalendar() {
     queueChannexDates([...stayDates(res.checkIn, res.checkOut), ...stayDates(newCheckIn, newCheckOut)]);
   }
 
-  async function setStatus(id: string, status: Reservation["status"]) {
+  async function setStatus(id: string, status: Reservation["status"]): Promise<boolean> {
     const r = reservations.find((x) => x.id === id);
-    if (!r) return;
+    if (!r) return false;
     // Chay qua bo kiem tra dung chung truoc khi doi trang thai
     // (giong trang Dat phong): nhan phong chan khi chua gan phong,
     // phong hong hoac phong chua don; tra phong chan khi con no;
     // huy chi don cho / da xac nhan.
     if (status === "in_house") {
       const check = canCheckIn(availData, r);
-      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`, "Nhận phòng"))) return;
+      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return false; }
+      if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`, "Nhận phòng"))) return false;
     } else if (status === "checked_out") {
-      const check = canCheckOut(r);
-      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (check.warnings.length > 0 && !(await askConfirm(check.warnings.join("\n"), "Trả phòng"))) return;
+      const check = canCheckOut(r, r.totalAmount + (r.extrasTotal ?? 0) - r.paidAmount - (r.transferredAmount ?? 0), r.channelDue);
+      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return false; }
+      if (check.warnings.length > 0 && !(await askConfirm(check.warnings.join("\n"), "Trả phòng"))) return false;
     } else if (status === "cancelled") {
       const check = canCancel(r);
-      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (!(await askConfirm(`Huỷ đơn ${r.id} của ${r.guestName}?`, "Huỷ đơn"))) return;
+      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return false; }
+      if (!(await askConfirm(`Huỷ đơn ${r.id} của ${r.guestName}?`, "Huỷ đơn"))) return false;
     } else if (status === "no_show") {
-      if (r.status !== "confirmed") { showToast("Chỉ đánh dấu không đến cho đơn đã xác nhận.", "error"); return; }
-      if (!(await askConfirm(`Đánh dấu khách không đến cho đơn ${r.id} của ${r.guestName}?`, "Đánh dấu không đến"))) return;
+      if (r.status !== "confirmed") { showToast("Chỉ đánh dấu không đến cho đơn đã xác nhận.", "error"); return false; }
+      if (!(await askConfirm(`Đánh dấu khách không đến cho đơn ${r.id} của ${r.guestName}?`, "Đánh dấu không đến"))) return false;
     }
     const { error } = await supabase.from("reservations").update({ status }).eq("id", id);
-    if (error) { showToast("Lưu trạng thái không thành công: " + error.message, "error"); return; }
+    if (error) { showToast("Lưu trạng thái không thành công: " + error.message, "error"); return false; }
     setReservations((prev) => prev.map((x) => (x.id === id ? { ...x, status } : x)));
     // Ghi log doi trang thai don (AUDIT): huy / nhan / tra phong / khong den.
     const logAction = status === "cancelled" ? "booking_cancelled" : status === "in_house" ? "booking_checked_in" : status === "checked_out" ? "booking_checked_out" : "booking_updated";
@@ -796,6 +1007,19 @@ export default function StaffCalendar() {
     queueChannexDates(stayDates(r.checkIn, r.checkOut));
     // Tra phong xong: phong dang Sach tu chuyen Chua don (helper khong bao gio lam hong viec tra phong).
     if (status === "checked_out") void markRoomsDirtyAfterCheckout(HOTEL_ID, r.roomNumbers);
+    return true;
+  }
+
+  // ---------- go phong da gan (POPUP2, kieu Cloudbeds "Un-assign room") ----------
+  // Chi go khi khach chua den (pending/confirmed): khach dang o thi khong go duoc.
+  async function unassignRoom(id: string) {
+    const r = reservations.find((x) => x.id === id);
+    if (!r || r.roomNumbers.length === 0) return;
+    if (!(await askConfirm(`Gỡ phòng ${r.roomNumbers.join(", ")} khỏi đơn ${r.id} của ${r.guestName}?`, "Gỡ phòng"))) return;
+    const { error } = await supabase.from("reservation_rooms").delete().eq("reservation_id", id);
+    if (error) { showToast("Gỡ phòng không thành công: " + error.message, "error"); return; }
+    setReservations((prev) => prev.map((x) => (x.id === id ? { ...x, roomNumbers: [] } : x)));
+    showToast(`Đã gỡ phòng ${r.roomNumbers.join(", ")} khỏi đơn.`, "success");
   }
 
   // ---------- derived display data ----------
@@ -992,6 +1216,53 @@ export default function StaffCalendar() {
         </div>
       )}
 
+      {showHoldForm && (
+        <div
+          ref={holdFormRef}
+          className="cb-card page-enter mb-4 flex flex-wrap items-end gap-3 p-4 text-sm text-ink ring-2 ring-warning"
+        >
+          <div className="flex w-full items-center justify-between">
+            <span className="text-base font-bold text-warning">Giữ phòng tạm — chỉ chặn trong PMS, không đẩy lên kênh</span>
+            <button onClick={() => setShowHoldForm(false)} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
+          </div>
+          <label>
+            Phòng
+            <select value={hfRoom} onChange={(e) => setHfRoom(e.target.value)} className="ml-2 rounded-lg border border-line px-2 py-2">
+              <option value="">— Chọn phòng —</option>
+              {rooms.map((r) => (
+                <option key={r.number} value={r.number}>{r.number} — {typeName(r.roomTypeId)}</option>
+              ))}
+            </select>
+          </label>
+          <div className="flex items-center gap-2">
+            <span className="text-sm">Từ đêm → đến đêm (tính cả đêm này)</span>
+            <DateRangePicker from={hfFrom} to={hfTo} onChange={(f, t) => { setHfFrom(f); setHfTo(t); }} />
+          </div>
+          <label>
+            Tên khách
+            <input value={hfGuest} onChange={(e) => setHfGuest(e.target.value)} className="ml-2 rounded-lg border border-line px-2 py-2" placeholder="VD: Anh Tuấn" />
+          </label>
+          <label>
+            SĐT
+            <input value={hfPhone} onChange={(e) => setHfPhone(e.target.value)} className="ml-2 rounded-lg border border-line px-2 py-2" placeholder="VD: 090..." />
+          </label>
+          <label>
+            Giữ đến
+            <select value={hfHours} onChange={(e) => setHfHours(Number(e.target.value))} className="ml-2 rounded-lg border border-line px-2 py-2">
+              <option value={4}>4 giờ nữa</option>
+              <option value={8}>8 giờ nữa</option>
+              <option value={12}>12 giờ nữa</option>
+              <option value={24}>24 giờ nữa</option>
+            </select>
+          </label>
+          <label>
+            Lý do
+            <input value={hfReason} onChange={(e) => setHfReason(e.target.value)} className="ml-2 rounded-lg border border-line px-2 py-2" placeholder="VD: Để khách hỏi vợ đã" />
+          </label>
+          <button onClick={saveHold} className="cb-btn-primary px-4 py-2 text-sm">Giữ phòng</button>
+        </div>
+      )}
+
       {/* ===== assignments layout: panel trai + lich ===== */}
       <div className="flex items-start gap-0">
         {/* panel don chua xep phong (truot ngang khi bat/tat) */}
@@ -1060,6 +1331,7 @@ export default function StaffCalendar() {
                       <div
                         draggable
                         onDragStart={() => setDragging({ reservationId: r.id, roomNumber: null, visibleStart: 0 })}
+                        onDragEnd={clearDrag}
                         onClick={() => {
                           if (assigningId === r.id) {
                             setAssigningId(null); setPendingRoom(null); setSpotAnchor(null); setAssignTypeId(null);
@@ -1201,6 +1473,7 @@ export default function StaffCalendar() {
                       <div className="absolute left-0 top-10 z-50 w-60 overflow-hidden rounded-xl border border-line bg-surface shadow-2xl">
                         <a href={`/${HOTEL_ID}/reservations/new`} className="block px-3 py-2 text-sm font-medium text-ink hover:bg-primary-soft">＋ Tạo đặt phòng mới</a>
                         <button onClick={() => { openNewBlock(); setQuickOpen(false); }} className="block w-full px-3 py-2 text-left text-sm font-medium text-ink hover:bg-primary-soft">⊘ Chặn phòng</button>
+                        <button onClick={() => { openNewHold(); setQuickOpen(false); }} className="block w-full px-3 py-2 text-left text-sm font-medium text-ink hover:bg-primary-soft">◷ Giữ phòng tạm</button>
                       </div>
                     </>
                   )}
@@ -1302,7 +1575,15 @@ export default function StaffCalendar() {
                         {days.map((day, dayIndex) => (
                           <div
                             key={day}
-                            onDragOver={(e) => e.preventDefault()}
+                            onDragOver={(e) => {
+                              e.preventDefault();
+                              if (!dragging) return;
+                              setDragOver((prev) =>
+                                prev && prev.roomNumber === room.number && prev.dayIndex === dayIndex
+                                  ? prev
+                                  : { roomNumber: room.number, dayIndex },
+                              );
+                            }}
                             onDrop={() => handleDrop(room.number, dayIndex)}
                             onClick={(e) => {
                               if (
@@ -1356,8 +1637,36 @@ export default function StaffCalendar() {
                                   </div>
                                 );
                               })}
+                            {holds
+                              .filter((h) => h.roomNumber === room.number)
+                              .map((h) => {
+                                const startIdx = diffDays(startDate, h.from);
+                                const endIdx = diffDays(startDate, h.to) + 1;
+                                const visibleStart = Math.max(0, startIdx);
+                                const visibleEnd = Math.min(days.length, endIdx);
+                                if (visibleStart !== dayIndex || visibleEnd <= visibleStart) return null;
+                                const startsMid = startIdx >= 0;
+                                const endsMid = endIdx < days.length;
+                                const spanCells =
+                                  visibleEnd - visibleStart - (startsMid ? 0.5 : 0) + (endsMid ? 0.5 : 0);
+                                return (
+                                  <div
+                                    key={h.id}
+                                    onClick={(e) => { e.stopPropagation(); setSelectedHoldId(h.id); }}
+                                    title={`Đang giữ cho ${h.guestName || "khách"} · ${h.from} → ${h.to} · hết hạn ${new Date(h.expiresAt).toLocaleString("vi-VN")} (bấm để tạo đơn / hủy giữ)`}
+                                    className="absolute inset-y-1 z-[6] flex cursor-pointer items-center overflow-hidden whitespace-nowrap border border-dashed border-warning bg-warning-soft px-3 text-[11px] font-medium text-warning"
+                                    style={{
+                                      left: startsMid ? "calc(50% + 1px)" : "2px",
+                                      width: `calc(${spanCells * 100}% - ${startsMid ? 3 : 4}px)`,
+                                    }}
+                                  >
+                                    ◷ Đang giữ · {h.guestName || "khách"}
+                                  </div>
+                                );
+                              })}
                             {reservations
                               .filter((r) => r.roomNumbers.includes(room.number) && r.status !== "cancelled")
+                              .sort((a, b) => Number(ended(b)) - Number(ended(a)))
                               .map((r) => {
                                 const startIdx = diffDays(startDate, r.checkIn);
                                 const endIdx = diffDays(startDate, r.checkOut);
@@ -1373,16 +1682,51 @@ export default function StaffCalendar() {
                                     key={r.id + room.number}
                                     reservation={r}
                                     span={spanCells}
+                                    locked={isLocked(r.id, room.number)}
                                     startHalf={startsMid}
                                     hasNotes={!!r.note || (notesCount[r.id] ?? 0) > 0}
-                                    draggable={!["checked_out", "no_show"].includes(r.status)}
+                                    draggable={!["checked_out", "no_show"].includes(r.status) && !isLocked(r.id, room.number)}
                                     onDragStart={() =>
                                       setDragging({ reservationId: r.id, roomNumber: room.number, visibleStart })
                                     }
+                                    onDragEnd={clearDrag}
+                                    dimmed={dragging?.reservationId === r.id && dragging?.roomNumber === room.number}
                                     onClick={(e) => openPopup(r.id, e)}
                                   />
                                 );
                               })}
+                            {/* Bong xem truoc khi keo (DRAGGOST): don se roi vao dung o nay,
+                                xanh = tha duoc, do = bi chan (trung phong / phong hong / sai loai...). */}
+                            {dragging && dragOver && dragOver.roomNumber === room.number && (() => {
+                              const ghostRes = reservations.find((x) => x.id === dragging.reservationId);
+                              if (!ghostRes) return null;
+                              const ghostNights = nightsBetween(ghostRes.checkIn, ghostRes.checkOut);
+                              const gShift = dragging.roomNumber === null ? 0 : dragOver.dayIndex - dragging.visibleStart;
+                              // Diem bat dau moi = ngay den goc + do dich chuyen (giong handleDrop),
+                              // keo tu panel chua gan thi do dich = 0 (giu ngay goc).
+                              const ghostStartIdx = diffDays(startDate, ghostRes.checkIn) + gShift;
+                              const ghostEndIdx = ghostStartIdx + ghostNights;
+                              const gStart = Math.max(0, ghostStartIdx);
+                              const gEnd = Math.min(days.length, ghostEndIdx);
+                              if (gStart !== dayIndex || gEnd <= gStart) return null;
+                              const gStartsMid = ghostStartIdx >= 0;
+                              const gEndsMid = ghostEndIdx < days.length;
+                              const gSpan = gEnd - gStart - (gStartsMid ? 0.5 : 0) + (gEndsMid ? 0.5 : 0);
+                              const gIn = addDays(ghostRes.checkIn, gShift);
+                              const gOut = addDays(ghostRes.checkOut, gShift);
+                              const gOk = validateDrop(availData, ghostRes, room.number, gIn, gOut, todayStr).ok;
+                              return (
+                                <div
+                                  className={`pointer-events-none absolute bottom-1 top-1 z-20 flex items-center overflow-hidden whitespace-nowrap px-3 text-[11px] font-semibold leading-tight opacity-80 ${gOk ? "border-2 border-dashed border-primary bg-primary-soft text-primary" : "border-2 border-dashed border-danger bg-danger-soft text-danger"}`}
+                                  style={{
+                                    left: gStartsMid ? "calc(50% + 2px)" : "4px",
+                                    width: `calc(${gSpan * 100}% - ${gStartsMid ? 6 : 8}px)`,
+                                  }}
+                                >
+                                  <span className="truncate">{ghostRes.guestName} → {room.number}</span>
+                                </div>
+                              );
+                            })()}
                           </div>
                         ))}
                       </div>
@@ -1417,6 +1761,23 @@ export default function StaffCalendar() {
         </div>
       )}
 
+      {selectedHold && (
+        <div className="cb-card mt-3 flex flex-wrap items-center gap-3 p-4 text-sm text-ink">
+          <span className="inline-flex items-center gap-1 rounded-md border border-dashed border-warning bg-warning-soft px-2 py-1 text-xs font-bold text-warning">
+            ◷ ĐANG GIỮ
+          </span>
+          <span className="font-semibold">Phòng {selectedHold.roomNumber}</span>
+          <span>{selectedHold.from} → {selectedHold.to} (đến đêm {selectedHold.to})</span>
+          <span className="text-muted">{selectedHold.guestName || "khách"}{selectedHold.guestPhone ? ` · ${selectedHold.guestPhone}` : ""}{selectedHold.reason ? ` · ${selectedHold.reason}` : ""}</span>
+          <span className="text-muted">Hết hạn {new Date(selectedHold.expiresAt).toLocaleString("vi-VN")}</span>
+          <span className="ml-auto flex gap-2">
+            <button onClick={() => convertHoldToBooking(selectedHold)} className="cb-btn-primary px-3 py-1.5 text-sm">Tạo đơn từ giữ này</button>
+            <button onClick={() => releaseHold(selectedHold.id)} className="rounded-lg border border-danger px-3 py-1.5 text-sm font-semibold text-danger hover:bg-danger-soft">Hủy giữ</button>
+            <button onClick={() => setSelectedHoldId(null)} className="cb-btn-ghost px-3 py-1.5 text-sm">Đóng</button>
+          </span>
+        </div>
+      )}
+
       {/* ---------- booking popup (kieu Cloudbeds) ---------- */}
       {selected && (
         <BookingPopup
@@ -1428,6 +1789,9 @@ export default function StaffCalendar() {
           anchor={popupAnchor}
           onClose={closePopup}
           onSetStatus={setStatus}
+          onUnassignRoom={unassignRoom}
+          lockedRooms={selected ? selected.roomNumbers.filter((n) => isLocked(selected.id, n)) : []}
+          onToggleLock={(roomNumber) => { if (selected) toggleLock(selected.id, roomNumber); }}
           onEnterAssignMode={(id) => {
             const b = reservations.find((r) => r.id === id);
             closePopup();
