@@ -383,6 +383,12 @@ export type Reservation = {
   id: string; // booking code, e.g. "66CJKJTJ6Z"
   guestName: string;
   guestPhone: string;
+  guestEmail?: string; // email khach (GUESTEMAIL1) — dung de lien he / gui xac nhan sau nay
+  guestDob?: string; // ngay sinh, YYYY-MM-DD (GUESTINFO1)
+  guestGender?: string; // Nam | Nu | Khac (GUESTINFO1)
+  guestCountry?: string; // quoc gia (GUESTINFO1)
+  guestAddress?: string; // dia chi (GUESTINFO1)
+  guestTaxId?: string; // ma so thue, khach cong ty can xuat hoa don (GUESTINFO1)
   channelCode: string;
   paymentCollector: "channel_collect" | "hotel_collect";
   roomNumbers: string[];
@@ -394,11 +400,14 @@ export type Reservation = {
   adults?: number;
   children?: number;
   totalAmount: number;
+  nightlyRates?: Record<string, number>; // gia tung dem sua tay luc tao don ({"2026-12-06": 1390000}) — chi ap cho don nay, khong doi gia goi
   paidAmount: number;
   status: ReservationStatus;
   createdAt: string; // date the booking was made ("Date Booked" column)
   note?: string;
   channexBookingId?: string; // ma don ben kenh OTA (vd Booking.com ID)
+  groupId?: string; // ma nhom don nhieu phong (loai A) — cac don cung 1 lan dat chung group_id
+  isLongStay?: boolean; // don dai han (tab Dai han luc tao) — phong phai trong 1 ngay truoc khi nhan
   lockedRooms?: string[]; // phong dang khoa (khoa chan keo-tha tren Lich phong)
   transferredAmount?: number; // tien kenh chua tra da chuyen sang so phai thu (AR)
   extrasTotal?: number; // tong dich vu them trong folio (de tinh dung so con no khi tra phong)
@@ -876,6 +885,7 @@ export const HOTEL_DATA: Record<string, HotelData> = {
 // reservation itself) + these extra items - payments (payments
 // live on the reservation's paidAmount). This is how laundry,
 // minibar, airport shuttle... get charged to the guest.
+export type FolioItemKind = "service" | "room_revenue" | "payment" | "refund" | "adjustment";
 export type FolioItem = {
   id: string;
   reservationId: string;
@@ -883,6 +893,48 @@ export type FolioItem = {
   label: string;
   amount: number; // VND, positive = charge to the guest
   method?: string; // hinh thuc thu tien — chi co o dong thu tien, dong dich vu de trong
+  voided?: boolean; // da huy (FOLIO1) — dong nay khong tinh vao bat ki so tien nao, van hien mau hong
+  note?: string | null; // ghi chu cua dong (hoan tien / dieu chinh / doanh thu phong)
+  quantity?: number; // so luong (mac dinh 1)
+  kind?: FolioItemKind; // loai dong: dich vu / doanh thu phong / thu tien / hoan tien / dieu chinh
+  folioId?: string | null; // folio chua dong nay (null = Folio 1 mac dinh)
+  invoiceId?: string | null; // hoa don da xuat dong nay (INVOICE1) — dong da xuat thi khoa, khong huy duoc
+  createdAt?: string; // gio tao that (FOLIOTAB1) — cot Ngay gio tao; dong cu de trong
+};
+
+// Folio tach (Split Folio, kieu Cloudbeds): moi don mac dinh co 1 folio ("Folio 1").
+export type Folio = {
+  id: string;
+  reservationId: string;
+  name: string;
+  createdAt?: string;
+};
+
+// Hoa don (INVOICE1, kieu Cloudbeds): chung tu khoa theo folio — lines la anh chup
+// luc xuat, khong doi theo folio sau do. Phieu dieu chinh (credit_note) la hoa don
+// am, huy hoa don goc thi tu tao 1 phieu dieu chinh voi so tiep theo.
+export type InvoiceLine = {
+  folioItemId?: string | null; // dong folio_items (null = tien phong 1 dem, nhan dang bang ngay)
+  serviceDate: string;
+  name: string;
+  room: string;
+  type: string;
+  notes: string;
+  quantity: number;
+  debit: number;
+  credit: number;
+};
+export type Invoice = {
+  id: string;
+  reservationId: string;
+  number: string; // HD-0001, HD-0002... tu tang theo khach san
+  kind: "invoice" | "credit_note";
+  status: "open" | "paid" | "voided";
+  totalAmount: number; // tong cac dong (debit - credit); phieu dieu chinh la so am
+  paidAmount: number; // da thu tai luc xuat (anh chup)
+  lines: InvoiceLine[];
+  voidedInvoiceId?: string | null; // phieu dieu chinh nay huy hoa don nao
+  createdAt: string;
 };
 
 // ---------- SO PHAI THU (Accounts Receivable, kieu Cloudbeds) ----------

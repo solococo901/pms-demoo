@@ -46,12 +46,14 @@ type Props = {
   locked?: boolean;
   /** true = thanh dang duoc keo (mo di de phan biet voi bong xem truoc) */
   dimmed?: boolean;
+  /** true = don thuoc nhom nhieu phong (hien dau + truoc ten khach, kieu Cloudbeds) */
+  isGroup?: boolean;
   onDragStart: () => void;
   onDragEnd?: () => void;
   onClick: (e: { clientX: number; clientY: number }) => void;
 };
 
-export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, onDragStart, onDragEnd, onClick }: Props) {
+export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, onDragStart, onDragEnd, onClick }: Props) {
   const balance = reservation.totalAmount - reservation.paidAmount;
   const showRight = balance > 0 || !!hasNotes || locked;
 
@@ -61,8 +63,8 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
       onDragStart={draggable ? onDragStart : undefined}
       onDragEnd={draggable ? onDragEnd : undefined}
       onClick={onClick}
-      title={`${reservation.guestName} — ${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${balance.toLocaleString("vi-VN")}₫` : ""}${locked ? " · Phòng đã khoá" : ""}`}
-      className={`absolute bottom-1 top-1 z-10 flex items-center overflow-hidden whitespace-nowrap px-3 text-[11px] leading-tight ${draggable ? "cursor-grab active:cursor-grabbing" : ""} ${dimmed ? "opacity-40" : ""} ${STATUS_STYLES[reservation.status]}`}
+      title={`${isGroup ? "+ " : ""}${reservation.guestName} — ${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${balance.toLocaleString("vi-VN")}₫` : ""}${locked ? " · Phòng đã khoá" : ""}${isGroup ? " · Đơn nhóm" : ""}`}
+      className={`absolute bottom-1 top-1 z-10 flex items-center overflow-hidden whitespace-nowrap px-2 text-[11px] leading-tight ${draggable ? "cursor-grab active:cursor-grabbing" : ""} ${dimmed ? "opacity-40" : ""} ${STATUS_STYLES[reservation.status]}`}
       style={{
         left: startHalf ? "calc(50% + 2px)" : "4px",
         width: `calc(${span * 100}% - ${startHalf ? 6 : 8}px)`,
@@ -70,11 +72,11 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
         clipPath: "polygon(10px 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 10px 100%, 0 50%)",
       }}
     >
-      <div className={`min-w-0 flex-1 truncate font-semibold ${showRight ? "pr-8" : ""}`}>
-        {reservation.guestName}
+      <div className="min-w-0 flex-1 truncate font-semibold">
+        {isGroup ? "+ " : ""}{reservation.guestName}
       </div>
       {showRight && (
-        <div className="absolute right-2.5 top-1/2 flex -translate-y-1/2 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1 pl-1">
           {locked && <span title="Phòng đã khoá — mở khoá trước rồi kéo"><IconLock className="h-3 w-3" /></span>}
           {balance > 0 && <span title="Còn nợ tiền" className="h-2 w-2 rounded-full bg-danger" />}
           {hasNotes && <span title="Có ghi chú" className="h-2 w-2 rounded-full bg-[#facc15]" />}

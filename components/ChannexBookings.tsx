@@ -22,6 +22,14 @@ type CxRoom = {
   checkout_date?: string;
   amount?: string;
   occupancy?: { adults?: number; children?: number; infants?: number };
+  meta?: {
+    free_text?: string | null;
+    room_remarks?: string[] | null;
+    smoking_preferences?: string | null;
+    bed_preferences?: string | null;
+    meal_plan?: string | null;
+    policies?: string | null;
+  } | null;
 };
 type CxAttrs = {
   id: string;
@@ -31,7 +39,7 @@ type CxAttrs = {
   meta?: { source?: string };
   status: string; // new | modified | cancelled
   rooms?: CxRoom[];
-  customer?: { name?: string; surname?: string; phone?: string; mail?: string };
+  customer?: { name?: string; surname?: string; phone?: string; mail?: string; address?: string; city?: string; country?: string; zip?: string };
   occupancy?: { adults?: number; children?: number; infants?: number };
   arrival_date?: string;
   departure_date?: string;
@@ -41,6 +49,58 @@ type CxAttrs = {
   inserted_at?: string;
 };
 type CxRevision = { id: string; attributes: CxAttrs };
+
+// Channex tra notes tuy kenh: Airbnb/HostelWorld nhoi bang tien vao notes
+// (Listing Base Price, Guest Paid...) — bo cac dong do, giu lai yeu cau that.
+const MONEY_NOTE_LABELS = [
+  "Listing Base Price",
+  "Total Paid Amount",
+  "Transient Occupancy Tax Paid Amount",
+  "Listing Security Price",
+  "Listing Cancellation Payout",
+  "Listing Cancellation Host Fee",
+  "Occupancy Tax Amount Paid To Host",
+  "Guest Paid",
+  "Payment Due",
+  "OTA Commission",
+];
+function cleanChannexNote(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const kept = raw
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+    .filter((l) => !MONEY_NOTE_LABELS.some((label) => l.toLowerCase().startsWith(label.toLowerCase() + ":")));
+  return kept.length > 0 ? kept.join("\n") : null;
+}
+// Ghi chu tung phong (rooms[].meta): yeu cau khach (free_text / room_remarks)
+// + so thich hut thuoc / giuong + bua an (meal_plan) + chinh sach gia/phong
+// (policies — phan Special Requests tren Booking.com gom ca chinh sach).
+// `against` la ghi chu dau don — dong nao trung thi bo (chi ap cho don chinh;
+// don thanh vien khong mang ghi chu dau don).
+function roomNoteParts(room: CxRoom, against: string | null): string[] {
+  const meta = room.meta ?? {};
+  const againstLines = (against ?? "").split("\n").map((l) => l.trim().toLowerCase()).filter(Boolean);
+  const out: string[] = [];
+  const push = (v: string | null | undefined) => {
+    const t = (v ?? "").trim();
+    if (!t) return;
+    if (againstLines.includes(t.toLowerCase())) return;
+    if (!out.some((o) => o.toLowerCase() === t.toLowerCase())) out.push(t);
+  };
+  push(meta.free_text ?? null);
+  if (Array.isArray(meta.room_remarks)) meta.room_remarks.forEach((x) => push(x));
+  const smoke = (meta.smoking_preferences ?? "").trim();
+  if (smoke) {
+    const sl = smoke.toLowerCase();
+    push(sl === "non-smoking" ? "Không hút thuốc" : sl === "smoking" ? "Hút thuốc" : smoke);
+  }
+  push(meta.bed_preferences ?? null);
+  // Bua an + chinh sach: de cuoi (dai, it rieng cho don nay nhat).
+  push(meta.meal_plan ?? null);
+  push(meta.policies ?? null);
+  return out;
+}
 
 function channelFromOta(otaName?: string): string {
   const n = (otaName ?? "").toLowerCase();
@@ -201,11 +261,12 @@ export default function ChannexBookings() {
       }
 
       // Du lieu doi chieu
-      const [typesRes, plansRes, resvRes, revRes] = await Promise.all([
+      const [typesRes, plansRes, resvRes, revRes, membersRes] = await Promise.all([
         supabase.from("room_types").select("id, channex_id").eq("hotel_id", HOTEL_ID),
         supabase.from("rate_plans").select("id, channex_id").eq("hotel_id", HOTEL_ID),
         supabase.from("reservations").select("id, channex_booking_id, check_in, check_out, guest_name, total_amount").eq("hotel_id", HOTEL_ID).not("channex_booking_id", "is", null),
         supabase.from("channex_revisions").select("revision_id").eq("hotel_id", HOTEL_ID),
+        supabase.from("reservations").select("id, group_id").eq("hotel_id", HOTEL_ID).not("group_id", "is", null),
       ]);
       const typeByChannex = new Map(
         (typesRes.data ?? []).filter((t) => t.channex_id).map((t) => [t.channex_id as string, t.id])
@@ -223,6 +284,16 @@ export default function ChannexBookings() {
         ])
       );
       const processed = new Set((revRes.data ?? []).map((r) => r.revision_id));
+      // Thanh vien nhom theo group_id (chi don chinh mang channex_booking_id).
+      const membersByGroup = new Map<string, string[]>();
+      for (const row of (membersRes.data ?? [])) {
+        const gid = row.group_id as string;
+        if (!membersByGroup.has(gid)) membersByGroup.set(gid, []);
+        membersByGroup.get(gid)!.push(row.id as string);
+      }
+      // Xep thanh vien theo ma don: chinh (khong hau to) truoc, -2, -3 sau.
+      const groupOrder = (id: string) => { const m = id.match(/-(\d+)$/); return m ? Number(m[1]) : 0; };
+      for (const ids of membersByGroup.values()) ids.sort((a, b) => groupOrder(a) - groupOrder(b));
       const dShort = (d: string) => d.split("-").reverse().join("/");
 
       const ackIds: string[] = [];
@@ -239,28 +310,26 @@ export default function ChannexBookings() {
           continue;
         }
         const rooms = a.rooms ?? [];
-        const first = rooms[0] ?? {};
-        const roomTypeId = first.room_type_id ? typeByChannex.get(first.room_type_id) : undefined;
-        if (!roomTypeId) {
+        // Don nhieu phong: moi phong trong a.rooms la 1 don thanh vien (loai A).
+        const roomTypeIds = rooms.map((r) => (r.room_type_id ? typeByChannex.get(r.room_type_id) : undefined));
+        if (rooms.length === 0 || roomTypeIds.some((t) => !t)) {
           out.push(`⚠️ Bỏ qua 1 revision: loại phòng trên Channex chưa được mapping.`);
           continue; // khong ack -> van o lai trong feed de xu ly sau
         }
-        const ratePlanId = first.rate_plan_id
-          ? planByChannex.get(first.rate_plan_id) ?? null
-          : null;
-        const checkIn = a.arrival_date ?? first.checkin_date ?? addDaysStr(new Date(), 0);
-        const checkOut = a.departure_date ?? first.checkout_date ?? checkIn;
-        const adults =
-          a.occupancy?.adults ??
-          rooms.reduce((s, r) => s + (r.occupancy?.adults ?? 0), 0) ??
-          2;
-        const children =
-          a.occupancy?.children ??
-          rooms.reduce((s, r) => s + (r.occupancy?.children ?? 0), 0) ??
-          0;
-        const total =
-          money(a.amount) ||
-          rooms.reduce((s, r) => s + money(r.amount), 0);
+        const checkIn = a.arrival_date ?? rooms[0].checkin_date ?? addDaysStr(new Date(), 0);
+        const checkOut = a.departure_date ?? rooms[0].checkout_date ?? checkIn;
+        // Tien tung phong: lay theo phong; kenh khong gui gia tung phong thi chia deu tong don.
+        const bookingTotal = money(a.amount);
+        const roomTotals = rooms.map((r) => money(r.amount));
+        const sumRoomTotals = roomTotals.reduce((s, v) => s + v, 0);
+        const total = bookingTotal || sumRoomTotals;
+        // Don 1 phong: giu nguyen tong cu (uu tien tong don) — khong doi hanh vi cu.
+        const memberTotals = rooms.length === 1 ? [total] : sumRoomTotals > 0 ? roomTotals : rooms.map(() => Math.round(bookingTotal / rooms.length));
+        // So khach tung phong: lay theo phong; don 1 phong thi lay ca tong don.
+        const roomGuests = (r: (typeof rooms)[number]) => ({
+          adults: r.occupancy?.adults ?? (rooms.length === 1 ? a.occupancy?.adults : undefined) ?? 2,
+          children: r.occupancy?.children ?? (rooms.length === 1 ? a.occupancy?.children : undefined) ?? 0,
+        });
         const collector = a.payment_collect === "ota" ? "channel_collect" : "hotel_collect";
         // Don Offline (CRS): nguon nam o meta.source (website / walk-in / telephone / email), ota_name chi ghi "Offline".
         const sourceName =
@@ -270,65 +339,117 @@ export default function ChannexBookings() {
         const guestName =
           [a.customer?.name, a.customer?.surname].filter(Boolean).join(" ").trim() ||
           "Khách OTA";
+        // Ghi chu dau don: loc bo bang tien cua Airbnb/HostelWorld, giu yeu cau that.
+        const topNote = cleanChannexNote(a.notes);
         const note =
           [
-            a.notes ?? null,
+            topNote,
+            ...roomNoteParts(rooms[0], topNote),
             a.ota_reservation_code ? `Mã OTA: ${a.ota_reservation_code}` : null,
             rooms.length > 1 ? `Đơn gồm ${rooms.length} phòng (Channex)` : null,
             `Qua Channex (${sourceName ?? "OTA"})`,
           ]
             .filter(Boolean)
             .join(" · ") || null;
+        // Don thanh vien (phong 2 tro di): ghi chu rieng tung phong.
+        const memberNote = (i: number) =>
+          [
+            `Đơn gồm ${rooms.length} phòng (Channex) · Phòng ${i + 1}/${rooms.length}`,
+            ...roomNoteParts(rooms[i], null),
+            a.ota_reservation_code ? `Mã OTA: ${a.ota_reservation_code}` : null,
+            `Qua Channex (${sourceName ?? "OTA"})`,
+          ]
+            .filter(Boolean)
+            .join(" · ");
 
         const existingId = resByBooking.get(a.booking_id);
         let reservationId = existingId;
         if (existingId) {
-          const patch: Record<string, unknown> = {
-            guest_name: guestName,
-            guest_phone: a.customer?.phone ?? null,
-            channel_code: channelFromOta(sourceName),
-            payment_collector: collector,
-            room_type_id: roomTypeId,
-            rate_plan_id: ratePlanId,
-            check_in: checkIn,
-            check_out: checkOut,
-            adults,
-            children,
-            total_amount: total,
-            note,
-          };
-          if (a.status === "cancelled") patch.status = "cancelled";
-          // paid_amount khong ghi de khi keo lai: tien kenh tra chi ghi khi thuc su nhan duoc.
-          const { error: upErr } = await supabase
-            .from("reservations")
-            .update(patch)
-            .eq("id", existingId);
-          if (upErr) throw new Error("Cập nhật đơn cũ lỗi: " + upErr.message);
+          // Cap nhat tung thanh vien theo phong tuong ung (theo thu tu phong).
+          // Kenh them phong thi tao them don con; kenh bot phong thi huy don thua.
+          const memberIds = membersByGroup.get(existingId) ?? [existingId];
+          for (let i = 0; i < rooms.length; i++) {
+            const r = rooms[i];
+            const g = roomGuests(r);
+            const cxAddress = [a.customer?.address, a.customer?.city, a.customer?.zip].filter(Boolean).join(", ");
+            const patch: Record<string, unknown> = {
+              guest_name: guestName,
+              guest_phone: a.customer?.phone ?? null,
+              ...(a.customer?.mail ? { guest_email: a.customer.mail } : {}),
+              ...(a.customer?.country ? { guest_country: a.customer.country } : {}),
+              ...(cxAddress ? { guest_address: cxAddress } : {}),
+              group_id: rooms.length > 1 ? existingId : null,
+              channel_code: channelFromOta(sourceName),
+              payment_collector: collector,
+              room_type_id: roomTypeIds[i]!,
+              rate_plan_id: r.rate_plan_id ? planByChannex.get(r.rate_plan_id) ?? null : null,
+              check_in: a.arrival_date ?? r.checkin_date ?? checkIn,
+              check_out: a.departure_date ?? r.checkout_date ?? checkOut,
+              adults: g.adults,
+              children: g.children,
+              total_amount: memberTotals[i],
+              note: i === 0 ? note : memberNote(i),
+            };
+            if (a.status === "cancelled") patch.status = "cancelled";
+            // paid_amount khong ghi de khi keo lai: tien kenh tra chi ghi khi thuc su nhan duoc.
+            const mid = memberIds[i];
+            if (mid) {
+              const { error: upErr } = await supabase.from("reservations").update(patch).eq("id", mid);
+              if (upErr) throw new Error("Cập nhật đơn cũ lỗi: " + upErr.message);
+            } else {
+              const newId = `${existingId}-${i + 1}`;
+              const { error: insErr } = await supabase.from("reservations").insert({
+                id: newId,
+                hotel_id: HOTEL_ID,
+                account_id: ACCOUNT_ID,
+                group_id: existingId,
+                ...patch,
+                paid_amount: 0,
+                status: a.status === "cancelled" ? "cancelled" : "confirmed",
+                booked_at: a.inserted_at ?? new Date().toISOString(),
+                channex_booking_id: null,
+              });
+              if (insErr) throw new Error("Ghi đơn mới lỗi: " + insErr.message);
+              memberIds.push(newId);
+            }
+          }
+          for (let i = rooms.length; i < memberIds.length; i++) {
+            const { error: cxErr } = await supabase.from("reservations").update({ status: "cancelled" }).eq("id", memberIds[i]);
+            if (cxErr) throw new Error("Huỷ phòng thừa lỗi: " + cxErr.message);
+          }
         } else {
           reservationId = newCode();
-          const { error: insErr } = await supabase.from("reservations").insert({
-            id: reservationId,
-            hotel_id: HOTEL_ID,
-            account_id: ACCOUNT_ID,
-            guest_name: guestName,
-            guest_phone: a.customer?.phone ?? null,
-            channel_code: channelFromOta(sourceName),
-            payment_collector: collector,
-            room_type_id: roomTypeId,
-            rate_plan_id: ratePlanId,
-            check_in: checkIn,
-            check_out: checkOut,
-            adults,
-            children,
-            total_amount: total,
-            // Don kenh thu ho cung bat dau voi da thu = 0: kenh no tien KS, ghi tien chi khi kenh thuc su tra (Folio) — giong Cloudbeds.
-            paid_amount: 0,
-            status: a.status === "cancelled" ? "cancelled" : "confirmed",
-            note,
-            booked_at: a.inserted_at ?? new Date().toISOString(),
-            channex_booking_id: a.booking_id,
-          });
-          if (insErr) throw new Error("Ghi đơn mới lỗi: " + insErr.message);
+          for (let i = 0; i < rooms.length; i++) {
+            const r = rooms[i];
+            const g = roomGuests(r);
+            const { error: insErr } = await supabase.from("reservations").insert({
+              id: i === 0 ? reservationId : `${reservationId}-${i + 1}`,
+              hotel_id: HOTEL_ID,
+              account_id: ACCOUNT_ID,
+              group_id: rooms.length > 1 ? reservationId : null,
+              guest_name: guestName,
+              guest_phone: a.customer?.phone ?? null,
+              guest_email: a.customer?.mail ?? null,
+              guest_country: a.customer?.country ?? null,
+              guest_address: [a.customer?.address, a.customer?.city, a.customer?.zip].filter(Boolean).join(", ") || null,
+              channel_code: channelFromOta(sourceName),
+              payment_collector: collector,
+              room_type_id: roomTypeIds[i]!,
+              rate_plan_id: r.rate_plan_id ? planByChannex.get(r.rate_plan_id) ?? null : null,
+              check_in: a.arrival_date ?? r.checkin_date ?? checkIn,
+              check_out: a.departure_date ?? r.checkout_date ?? checkOut,
+              adults: g.adults,
+              children: g.children,
+              total_amount: memberTotals[i],
+              // Don kenh thu ho cung bat dau voi da thu = 0: kenh no tien KS, ghi tien chi khi kenh thuc su tra (Folio) — giong Cloudbeds.
+              paid_amount: 0,
+              status: a.status === "cancelled" ? "cancelled" : "confirmed",
+              note: i === 0 ? note : memberNote(i),
+              booked_at: a.inserted_at ?? new Date().toISOString(),
+              channex_booking_id: i === 0 ? a.booking_id : null,
+            });
+            if (insErr) throw new Error("Ghi đơn mới lỗi: " + insErr.message);
+          }
           resByBooking.set(a.booking_id, reservationId);
         }
 

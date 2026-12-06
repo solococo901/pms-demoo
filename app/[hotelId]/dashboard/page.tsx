@@ -22,7 +22,8 @@ import { IconCalendar } from "@/components/icons";
 import {
   canCheckIn,
   canCheckOut,
-  channelPaidAmount,
+  channelDueAmount,
+  folioExtrasTotal,
   isHoldLive,
   releaseExpiredHolds,
   type AvailabilityData,
@@ -385,7 +386,7 @@ function DashboardPage() {
       }
       const folioByRes = new Map<string, FolioItem[]>();
       for (const f of folioRes.data ?? []) {
-        const item: FolioItem = { id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined };
+        const item: FolioItem = { id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined, voided: f.voided ?? undefined, kind: f.kind ?? undefined };
         const list = folioByRes.get(f.reservation_id) ?? [];
         list.push(item);
         folioByRes.set(f.reservation_id, list);
@@ -399,8 +400,8 @@ function DashboardPage() {
         guests: (row.adults ?? 1) + (row.children ?? 0),
         adults: row.adults ?? undefined, children: row.children ?? undefined,
         totalAmount: row.total_amount, paidAmount: row.paid_amount, transferredAmount: arMap.get(row.id) ?? 0,
-        extrasTotal: (folioByRes.get(row.id) ?? []).filter((f) => !f.method).reduce((a, f) => a + f.amount, 0),
-        channelDue: Math.max(0, row.total_amount - channelPaidAmount(folioByRes.get(row.id) ?? []) - (arMap.get(row.id) ?? 0)),
+        extrasTotal: folioExtrasTotal(folioByRes.get(row.id) ?? []),
+        channelDue: channelDueAmount(row.total_amount, folioByRes.get(row.id) ?? [], arMap.get(row.id) ?? 0),
         status: row.status as Reservation["status"],
         createdAt: (row.booked_at ?? "").slice(0, 10),
         note: row.note ?? undefined,

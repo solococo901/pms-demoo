@@ -1,0 +1,100 @@
+// INVOICE1 — trang in hoa don (mo tu tab Folio, khong khung app).
+// In bang lenh in cua trinh duyet (Ctrl+P / nut In) roi chon "Save as PDF".
+"use client";
+import { useEffect, useState } from "react";
+import { useParams } from "next/navigation";
+import { supabase } from "@/lib/supabase";
+import type { Invoice } from "@/lib/mock-data";
+
+const fmt = (n: number) => new Intl.NumberFormat("vi-VN").format(n);
+const fmtDate = (d: string) => {
+  const [y, m, dd] = d.split("-");
+  return `${dd}/${m}/${y}`;
+};
+
+type HotelInfo = { name: string; address: string; phone: string; email: string };
+type ResInfo = { guest_name: string; check_in: string; check_out: string; channel_code?: string | null };
+
+export default function InvoicePrintPage() {
+  const params = useParams();
+  const invoiceId = String(params.invoiceId ?? "");
+  const [inv, setInv] = useState<Invoice | null>(null);
+  const [hotel, setHotel] = useState<HotelInfo | null>(null);
+  const [res, setRes] = useState<ResInfo | null>(null);
+  const [rooms, setRooms] = useState<string[]>([]);
+  const [voidedNumber, setVoidedNumber] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!invoiceId) return;
+    (async () => {
+      const { data, error } = await supabase.from("invoices").select("*").eq("id", invoiceId).single();
+      if (error || !data) { setError("Không tìm thấy hoá đơn."); return; }
+      const row = data;
+      const invoice: Invoice = { id: row.id, reservationId: row.reservation_id, number: row.number, kind: row.kind ?? "invoice", status: row.status ?? "open", totalAmount: Number(row.total_amount ?? 0), paidAmount: Number(row.paid_amount ?? 0), lines: (row.lines ?? []) as Invoice["lines"], voidedInvoiceId: row.voided_invoice_id ?? undefined, createdAt: row.created_at ?? "" };
+      setInv(invoice);
+      const [h, r, rr] = await Promise.all([
+        supabase.from("hotels").select("name, address, phone, email").eq("id", row.hotel_id).single(),
+        supabase.from("reservations").select("guest_name, check_in, check_out, channel_code").eq("id", row.reservation_id).single(),
+        supabase.from("reservation_rooms").select("room_number").eq("reservation_id", row.reservation_id),
+      ]);
+      if (h.data) setHotel(h.data as HotelInfo);
+      if (r.data) setRes(r.data as ResInfo);
+      setRooms((rr.data ?? []).map((x) => x.room_number));
+      if (invoice.voidedInvoiceId) {
+        const v = await supabase.from("invoices").select("number").eq("id", invoice.voidedInvoiceId).single();
+        if (v.data) setVoidedNumber(v.data.number);
+      }
+    })();
+  }, [invoiceId]);
+  if (error) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-danger">{error}</main>;
+  if (!inv) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-muted">Đang tải hoá đơn…</main>;
+  const balance = inv.totalAmount - inv.paidAmount;
+  return (
+    <main className="mx-auto max-w-3xl px-6 py-8 text-sm text-ink">
+      <style>{`@media print { .no-print { display: none !important; } body { background: #fff; } }`}</style>
+      <div className="no-print mb-6 flex gap-2">
+        <button onClick={() => window.print()} className="cb-btn-primary px-4 py-2 text-sm">In / Lưu PDF</button>
+        <button onClick={() => window.close()} className="cb-btn-ghost px-4 py-2 text-sm">Đóng</button>
+      </div>
+      <div className="border-b-2 border-ink pb-4">
+        <div className="text-xl font-bold">{hotel?.name ?? "Khách sạn"}</div>
+        <div className="mt-1 text-muted">{hotel?.address}</div>
+        <div className="text-muted">{[hotel?.phone, hotel?.email].filter(Boolean).join(" · ")}</div>
+      </div>
+      <div className="mt-4 flex items-start justify-between">
+        <div>
+          <div className="text-2xl font-bold">{inv.kind === "credit_note" ? "PHIẾU ĐIỀU CHỈNH" : "HOÁ ĐƠN"}</div>
+          <div className="mt-1 text-muted">Số {inv.number} · Ngày {inv.createdAt ? fmtDate(inv.createdAt.slice(0, 10)) : ""}</div>
+          {inv.kind === "credit_note" && voidedNumber && (<div className="mt-1 text-muted">Điều chỉnh cho hoá đơn {voidedNumber}</div>)}
+        </div>
+        <span className="rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold">{inv.status === "paid" ? "Đã thanh toán" : inv.status === "voided" ? "Đã huỷ" : "Chưa thanh toán"}</span>
+      </div>
+      <div className="mt-4 grid grid-cols-2 gap-4 rounded-xl border border-line p-4">
+        <div><div className="text-xs text-muted">Khách</div><div className="font-semibold">{res?.guest_name ?? "—"}</div></div>
+        <div><div className="text-xs text-muted">Đơn</div><div className="font-semibold">{inv.reservationId}{rooms.length > 0 ? ` · Phòng ${rooms.join(", ")}` : ""}</div></div>
+        <div><div className="text-xs text-muted">Nhận phòng</div><div>{res?.check_in ? fmtDate(res.check_in) : "—"}</div></div>
+        <div><div className="text-xs text-muted">Trả phòng</div><div>{res?.check_out ? fmtDate(res.check_out) : "—"}</div></div>
+      </div>
+      <table className="mt-4 w-full text-sm">
+        <thead><tr className="border-b border-line text-left text-muted"><th className="py-2 pr-2">Ngày</th><th className="py-2 pr-2">Diễn giải</th><th className="py-2 pr-2">Phòng</th><th className="py-2 pr-2 text-right">SL</th><th className="py-2 text-right">Thành tiền</th></tr></thead>
+        <tbody>
+          {inv.lines.map((l, i) => (
+            <tr key={i} className="border-b border-line">
+              <td className="py-2 pr-2">{fmtDate(l.serviceDate)}</td>
+              <td className="py-2 pr-2">{l.name}{l.notes ? ` — ${l.notes}` : ""}</td>
+              <td className="py-2 pr-2">{l.room || "—"}</td>
+              <td className="py-2 pr-2 text-right">{l.quantity}</td>
+              <td className="py-2 text-right">{fmt(l.debit - l.credit)}₫</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="ml-auto mt-4 w-72 space-y-1.5">
+        <div className="flex justify-between"><span className="text-muted">Tổng tiền</span><span className="font-semibold">{fmt(inv.totalAmount)}₫</span></div>
+        <div className="flex justify-between"><span className="text-muted">Đã thanh toán</span><span className="font-semibold">{fmt(inv.paidAmount)}₫</span></div>
+        <div className="flex justify-between border-t border-line pt-1.5"><span className="font-semibold">Còn nợ</span><span className="font-bold">{balance > 0 ? `${fmt(balance)}₫` : "Đã thanh toán đủ"}</span></div>
+      </div>
+      <p className="mt-8 text-xs text-muted">Hoá đơn nội bộ của khách sạn — không phải hoá đơn điện tử GTGT.</p>
+    </main>
+  );
+}

@@ -25,9 +25,13 @@ import {
   canCancel,
   canCheckIn,
   canCheckOut,
-  channelPaidAmount,
+  channelDueAmount,
+  folioExtrasTotal,
   nightsBetween,
   priceBreakdown,
+  applyNightlyRates,
+  arrivalError,
+  departureError,
   roomFits,
   stayLengthError,
   isHoldLive,
@@ -128,6 +132,18 @@ export default function StaffCalendar() {
   function askConfirm(message: string, confirmLabel = "Xác nhận") {
     return new Promise<boolean>((resolve) => setConfirmReq({ message, confirmLabel, resolve }));
   }
+  // Lua chon gia khi doi loai phong / doi ngay lam tong tien doi:
+  // Override = giu gia cu, + tien = ap gia moi. Tra ve null khi huy.
+  const [priceChoiceReq, setPriceChoiceReq] = useState<{ message: string; oldTotal: number; newTotal: number; resolve: (v: "override" | "charge" | null) => void } | null>(null);
+  function askPriceChoice(message: string, oldTotal: number, newTotal: number) {
+    return new Promise<"override" | "charge" | null>((resolve) => setPriceChoiceReq({ message, oldTotal, newTotal, resolve }));
+  }
+  useEffect(() => {
+    if (!priceChoiceReq) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r(null); } };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [priceChoiceReq]);
   const [rack, setRack] = useState<Record<string, Record<string, number>>>({});
   // Goi gia + gia rieng (goi ke thua) — phuc vu tinh lai tien khi
   // keo doi ngay / gan sang loai phong khac.
@@ -151,7 +167,7 @@ export default function StaffCalendar() {
   const [popupAnchor, setPopupAnchor] = useState<{ x: number; y: number } | null>(null);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [showBlockForm, setShowBlockForm] = useState(false);
-  const [startDate, setStartDate] = useState(TODAY);
+  const [startDate, setStartDate] = useState(addDays(TODAY, -2));
   const [todayStr, setTodayStr] = useState<string>(TODAY);
 
   // block form state
@@ -195,13 +211,13 @@ export default function StaffCalendar() {
 
   // Ngay hom nay that theo gio dia phuong (tinh o client, sau
   // khi mount, de khong lech ngay khi render phia may chu).
-  // Lich mo dung ngay hom nay thay vi ket o ngay mau TODAY.
+  // Cua so lich mo 2 ngay truoc ngay can xem, kieu Cloudbeds (ngay do la cot thu 3).
   // (Cung cach nhu RatesCalendar.)
   useEffect(() => {
     const d = new Date();
     const s = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
     setTodayStr(s);
-    setStartDate(s);
+    setStartDate(addDays(s, -2));
     setBfFrom(s);
     setBfTo(s);
   }, []);
@@ -272,7 +288,7 @@ export default function StaffCalendar() {
       }
       const folioByRes = new Map<string, FolioItem[]>();
       for (const f of folioRes.data ?? []) {
-        const item: FolioItem = { id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined };
+        const item: FolioItem = { id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined, voided: f.voided ?? undefined, kind: f.kind ?? undefined };
         const list = folioByRes.get(f.reservation_id) ?? [];
         list.push(item);
         folioByRes.set(f.reservation_id, list);
@@ -296,10 +312,13 @@ export default function StaffCalendar() {
           adults: r.adults,
           children: r.children,
           totalAmount: r.total_amount,
+          nightlyRates: (r.nightly_rates as Record<string, number> | null) ?? undefined,
+          groupId: r.group_id ?? undefined,
+          isLongStay: r.is_long_stay ?? undefined,
           paidAmount: r.paid_amount,
           transferredAmount: arMap.get(r.id) ?? 0,
-          extrasTotal: (folioByRes.get(r.id) ?? []).filter((f) => !f.method).reduce((a, f) => a + f.amount, 0),
-          channelDue: Math.max(0, r.total_amount - channelPaidAmount(folioByRes.get(r.id) ?? []) - (arMap.get(r.id) ?? 0)),
+          extrasTotal: folioExtrasTotal(folioByRes.get(r.id) ?? []),
+          channelDue: channelDueAmount(r.total_amount, folioByRes.get(r.id) ?? [], arMap.get(r.id) ?? 0),
           tags: tagsMap.get(guestKey(r.guest_name, r.guest_phone ?? "")) ?? [],
           status: r.status,
           createdAt: String(r.booked_at).slice(0, 10),
@@ -388,11 +407,11 @@ export default function StaffCalendar() {
           if (pl?.derivedFromId) needIds.add(pl.derivedFromId);
         }
         // Supabase tra toi da 1000 dong/lan — lay theo trang
-        let priceRows: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null }[] = [];
+        let priceRows: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[] = [];
         for (let from = 0; ; from += 1000) {
           const { data: page } = await supabase
             .from("rate_prices")
-            .select("rate_plan_id, date, price, min_stay, max_stay")
+            .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
             .in("rate_plan_id", [...needIds])
             .range(from, from + 999);
           priceRows = [...priceRows, ...(page ?? [])];
@@ -408,10 +427,12 @@ export default function StaffCalendar() {
             if (pl.derivedFromId) overrides[`${pl.id}|${row.date}`] = row.price;
             else pl.prices[row.date] = row.price;
           }
-          if (row.min_stay != null || row.max_stay != null) {
+          if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd) {
             restr[`${row.rate_plan_id}|${row.date}`] = {
               minStay: row.min_stay ?? undefined,
               maxStay: row.max_stay ?? undefined,
+              cta: row.cta ?? undefined,
+              ctd: row.ctd ?? undefined,
             };
           }
         }
@@ -630,6 +651,15 @@ export default function StaffCalendar() {
   }
 
   const selected = reservations.find((r) => r.id === selectedId) ?? null;
+  // Don nhom (loai A): tong gop ca nhom cua don dang chon (de hien o popup).
+  const selectedGroupMembers = selected?.groupId ? reservations.filter((r) => r.groupId === selected.groupId) : [];
+  const selectedGroupTotals = selectedGroupMembers.length > 1
+    ? {
+        count: selectedGroupMembers.length,
+        total: selectedGroupMembers.reduce((sum, m) => sum + m.totalAmount, 0),
+        balance: selectedGroupMembers.reduce((sum, m) => sum + (m.totalAmount + (m.extrasTotal ?? 0) - m.paidAmount - (m.transferredAmount ?? 0)), 0),
+      }
+    : undefined;
   // Mo popup canh thanh vua bam (lay toa do chuot tu su kien click)
   const openPopup = (id: string, e: { clientX: number; clientY: number }) => {
     setSelectedId(id);
@@ -685,7 +715,7 @@ export default function StaffCalendar() {
   useEffect(() => {
     if (!assignDate) return;
     if (assignDate < startDate || assignDate > addDays(startDate, WINDOW - 1)) {
-      setStartDate(assignDate);
+      setStartDate(addDays(assignDate, -2));
     }
   }, [assignDate, startDate]);
   const visibleUnassigned = assignDate
@@ -762,16 +792,19 @@ export default function StaffCalendar() {
     if (effType !== res.roomTypeId) {
       const newPlan = standardPlanFor(res.channelCode, effType);
       if (!newPlan) { showToast(`Kênh ${getChannelName(res.channelCode)} chưa có gói giá cho loại phòng này — không gán sang loại khác được.`, "error"); return; }
-      const bd = priceBreakdown(newPlan, planObjs, res.checkIn, res.checkOut, res.adults ?? res.guests, res.children ?? 0, priceOverrides, basePeriods);
+      const bd = applyNightlyRates(priceBreakdown(newPlan, planObjs, res.checkIn, res.checkOut, res.adults ?? res.guests, res.children ?? 0, priceOverrides, basePeriods), res.nightlyRates);
       if (bd.unpriced.length > 0) {
         showToast(`Chưa có giá cho đêm ${bd.unpriced.join(", ")} ở loại phòng mới — nhập giá ở Lịch giá rồi gán lại.`, "error");
         return;
       }
       if (bd.grandTotal <= 0) { showToast("Tổng tiền mới bằng 0 — kiểm tra lại giá loại phòng mới.", "error"); return; }
-      const stayErrNew = stayLengthError(restrictions, newPlan.id, res.checkIn, nightsBetween(res.checkIn, res.checkOut));
+      const stayErrNew = stayLengthError(restrictions, newPlan.id, res.checkIn, nightsBetween(res.checkIn, res.checkOut)) ?? arrivalError(restrictions, newPlan.id, res.checkIn) ?? departureError(restrictions, newPlan.id, res.checkOut);
       if (stayErrNew) { showToast(stayErrNew, "error"); return; }
-      if (bd.grandTotal !== res.totalAmount && !(await askConfirm(`Đổi sang loại phòng mới, tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}. Áp giá mới?`, "Áp giá mới"))) return;
-      newTotal = bd.grandTotal;
+      if (bd.grandTotal !== res.totalAmount) {
+        const choice = await askPriceChoice(`Đổi sang loại phòng mới, tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal);
+        if (!choice) return;
+        if (choice === "charge") newTotal = bd.grandTotal;
+      }
       newPlanId = newPlan.id;
     }
     const { error } = await supabase
@@ -896,18 +929,40 @@ export default function StaffCalendar() {
     }
     // Kiem tra dung chung: don con keo duoc / ngay khong qua khu /
     // cung loai phong / khong phong hong / khong trung don khac.
-    const check = validateDrop(availData, res, roomNumber, newCheckIn, newCheckOut, todayStr);
+    const check = validateDrop(availData, res, roomNumber, newCheckIn, newCheckOut, todayStr, restrictions);
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
     if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn chuyển?`, "Chuyển phòng"))) return;
 
-    // Doi ngay: tinh lai gia theo goi cua don (kieu Cloudbeds hoi
-    // "giu gia cu / ap gia moi" — o day hoi truoc khi ap gia moi).
-    // Chua co gia cho dem moi thi khong keo duoc.
+    // Doi ngay / doi loai: tinh lai gia roi hoi Override (giu gia cu)
+    // hay + tien (ap gia moi), kieu Cloudbeds. Keo sang loai khac thi
+    // tinh theo goi cua loai moi + ngay moi; chi doi ngay thi tinh
+    // theo goi cu. Chua co gia thi khong keo duoc.
     let newTotal = res.totalAmount;
-    if (newCheckIn !== res.checkIn || newCheckOut !== res.checkOut) {
+    let newPlanId = res.ratePlanId;
+    let newType = res.roomTypeId;
+    const targetRoom = availData.rooms.find((rm) => rm.number === roomNumber);
+    if (targetRoom && targetRoom.roomTypeId !== res.roomTypeId) {
+      const newPlan = standardPlanFor(res.channelCode, targetRoom.roomTypeId);
+      if (!newPlan) { showToast(`Kênh ${getChannelName(res.channelCode)} chưa có gói giá cho loại phòng này — không kéo sang loại khác được.`, "error"); return; }
+      const bd = applyNightlyRates(priceBreakdown(newPlan, planObjs, newCheckIn, newCheckOut, res.adults ?? res.guests, res.children ?? 0, priceOverrides, basePeriods), res.nightlyRates);
+      if (bd.unpriced.length > 0) {
+        showToast(`Chưa có giá cho đêm ${bd.unpriced.join(", ")} ở loại phòng mới — nhập giá ở Lịch giá rồi kéo lại.`, "error");
+        return;
+      }
+      if (bd.grandTotal <= 0) { showToast("Tổng tiền mới bằng 0 — kiểm tra lại giá loại phòng mới.", "error"); return; }
+      const stayErrNew = stayLengthError(restrictions, newPlan.id, newCheckIn, nightsBetween(newCheckIn, newCheckOut)) ?? arrivalError(restrictions, newPlan.id, newCheckIn) ?? departureError(restrictions, newPlan.id, newCheckOut);
+      if (stayErrNew) { showToast(stayErrNew, "error"); return; }
+      if (bd.grandTotal !== res.totalAmount) {
+        const choice = await askPriceChoice(`Kéo sang loại phòng mới, tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal);
+        if (!choice) return;
+        if (choice === "charge") newTotal = bd.grandTotal;
+      }
+      newPlanId = newPlan.id;
+      newType = targetRoom.roomTypeId;
+    } else if (newCheckIn !== res.checkIn || newCheckOut !== res.checkOut) {
       const plan = planObjs.find((p) => p.id === res.ratePlanId);
       if (!plan) { showToast("Không tìm thấy gói giá của đơn này — không tính được tiền ngày mới.", "error"); return; }
-      const bd = priceBreakdown(plan, planObjs, newCheckIn, newCheckOut, res.adults ?? res.guests, res.children ?? 0, priceOverrides, basePeriods);
+      const bd = applyNightlyRates(priceBreakdown(plan, planObjs, newCheckIn, newCheckOut, res.adults ?? res.guests, res.children ?? 0, priceOverrides, basePeriods), res.nightlyRates);
       if (bd.unpriced.length > 0) {
         showToast(`Chưa có giá cho đêm ${bd.unpriced.join(", ")} — nhập giá ở Lịch giá rồi kéo lại.`, "error");
         return;
@@ -915,13 +970,16 @@ export default function StaffCalendar() {
       if (bd.grandTotal <= 0) { showToast("Tổng tiền mới bằng 0 — kiểm tra lại giá các đêm mới.", "error"); return; }
       const stayErrDrag = stayLengthError(restrictions, plan.id, newCheckIn, nightsBetween(newCheckIn, newCheckOut));
       if (stayErrDrag) { showToast(stayErrDrag, "error"); return; }
-      if (bd.grandTotal !== res.totalAmount && !(await askConfirm(`Đổi ngày: tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}. Áp giá mới?`, "Áp giá mới"))) return;
-      newTotal = bd.grandTotal;
+      if (bd.grandTotal !== res.totalAmount) {
+        const choice = await askPriceChoice(`Đổi ngày: tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal);
+        if (!choice) return;
+        if (choice === "charge") newTotal = bd.grandTotal;
+      }
     }
 
     const { error: e1 } = await supabase
       .from("reservations")
-      .update({ check_in: newCheckIn, check_out: newCheckOut, ...(newTotal !== res.totalAmount ? { total_amount: newTotal } : {}) })
+      .update({ check_in: newCheckIn, check_out: newCheckOut, ...(newTotal !== res.totalAmount ? { total_amount: newTotal } : {}), ...(newType !== res.roomTypeId ? { room_type_id: newType, rate_plan_id: newPlanId } : {}) })
       .eq("id", res.id);
     if (e1) { showToast("Lưu thay đổi không thành công: " + e1.message, "error"); return; }
     // Ghi phong: neu buoc nay loi sau khi da doi ngay o tren thi tra
@@ -944,7 +1002,7 @@ export default function StaffCalendar() {
     if (roomErr) {
       await supabase
         .from("reservations")
-        .update({ check_in: res.checkIn, check_out: res.checkOut, total_amount: res.totalAmount })
+        .update({ check_in: res.checkIn, check_out: res.checkOut, total_amount: res.totalAmount, room_type_id: res.roomTypeId, rate_plan_id: res.ratePlanId })
         .eq("id", res.id);
       showToast(`${roomErrLabel} không thành công: ${roomErr.message} — đã giữ nguyên ngày cũ.`, "error");
       return;
@@ -957,7 +1015,7 @@ export default function StaffCalendar() {
           dragging.roomNumber === null
             ? [...r.roomNumbers, roomNumber]
             : r.roomNumbers.map((n) => (n === dragging.roomNumber ? roomNumber : n));
-        return { ...r, roomNumbers, checkIn: newCheckIn, checkOut: newCheckOut, totalAmount: newTotal };
+        return { ...r, roomNumbers, checkIn: newCheckIn, checkOut: newCheckOut, totalAmount: newTotal, roomTypeId: newType, ratePlanId: newPlanId };
       })
     );
     queueChannexDates([...stayDates(res.checkIn, res.checkOut), ...stayDates(newCheckIn, newCheckOut)]);
@@ -1440,7 +1498,7 @@ export default function StaffCalendar() {
         <div className="min-w-0 flex-1">
           <div className="flex items-start gap-0 bg-surface">
             {/* ===== ASIDE (cot Phong) — thu tu: 4 icon, Hom nay, All Room Types, loai phong, phong ===== */}
-            <div className="w-[200px] shrink-0 bg-surface">
+            <div className="w-[260px] shrink-0 bg-surface">
               {/* 1. 4 icon */}
               <div className="flex h-10 items-center gap-1 border-b border-[var(--nui-bg)] bg-surface px-3">
                 <button onClick={() => { setPanelOpen((v) => !v); setCalOpen(false); }} title="Mở/đóng panel đơn chưa xếp phòng" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-line bg-surface text-ink hover:bg-surface-muted">
@@ -1455,7 +1513,7 @@ export default function StaffCalendar() {
                       <div className="fixed inset-0 z-40" onClick={() => setJumpOpen(false)} />
                       <div className="absolute left-0 top-10 z-50 rounded-xl border border-line bg-surface p-3 shadow-2xl">
                         <div className="mb-2 text-xs font-bold text-muted">Nhảy tới ngày</div>
-                        <DatePicker value={startDate} onChange={(d) => { setStartDate(d); setJumpOpen(false); }} />
+                        <DatePicker value={startDate} onChange={(d) => { setStartDate(addDays(d, -2)); setJumpOpen(false); }} />
                       </div>
                     </>
                   )}
@@ -1482,7 +1540,7 @@ export default function StaffCalendar() {
               {/* 2. Hom nay */}
               <div className="flex h-9 items-center gap-1.5 border-b border-[var(--nui-bg)] bg-surface px-3">
                 <button onClick={() => setStartDate((d) => addDays(d, -7))} className="rounded-full border border-line bg-surface px-2 py-1 text-sm font-semibold text-ink">‹</button>
-                <button onClick={() => setStartDate(todayStr)} className="rounded-full border border-line bg-surface px-3 py-1 text-sm font-bold text-primary">Hôm nay</button>
+                <button onClick={() => setStartDate(addDays(todayStr, -2))} className="rounded-full border border-line bg-surface px-3 py-1 text-sm font-bold text-primary">Hôm nay</button>
                 <button onClick={() => setStartDate((d) => addDays(d, 7))} className="rounded-full border border-line bg-surface px-2 py-1 text-sm font-semibold text-ink">›</button>
               </div>
               {/* 3. All Room Types */}
@@ -1672,7 +1730,8 @@ export default function StaffCalendar() {
                                 const endIdx = diffDays(startDate, r.checkOut);
                                 const visibleStart = Math.max(0, startIdx);
                                 const visibleEnd = Math.min(days.length, endIdx);
-                                if (visibleStart !== dayIndex || visibleEnd <= visibleStart) return null;
+                                // Don tra phong dung ngay dau cua so lich van hien nua o tra phong (khach o den trua ngay do) — chi doi voi don (ngay di khong bao gom), khong doi voi lan chan/giữ (ngay cuoi bao gom).
+                                if (visibleStart !== dayIndex || visibleEnd < visibleStart) return null;
                                 const startsMid = startIdx >= 0;
                                 const endsMid = endIdx < days.length;
                                 const spanCells =
@@ -1681,6 +1740,7 @@ export default function StaffCalendar() {
                                   <ReservationBar
                                     key={r.id + room.number}
                                     reservation={r}
+                                    isGroup={!!r.groupId && reservations.filter((x) => x.groupId === r.groupId).length > 1}
                                     span={spanCells}
                                     locked={isLocked(r.id, room.number)}
                                     startHalf={startsMid}
@@ -1714,7 +1774,7 @@ export default function StaffCalendar() {
                               const gSpan = gEnd - gStart - (gStartsMid ? 0.5 : 0) + (gEndsMid ? 0.5 : 0);
                               const gIn = addDays(ghostRes.checkIn, gShift);
                               const gOut = addDays(ghostRes.checkOut, gShift);
-                              const gOk = validateDrop(availData, ghostRes, room.number, gIn, gOut, todayStr).ok;
+                              const gOk = validateDrop(availData, ghostRes, room.number, gIn, gOut, todayStr, restrictions).ok;
                               return (
                                 <div
                                   className={`pointer-events-none absolute bottom-1 top-1 z-20 flex items-center overflow-hidden whitespace-nowrap px-3 text-[11px] font-semibold leading-tight opacity-80 ${gOk ? "border-2 border-dashed border-primary bg-primary-soft text-primary" : "border-2 border-dashed border-danger bg-danger-soft text-danger"}`}
@@ -1782,6 +1842,7 @@ export default function StaffCalendar() {
       {selected && (
         <BookingPopup
           reservation={selected}
+          groupTotals={selectedGroupTotals}
           roomTypeName={selected ? typeName(selected.roomTypeId) : undefined}
           currency={currency}
           hotelId={HOTEL_ID}
@@ -1812,6 +1873,21 @@ export default function StaffCalendar() {
           onConfirm={() => { const r = confirmReq.resolve; setConfirmReq(null); r(true); }}
           onCancel={() => { const r = confirmReq.resolve; setConfirmReq(null); r(false); }}
         />
+      )}
+      {priceChoiceReq && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-transparent p-4" onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r(null); }}>
+          <div className="w-full max-w-sm rounded-xl border border-line bg-surface p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-start gap-3">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-warning-soft text-base text-warning">⚠</span>
+              <p className="whitespace-pre-line pt-1.5 text-sm leading-relaxed text-ink">{priceChoiceReq.message}</p>
+            </div>
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <button onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r(null); }} className="cb-btn-ghost px-4 py-2 text-sm">Huỷ</button>
+              <button onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r("override"); }} className="cb-btn-primary px-4 py-2 text-sm">Override · giữ giá cũ</button>
+              <button onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r("charge"); }} className="cb-btn-primary px-4 py-2 text-sm">{priceChoiceReq.newTotal > priceChoiceReq.oldTotal ? "+ tiền" : "Áp giá mới"}</button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

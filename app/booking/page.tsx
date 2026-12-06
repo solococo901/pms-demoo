@@ -38,7 +38,7 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { extraFeesPerNight, resolvePlanPrice, type BaseRatePeriod, type InventoryBlock, type RatePlan, type Reservation, type Room, type RoomBlock, type RoomHold, type RoomType } from "@/lib/mock-data";
-import { isHoldLive, roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
+import { arrivalError, departureError, isHoldLive, roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
@@ -92,6 +92,7 @@ export default function BookingPage() {
   const [roomBlocksDb, setRoomBlocksDb] = useState<RoomBlock[]>([]);
   const [holdsDb, setHoldsDb] = useState<RoomHold[]>([]);
   const [invBlocksDb, setInvBlocksDb] = useState<InventoryBlock[]>([]);
+  const [restrictionsDb, setRestrictionsDb] = useState<StayRestrictions>({});
   const [plansDb, setPlansDb] = useState<RatePlan[]>([]);
   const [typesDb, setTypesDb] = useState<RoomType[]>([]);
   const [priceOverrides, setPriceOverrides] = useState<Record<string, number>>({});
@@ -211,12 +212,12 @@ export default function BookingPage() {
       setBasePeriodsDb(basePeriods);
       // Gia theo ngay: chi lay cua cac goi cua khach san nay, lay
       // theo trang (Supabase tra toi da 1000 dong/lan).
-      let priceRows: { rate_plan_id: string; date: string; price: number }[] = [];
+      let priceRows: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[] = [];
       if (planIds.size > 0) {
         for (let from = 0; ; from += 1000) {
           const { data: page, error: priceErr } = await supabase
             .from("rate_prices")
-            .select("rate_plan_id, date, price")
+            .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
             .in("rate_plan_id", [...planIds])
             .range(from, from + 999);
           if (priceErr) return setDbError(priceErr.message);
@@ -237,6 +238,18 @@ export default function BookingPage() {
           dbOverrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
         }
       }
+      const dbRestrictions: StayRestrictions = {};
+      for (const row of priceRows) {
+        if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd) {
+          dbRestrictions[`${row.rate_plan_id}|${row.date}`] = {
+            minStay: row.min_stay ?? undefined,
+            maxStay: row.max_stay ?? undefined,
+            cta: row.cta ?? undefined,
+            ctd: row.ctd ?? undefined,
+          };
+        }
+      }
+      setRestrictionsDb(dbRestrictions);
       setPlansDb(dbPlans);
       setPriceOverrides(dbOverrides);
       setTypesDb(
@@ -361,7 +374,7 @@ export default function BookingPage() {
     const priceIds = plan.derivedFromId ? [plan.id, plan.derivedFromId] : [plan.id];
     const { data: freshPriceRows, error: priceErr } = await supabase
       .from("rate_prices")
-      .select("rate_plan_id, date, price, min_stay, max_stay")
+      .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
       .in("rate_plan_id", priceIds)
       .gte("date", checkIn)
       .lt("date", checkOut);
@@ -389,10 +402,12 @@ export default function BookingPage() {
     }));
     const freshRestrictions: StayRestrictions = {};
     for (const row of freshPriceRows ?? []) {
-      if (row.min_stay != null || row.max_stay != null) {
+      if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd) {
         freshRestrictions[`${row.rate_plan_id}|${row.date}`] = {
           minStay: row.min_stay ?? undefined,
           maxStay: row.max_stay ?? undefined,
+          cta: row.cta ?? undefined,
+          ctd: row.ctd ?? undefined,
         };
       }
     }
@@ -565,7 +580,8 @@ export default function BookingPage() {
                     const sum = nightsList.reduce((s, d) => s + priceFor(p, d, plansDb, priceOverrides, basePeriodsDb), 0) + pFees.total * nightsList.length;
                     const unpriced = nightsList.filter((d) => resolvePlanPrice(p, d, plansDb, priceOverrides, basePeriodsDb) === undefined);
                     const tooManyGuests = guests > type.maxOccupancy;
-                    const disabled = left <= 0 || nights === 0 || unpriced.length > 0 || tooManyGuests;
+                    const blockErr = arrivalError(restrictionsDb, p.id, checkIn) ?? departureError(restrictionsDb, p.id, checkOut);
+                    const disabled = left <= 0 || nights === 0 || unpriced.length > 0 || tooManyGuests || !!blockErr;
                     return (
                       <div key={p.id} className="flex items-center justify-between rounded-lg border border-[var(--cb-bg)] px-4 py-3">
                         <div>
@@ -576,6 +592,9 @@ export default function BookingPage() {
                           )}
                           {tooManyGuests && (
                             <div className="mt-1 text-xs font-medium text-[#e5484d]">Quá sức chứa — loại phòng này ở tối đa {type.maxOccupancy} khách.</div>
+                          )}
+                          {blockErr && (
+                            <div className="mt-1 text-xs font-medium text-[#e5484d]">{blockErr}</div>
                           )}
                         </div>
                         <div className="flex items-center gap-3">

@@ -42,6 +42,7 @@ const HEADER_STYLES: Record<Reservation["status"], string> = {
 
 export default function BookingPopup({
   reservation: r,
+  groupTotals,
   roomTypeName,
   currency,
   hotelId,
@@ -55,6 +56,8 @@ export default function BookingPopup({
   onUnassignRoom,
 }: {
   reservation: Reservation;
+  /** tong gop ca nhom (don nhieu phong) — hien khi co > 1 phong */
+  groupTotals?: { total: number; balance: number; count: number };
   roomTypeName?: string;
   currency: string;
   hotelId: string;
@@ -188,6 +191,18 @@ export default function BookingPopup({
               <div className="text-xs text-muted">Còn nợ</div>
               <div className={`font-bold ${balance > 0 ? "text-danger" : "text-ink"}`}>{money(balance)}</div>
             </div>
+            {groupTotals && groupTotals.count > 1 && (
+              <>
+                <div>
+                  <div className="text-xs text-muted">Tổng cả nhóm ({groupTotals.count} phòng)</div>
+                  <div className="font-medium text-ink">{money(groupTotals.total)}</div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted">Còn nợ cả nhóm</div>
+                  <div className={`font-bold ${groupTotals.balance > 0 ? "text-danger" : "text-ink"}`}>{money(groupTotals.balance)}</div>
+                </div>
+              </>
+            )}
             {r.channexBookingId && (
               <div>
                 <div className="text-xs text-muted">{getChannelName(r.channelCode)} ID</div>

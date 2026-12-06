@@ -14,8 +14,8 @@
 // KHÔNG đổi cấu trúc, không đổi logic, không đổi thứ tự menu.
 // Màu sắc giữ nguyên giá trị cũ nên khung nhìn gần như cũ —
 // bước này dọn code về 1 bộ token chung để các màn hình sau
-// sửa theo token đó. Width vẫn w-[80%] (chờ anh bấm chọn
-// Hẹp/Vừa/Rộng trên bản demo rồi đổi sau, 1 lượt riêng).
+// sửa theo token đó. Width w-[90%] (anh chốt 05/12/2026 để Lịch
+// phòng đủ chỗ hiện tên loại phòng).
 // FILE CBLAYOUT5 — app/layout.tsx (Cloudbeds-style shell)
 // CBLAYOUT5 (2026-11-17): logo PMS Hotel van chi hien 1 lan,
 // nhung chuyen cho: mo menu thi logo nam o dau aside, dong
@@ -93,7 +93,6 @@ const MENU = [
   { label: "6. Lịch giá", href: "/rates", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "Giá gốc (Base Rate)", href: "/rates/base", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "Giá kênh bán", href: "/rates/ota", icon: "channels", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Chính sách giá", href: "/policies", icon: "policy", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "7. Chặn phòng & Đóng bán", href: "/inventory", icon: "archive", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "Tổng quan", href: "/dashboard", icon: "dashboard", group: "Vận hành" },
   { label: "Lịch phòng", href: "/calendar", icon: "calendar", group: "Vận hành" },
@@ -125,7 +124,6 @@ const ICONS: Record<string, string> = {
   image: "M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zM8.5 10a1.5 1.5 0 1 0 0-0.01M21 15l-5-5L5 21",
   layers: "M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5",
   archive: "M21 8v13H3V8M1 3h22v5H1zM10 12h4",
-  policy: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M16 13H8M16 17H8M10 9H8",
   user: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
   housekeeping: "M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z",
   wallet: "M21 12V7H5a2 2 0 0 1 0-4h14v4M3 5v14a2 2 0 0 0 2 2h16v-5M18 12a2 2 0 0 0 0 4h4v-4z",
@@ -141,7 +139,7 @@ function MenuIcon({ name }: { name: string }) {
 // Cac duong dan chi admin duoc vao (staff go thang cung bi chan).
 // "/hotels/" (co dau / cuoi) chi chan trang con /hotels/[id] — trang
 // danh sach /hotels mo cho ca nhan vien de chon khach san lam viec.
-const ADMIN_ROUTES = ["/hotels/", "/rates", "/channels", "/reports", "/settings", "/audit", "/policies"];
+const ADMIN_ROUTES = ["/hotels/", "/rates", "/channels", "/reports", "/settings", "/audit"];
 
 // Bell helpers: ngày "hôm nay" theo giờ máy lễ tân. Chỉ tính sau khi
 // mount (xem Shell) để server/client không lệch nhau vì múi giờ.
@@ -401,6 +399,7 @@ function Shell({ children }: { children: ReactNode }) {
       pathname !== "/" &&
       pathname !== "/hotels" &&
       pathname !== "/login" &&
+      !(pathname ?? "").startsWith("/print") &&
       !window.sessionStorage.getItem(HOTEL_STORAGE_KEY)
     ) {
       router.replace("/");
@@ -452,6 +451,12 @@ function Shell({ children }: { children: ReactNode }) {
     return <>{children}</>;
   }
 
+  // Trang in (hoa don) dung rieng, khong khung app — mo tu tab Folio.
+  // Khong can chon khach san (trang tu tai khach san theo hoa don).
+  if ((pathname ?? "").startsWith("/print")) {
+    return <>{children}</>;
+  }
+
   // Trang danh sach /hotels (va cua vao /) dung rieng, khong khung
   // app (thanh tren, menu day) — nhung van qua cong kiem tra dang
   // nhap. Khong kem ChannexOutbox: chip trang thai dong bo la phan
@@ -459,7 +464,7 @@ function Shell({ children }: { children: ReactNode }) {
   if (pathname === "/" || pathname === "/hotels") {
     return (
       <AuthGate>
-        <main className="mx-auto min-h-screen w-[80%] bg-[var(--nui-bg)] px-6 pb-2.5 pt-6"><PageTransition>{children}</PageTransition></main>
+        <main className="mx-auto min-h-screen w-[90%] bg-[var(--nui-bg)] px-6 pb-2.5 pt-6"><PageTransition>{children}</PageTransition></main>
       </AuthGate>
     );
   }
@@ -472,7 +477,7 @@ function Shell({ children }: { children: ReactNode }) {
         <aside
           className={`sticky top-0 flex h-screen shrink-0 flex-col overflow-hidden border-r border-line bg-surface transition-all duration-300 ease-in-out ${menuOpen ? "w-72" : "w-0 border-r-0"}`}
         >
-          <div className="flex w-72 shrink-0 flex-1 flex-col">
+          <div className="flex min-h-0 w-72 shrink-0 flex-1 flex-col">
             <div className="flex items-center justify-between border-b border-line px-5 py-2.5">
               <Link
                 href="/hotels"
@@ -787,7 +792,7 @@ function Shell({ children }: { children: ReactNode }) {
           </header>
 
           <main className="flex-1 px-6 pb-2.5 pt-6">
-            <div className="mx-auto w-[80%]">
+            <div className="mx-auto w-[90%]">
               {blockedForStaff ? (
                 <div className="cb-card mx-auto mt-10 max-w-md p-6 text-center">
                   <div className="text-base font-bold text-ink">Trang dành cho quản trị viên</div>

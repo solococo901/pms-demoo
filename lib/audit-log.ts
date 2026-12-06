@@ -1,4 +1,3 @@
-// DÁN VÀO: lib/audit-log.ts (bản UPGRADE1)
 // AUDIT8 — lib/audit-log.ts (nhat ky kiem tra, SQL 24)
 // Them action "booking_pulled" (keo don tu Channex ve) de ghi log moi lan keo don.
 // Viet 1 dong log vao bang audit_logs. Ham nay KHONG BAO GIO nem loi:
@@ -24,6 +23,15 @@ export type AuditAction =
   | "stop_sell_set"
   | "stop_sell_removed"
   | "payment_added"
+  | "payment_refunded" // hoan tien (FOLIO1)
+  | "room_revenue_added" // them doanh thu phong (FOLIO1)
+  | "charge_adjusted" // dieu chinh giam (FOLIO1)
+  | "transaction_voided" // huy giao dich (FOLIO1)
+  | "folio_updated" // them / doi ten / xoa folio, chuyen giao dich giua cac folio (FOLIO1)
+  | "invoice_created" // tao hoa don (INVOICE1)
+  | "invoice_voided" // huy hoa don, phat hanh phieu dieu chinh (INVOICE1)
+  | "invoice_updated" // doi trang thai hoa don (INVOICE1)
+  | "folio_date_edited" // sua ngay dich vu cua 1 dong folio (FOLIOTAB1)
   | "ar_transferred" // chuyen no kenh sang so phai thu
   | "ar_payment" // kenh tra tien cho khoan no trong so phai thu
   | "ar_voided"; // huy khoan no trong so phai thu

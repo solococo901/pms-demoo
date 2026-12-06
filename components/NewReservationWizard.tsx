@@ -1,5 +1,4 @@
 "use client";
-// DÁN VÀO: components/NewReservationWizard.tsx (bản CTA1)
 // PRICE4 — components/NewReservationWizard.tsx (Tao don 5 buoc)
 // Chon goi chuan nhu luoi gia: goi goc room_only truoc, roi goi suy ra theo cong thuc kenh.
 // Buoc 1 them tung phong vao gio (moi phong = 1 don rieng); buoc 2-4 xac nhan, khach, dich vu them; buoc 5 Payment chua lam.
@@ -28,6 +27,8 @@ import {
   fittingRooms,
   nightsBetween,
   priceBreakdown,
+  applyNightlyRates,
+  LONG_STAY_NIGHTS,
   arrivalError,
   departureError,
   roomFits,
@@ -67,6 +68,7 @@ type CartItem = {
   children: number;
   roomNumber: string;
   status: "confirmed" | "pending";
+  nightlyRates?: Record<string, number>;
 };
 
 type AddOn = { id: string; name: string; basis: "night" | "stay"; qty: number; unitPrice: number };
@@ -97,7 +99,7 @@ const addDays = (iso: string, n: number) => {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
 };
 
-type ExtendPrefill = { sourceBookingId: string; guestName: string; guestPhone: string; roomTypeId: string; roomNumber: string; checkIn: string; checkOut: string; adults: number; children: number };
+type ExtendPrefill = { sourceBookingId: string; guestName: string; guestPhone: string; guestEmail?: string; guestDob?: string; guestGender?: string; guestCountry?: string; guestAddress?: string; guestTaxId?: string; roomTypeId: string; roomNumber: string; checkIn: string; checkOut: string; adults: number; children: number };
 
 export default function NewReservationWizard({
   hotelId,
@@ -124,6 +126,8 @@ export default function NewReservationWizard({
   const [maxStep, setMaxStep] = useState(1);
   const [todayStr, setTodayStr] = useState("");
   const [source, setSource] = useState("frontdesk");
+  // Tab Dai han (rieng): chi don tao o tab nay moi ap quy tac trong 1 ngay truoc khi nhan.
+  const [isLongStayTab, setIsLongStayTab] = useState(false);
   const [checkIn, setCheckIn] = useState("");
   const [checkOut, setCheckOut] = useState("");
   const [adults, setAdults] = useState(2);
@@ -132,9 +136,19 @@ export default function NewReservationWizard({
   // So khach rieng tung dong loai phong o buoc 1 (mac dinh = so khach o form tim).
   const [rowGuests, setRowGuests] = useState<Record<string, { adults: number; children: number }>>({});
   const [cart, setCart] = useState<CartItem[]>([]);
+  // Gia tung dem sua tay cho tung loai phong (khoa: roomTypeId).
+  const [rateEdits, setRateEdits] = useState<Record<string, Record<string, number>>>({});
+  const [editingTypeId, setEditingTypeId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<Record<string, string>>({});
   const [note, setNote] = useState("");
   const [guestName, setGuestName] = useState("");
   const [guestPhone, setGuestPhone] = useState("");
+  const [guestEmail, setGuestEmail] = useState("");
+  const [guestDob, setGuestDob] = useState("");
+  const [guestGender, setGuestGender] = useState("");
+  const [guestCountry, setGuestCountry] = useState("");
+  const [guestAddress, setGuestAddress] = useState("");
+  const [guestTaxId, setGuestTaxId] = useState("");
   const [addOns, setAddOns] = useState<AddOn[]>([]);
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
@@ -169,6 +183,12 @@ export default function NewReservationWizard({
           setCheckOut(ext.checkOut);
           setGuestName(ext.guestName ?? "");
           setGuestPhone(ext.guestPhone ?? "");
+          setGuestEmail(ext.guestEmail ?? "");
+          setGuestDob(ext.guestDob ?? "");
+          setGuestGender(ext.guestGender ?? "");
+          setGuestCountry(ext.guestCountry ?? "");
+          setGuestAddress(ext.guestAddress ?? "");
+          setGuestTaxId(ext.guestTaxId ?? "");
           setAdults(ext.adults || 2);
           setChildren(ext.children || 0);
           setNote(`Gia hạn từ đơn ${ext.sourceBookingId} — đêm thêm bán trực tiếp (nguồn Lễ tân).`);
@@ -255,7 +275,8 @@ export default function NewReservationWizard({
       .filter((t) => t.active !== false)
       .map((t) => {
         const plan = standardPlanFor(source, t.id);
-        const left = roomsLeftRange(avail, t.id, checkIn, checkOut, source);
+        // Tab Dai han: tinh ton ca dem truoc ngay nhan (phong phai trong 1 ngay truoc).
+        const left = roomsLeftRange(avail, t.id, isLongStayTab ? addDays(checkIn, -1) : checkIn, checkOut, source);
         const g = rowGuests[t.id] ?? { adults, children };
         const bd = plan
           ? priceBreakdown(plan, ratePlans, checkIn, checkOut, g.adults, g.children, priceOverrides, baseRatePeriods)
@@ -265,13 +286,14 @@ export default function NewReservationWizard({
         return { type: t, plan, left: left.minLeft, worstDate: left.worstDate, bd, guests: g, blockErr };
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searched, nights, roomTypes, source, checkIn, checkOut, adults, children, rowGuests, avail, ratePlans, priceOverrides, baseRatePeriods, restrictions]);
+  }, [searched, nights, roomTypes, source, checkIn, checkOut, adults, children, rowGuests, avail, ratePlans, priceOverrides, baseRatePeriods, restrictions, isLongStayTab]);
 
   // Gia cua 1 phong trong gio (tinh lai theo ngay/so khach hien tai).
+  // Phong nao sua gia tay thi dung gia da sua cho cac dem do.
   const breakdownFor = (item: CartItem): PriceBreakdown | null => {
     const plan = ratePlans.find((p) => p.id === item.planId);
     if (!plan) return null;
-    return priceBreakdown(plan, ratePlans, checkIn, checkOut, item.adults, item.children, priceOverrides, baseRatePeriods);
+    return applyNightlyRates(priceBreakdown(plan, ratePlans, checkIn, checkOut, item.adults, item.children, priceOverrides, baseRatePeriods), item.nightlyRates);
   };
 
   const addonAmount = (a: AddOn) => a.unitPrice * a.qty * (a.basis === "night" ? Math.max(nights, 0) : 1);
@@ -307,6 +329,9 @@ export default function NewReservationWizard({
   function clearCartForNewSearch() {
     setCart([]);
     setRowGuests({});
+    setRateEdits({});
+    setEditingTypeId(null);
+    setEditDraft({});
     setStep(1);
     setMaxStep(1);
   }
@@ -328,8 +353,34 @@ export default function NewReservationWizard({
         children: g.children,
         roomNumber: "",
         status: "confirmed",
+        ...(rateEdits[offer.type.id] ? { nightlyRates: rateEdits[offer.type.id] } : {}),
       },
     ]);
+    setError("");
+  }
+
+  // Mo bang sua gia tung dem cho 1 loai phong (dien san gia theo goi).
+  function openRateEditor(o: (typeof offers)[number]) {
+    if (!o.bd) return;
+    const current = rateEdits[o.type.id];
+    const draft: Record<string, string> = {};
+    o.bd.perNight.forEach((n) => { draft[n.date] = String(current?.[n.date] ?? n.price ?? ""); });
+    setEditDraft(draft);
+    setEditingTypeId(o.type.id);
+  }
+  // Kiem tra roi luu gia sua: moi dem phai co gia la so >= 0.
+  function applyRateEdit(o: (typeof offers)[number]) {
+    if (!o.bd) return;
+    const rates: Record<string, number> = {};
+    for (const n of o.bd.perNight) {
+      const raw = editDraft[n.date];
+      if (raw == null || raw.trim() === "") return setError(`Chưa nhập giá đêm ${fmtDate(n.date)}.`);
+      const v = Number(raw);
+      if (!Number.isFinite(v) || v < 0) return setError(`Giá đêm ${fmtDate(n.date)} chưa đúng — nhập số tiền từ 0 trở lên.`);
+      rates[n.date] = v;
+    }
+    setRateEdits((prev) => ({ ...prev, [o.type.id]: rates }));
+    setEditingTypeId(null);
     setError("");
   }
 
@@ -367,10 +418,12 @@ export default function NewReservationWizard({
       plan: plan ?? undefined,
       allPlans: ratePlans,
       overrides: priceOverrides,
+      nightlyRates: item.nightlyRates,
       baseRatePeriods,
       restrictions,
       channelCode: source,
       roomNumber: item.roomNumber || undefined,
+      isLongStay: isLongStayTab,
       today: todayStr,
     };
   }
@@ -393,6 +446,7 @@ export default function NewReservationWizard({
   function goStep4() {
     if (!guestName.trim()) return setError("Chưa nhập họ tên khách.");
     if (!guestPhone.trim()) return setError("Chưa nhập số điện thoại khách.");
+    if (guestEmail.trim() && !guestEmail.includes("@")) return setError("Email chưa đúng định dạng — cần có @.");
     setError("");
     setStep(4);
     setMaxStep((m) => Math.max(m, 4));
@@ -423,17 +477,29 @@ export default function NewReservationWizard({
       CHANNELS.find((c) => c.code === source)?.type === "ota" ? "channel_collect" : "hotel_collect";
     const codes: string[] = [];
     const dShort = (d: string) => d.split("-").reverse().join("/");
-    for (const item of cart) {
+    // Don nhom (loai A kieu Cloudbeds): dat >= 2 phong 1 lan thi cac don
+    // chung 1 group_id (= ma don chinh); ma don con them hau to -2, -3.
+    const isGroup = cart.length >= 2;
+    const mainCode = newCode();
+    for (const [idx, item] of cart.entries()) {
       const t = roomTypes.find((x) => x.id === item.roomTypeId);
       const bd = breakdownFor(item);
       const total = (bd ? bd.roomTotal + bd.feesTotal : 0) + addOnsTotal;
-      const code = newCode();
+      const code = isGroup ? (idx === 0 ? mainCode : `${mainCode}-${idx + 1}`) : newCode();
       const { error: dbErr } = await supabase.from("reservations").insert({
         id: code,
         hotel_id: hotelId,
         account_id: accountId,
+        group_id: isGroup ? mainCode : null,
+        is_long_stay: isLongStayTab,
         guest_name: guestName.trim(),
         guest_phone: guestPhone.trim(),
+        guest_email: guestEmail.trim() || null,
+        guest_dob: guestDob || null,
+        guest_gender: guestGender || null,
+        guest_country: guestCountry.trim() || null,
+        guest_address: guestAddress.trim() || null,
+        guest_tax_id: guestTaxId.trim() || null,
         channel_code: source,
         payment_collector: collector,
         room_type_id: item.roomTypeId,
@@ -443,6 +509,7 @@ export default function NewReservationWizard({
         adults: item.adults,
         children: item.children,
         total_amount: total,
+        nightly_rates: item.nightlyRates ?? null,
         paid_amount: 0,
         status: item.status,
         note: note.trim() || null,
@@ -521,13 +588,23 @@ export default function NewReservationWizard({
     setStep(1);
     setMaxStep(1);
     setSearched(false);
+    setIsLongStayTab(false);
     setRowGuests({});
     setConvertHold(null);
     setExtendSource(null);
     setCart([]);
+    setRateEdits({});
+    setEditingTypeId(null);
+    setEditDraft({});
     setNote("");
     setGuestName("");
     setGuestPhone("");
+    setGuestEmail("");
+    setGuestDob("");
+    setGuestGender("");
+    setGuestCountry("");
+    setGuestAddress("");
+    setGuestTaxId("");
     setAddOns([]);
     setError("");
     setCreatedCodes([]);
@@ -570,7 +647,7 @@ export default function NewReservationWizard({
             ))}
           </div>
           <div className="mx-auto mt-4 max-w-md space-y-1 rounded-xl border border-line bg-surface p-4 text-left text-sm">
-            <div className="flex justify-between"><span className="text-muted">Khách</span><b className="text-ink">{guestName} · {guestPhone}</b></div>
+            <div className="flex justify-between"><span className="text-muted">Khách</span><b className="text-ink">{guestName} · {guestPhone}{guestEmail.trim() ? ` · ${guestEmail.trim()}` : ""}</b></div>
             <div className="flex justify-between"><span className="text-muted">Phòng</span><b className="text-ink">{cart.map((i) => `${roomTypes.find((x) => x.id === i.roomTypeId)?.name ?? i.roomTypeId}${i.roomNumber ? ` (${i.roomNumber})` : ""}`).join(", ")}</b></div>
             <div className="flex justify-between"><span className="text-muted">Thời gian</span><b className="text-ink">{fmtDate(checkIn)} → {fmtDate(checkOut)} ({nights} đêm)</b></div>
             <div className="flex justify-between"><span className="text-muted">Tổng tiền</span><b className="text-ink">{money(grandTotal)}</b></div>
@@ -648,6 +725,31 @@ export default function NewReservationWizard({
               ))}
             </select>
           </label>
+          <div className="text-sm text-ink">
+            Loại đặt
+            <span className="mt-1 flex rounded-lg bg-[var(--nui-bg)] p-1">
+              <button
+                type="button"
+                onClick={() => setIsLongStayTab(false)}
+                className={`rounded-md px-3 py-2 text-sm font-medium ${!isLongStayTab ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
+              >
+                Đặt thường
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsLongStayTab(true)}
+                className={`rounded-md px-3 py-2 text-sm font-medium ${isLongStayTab ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
+              >
+                Dài hạn
+              </button>
+            </span>
+          </div>
+          {isLongStayTab && (
+            <p className="w-full text-xs text-muted">Đơn dài hạn: phòng phải trống 1 ngày trước ngày nhận phòng (để chuẩn bị phòng).</p>
+          )}
+          {!isLongStayTab && nights > LONG_STAY_NIGHTS && (
+            <p className="w-full text-xs font-medium text-warning">Đơn trên {LONG_STAY_NIGHTS} đêm — có phải đơn dài hạn không? Chuyển sang tab Dài hạn để giữ 1 ngày trống trước khi nhận phòng.</p>
+          )}
           <label className="text-sm text-ink">
             Check-In
             <span className="mt-1 block">
@@ -794,13 +896,15 @@ export default function NewReservationWizard({
                     const already = cart.filter((i) => i.roomTypeId === o.type.id).length;
                     const soldOut = o.left - already < 1;
                     const disabled = noPlan || unpriced || soldOut || overCapacity || !!o.blockErr;
-                    const minNight =
-                      o.bd && o.bd.perNight.length > 0
-                        ? Math.min(...o.bd.perNight.map((n) => n.price ?? Number.POSITIVE_INFINITY))
+                    const shownBd = o.bd ? applyNightlyRates(o.bd, rateEdits[o.type.id]) : null;
+                    const shownMin =
+                      shownBd && shownBd.perNight.length > 0
+                        ? Math.min(...shownBd.perNight.map((n) => n.price ?? Number.POSITIVE_INFINITY))
                         : null;
                     const cap = Math.max(o.type.maxOccupancy, 1);
                     return (
-                      <div key={o.type.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line px-4 py-3">
+                      <div key={o.type.id} className="rounded-xl border border-line px-4 py-3">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
                         <div>
                           <div className="font-bold text-ink">{o.type.name}</div>
                           <div className="text-xs text-muted">
@@ -854,13 +958,21 @@ export default function NewReservationWizard({
                             <span className={`rounded-full px-3 py-1 text-xs font-medium ${soldOut ? "bg-danger-soft text-danger" : "bg-success-soft text-success"}`}>
                               {soldOut ? "Hết phòng" : `Còn ${o.left - already} phòng`}
                             </span>
-                            {o.bd && !unpriced && minNight !== null && Number.isFinite(minNight) && (
+                            {shownBd && !unpriced && shownMin !== null && Number.isFinite(shownMin) && (
                               <div className="mt-1 text-sm">
-                                <b className="text-ink">{money(o.bd.grandTotal)}</b>
-                                <span className="text-muted"> / {nights} đêm · từ {money(minNight)}/đêm</span>
+                                <b className="text-ink">{money(shownBd.grandTotal)}</b>
+                                <span className="text-muted"> / {nights} đêm · từ {money(shownMin)}/đêm</span>
+                                {rateEdits[o.type.id] && <span className="ml-2 rounded-full bg-warning-soft px-2 py-0.5 text-xs text-warning">Đã sửa giá</span>}
                               </div>
                             )}
                           </div>
+                          <button
+                            disabled={disabled}
+                            onClick={() => openRateEditor(o)}
+                            className="cb-btn-ghost px-3 py-2 text-sm disabled:opacity-40"
+                          >
+                            Sửa giá
+                          </button>
                           <button
                             disabled={disabled}
                             onClick={() => addToCart(o)}
@@ -869,6 +981,32 @@ export default function NewReservationWizard({
                             ADD
                           </button>
                         </div>
+                      </div>
+                      {editingTypeId === o.type.id && o.bd && (
+                          <div className="mt-3 space-y-2 rounded-lg bg-primary-soft px-3 py-3">
+                            <div className="text-xs font-medium text-ink">Sửa giá từng đêm — {o.type.name}</div>
+                            <div className="flex gap-2 overflow-x-auto pb-1">
+                              {o.bd.perNight.map((n) => (
+                                <label key={n.date} className="w-28 shrink-0 space-y-1 text-xs text-muted">
+                                  <span className="block text-center">Đêm {fmtDate(n.date)}</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={editDraft[n.date] ?? ""}
+                                    onChange={(e) => setEditDraft((prev) => ({ ...prev, [n.date]: e.target.value }))}
+                                    className={`${inputCls} w-full px-2 py-1.5 text-right`}
+                                  />
+                                </label>
+                              ))}
+                            </div>
+                            <p className="text-xs text-muted">Giá sửa chỉ áp cho đơn này, không đổi giá của gói.</p>
+                            <div className="flex flex-wrap justify-end gap-2">
+                              <button onClick={() => { setRateEdits((prev) => { const next = { ...prev }; delete next[o.type.id]; return next; }); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Về giá gốc</button>
+                              <button onClick={() => setEditingTypeId(null)} className="cb-btn-ghost px-3 py-1.5 text-xs">Huỷ</button>
+                              <button onClick={() => applyRateEdit(o)} className="cb-btn-primary px-3 py-1.5 text-xs">Áp dụng</button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -950,6 +1088,7 @@ export default function NewReservationWizard({
                     </div>
                     {bd && (
                       <div className="space-y-1 rounded-xl bg-primary-soft px-4 py-3">
+                        {item.nightlyRates && <div className="text-xs text-warning">Giá đã sửa tay lúc tạo đơn.</div>}
                         {bd.perNight.map((n) => (
                           <div key={n.date} className="flex justify-between">
                             <span>Tiền phòng — đêm {fmtDate(n.date)}</span>
@@ -999,10 +1138,36 @@ export default function NewReservationWizard({
                   Số điện thoại *
                   <input value={guestPhone} onChange={(e) => setGuestPhone(e.target.value)} placeholder="VD: 0901234567" className={`${inputCls} mt-1 block w-full`} />
                 </label>
+                <label className="text-ink">
+                  Email
+                  <input value={guestEmail} onChange={(e) => setGuestEmail(e.target.value)} placeholder="VD: khach@email.com" className={`${inputCls} mt-1 block w-full`} />
+                </label>
+                <label className="text-ink">
+                  Ngày sinh
+                  <span className="mt-1 block"><DatePicker value={guestDob} onChange={setGuestDob} /></span>
+                </label>
+                <label className="text-ink">
+                  Giới tính
+                  <select value={guestGender} onChange={(e) => setGuestGender(e.target.value)} className={`${inputCls} mt-1 block w-full`}>
+                    <option value="">—</option>
+                    <option value="Nam">Nam</option>
+                    <option value="Nữ">Nữ</option>
+                    <option value="Khác">Khác</option>
+                  </select>
+                </label>
+                <label className="text-ink">
+                  Quốc gia
+                  <input value={guestCountry} onChange={(e) => setGuestCountry(e.target.value)} placeholder="VD: Việt Nam" className={`${inputCls} mt-1 block w-full`} />
+                </label>
+                <label className="text-ink sm:col-span-2">
+                  Địa chỉ
+                  <input value={guestAddress} onChange={(e) => setGuestAddress(e.target.value)} placeholder="VD: 123 Nguyễn Trãi, Quận 1" className={`${inputCls} mt-1 block w-full`} />
+                </label>
+                <label className="text-ink">
+                  Mã số thuế
+                  <input value={guestTaxId} onChange={(e) => setGuestTaxId(e.target.value)} placeholder="Khách công ty cần xuất hoá đơn" className={`${inputCls} mt-1 block w-full`} />
+                </label>
               </div>
-              <p className="text-xs text-muted">
-                Email khách chưa nhập ở đây — cần thêm 1 cột vào cơ sở dữ liệu, sẽ làm cùng bước Payment sau.
-              </p>
               <div className="flex gap-2">
                 <button onClick={() => goTo(2)} className="cb-btn-ghost px-4 py-2.5 text-sm">← Quay lại</button>
                 <button onClick={goStep4} className="cb-btn-primary flex-1 py-2.5 text-sm">Tiếp tục → Add-ons</button>
