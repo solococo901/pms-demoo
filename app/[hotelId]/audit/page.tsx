@@ -42,6 +42,7 @@ const ACTION_LABELS: Record<string, string> = {
   ar_transferred: "Chuyển phải thu",
   ar_payment: "Kênh trả nợ",
   ar_voided: "Hủy khoản nợ",
+  night_audit_run: "Kiểm đêm",
 };
 
 const p2 = (n: number) => String(n).padStart(2, "0");

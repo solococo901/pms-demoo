@@ -11,6 +11,13 @@ const fmtDate = (d: string) => {
   const [y, m, dd] = d.split("-");
   return `${dd}/${m}/${y}`;
 };
+// Ngay dia phuong cua 1 moc thoi gian (created_at luu gio UTC — cat truc
+// tiep se lech 1 ngay neu tao sau nua dem gio Viet Nam).
+const localDateOf = (iso: string) => {
+  const d = new Date(iso);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
 
 type HotelInfo = { name: string; address: string; phone: string; email: string };
 type ResInfo = { guest_name: string; check_in: string; check_out: string; channel_code?: string | null };
@@ -33,11 +40,15 @@ export default function InvoicePrintPage() {
       const invoice: Invoice = { id: row.id, reservationId: row.reservation_id, number: row.number, kind: row.kind ?? "invoice", status: row.status ?? "open", totalAmount: Number(row.total_amount ?? 0), paidAmount: Number(row.paid_amount ?? 0), lines: (row.lines ?? []) as Invoice["lines"], voidedInvoiceId: row.voided_invoice_id ?? undefined, createdAt: row.created_at ?? "" };
       setInv(invoice);
       const [h, r, rr] = await Promise.all([
-        supabase.from("hotels").select("name, address, phone, email").eq("id", row.hotel_id).single(),
+        supabase.from("hotels").select("name, address, profile").eq("id", row.hotel_id).single(),
         supabase.from("reservations").select("guest_name, check_in, check_out, channel_code").eq("id", row.reservation_id).single(),
         supabase.from("reservation_rooms").select("room_number").eq("reservation_id", row.reservation_id),
       ]);
-      if (h.data) setHotel(h.data as HotelInfo);
+      if (h.data) {
+        // SDT/email nam trong profile (khong phai cot cua bang hotels) — doc tu profile.
+        const p = (h.data.profile ?? {}) as Record<string, any>;
+        setHotel({ name: h.data.name ?? "", address: h.data.address ?? "", phone: p.phone ?? "", email: p.email ?? "" });
+      }
       if (r.data) setRes(r.data as ResInfo);
       setRooms((rr.data ?? []).map((x) => x.room_number));
       if (invoice.voidedInvoiceId) {
@@ -64,7 +75,7 @@ export default function InvoicePrintPage() {
       <div className="mt-4 flex items-start justify-between">
         <div>
           <div className="text-2xl font-bold">{inv.kind === "credit_note" ? "PHIẾU ĐIỀU CHỈNH" : "HOÁ ĐƠN"}</div>
-          <div className="mt-1 text-muted">Số {inv.number} · Ngày {inv.createdAt ? fmtDate(inv.createdAt.slice(0, 10)) : ""}</div>
+          <div className="mt-1 text-muted">Số {inv.number} · Ngày {inv.createdAt ? fmtDate(localDateOf(inv.createdAt)) : ""}</div>
           {inv.kind === "credit_note" && voidedNumber && (<div className="mt-1 text-muted">Điều chỉnh cho hoá đơn {voidedNumber}</div>)}
         </div>
         <span className="rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold">{inv.status === "paid" ? "Đã thanh toán" : inv.status === "voided" ? "Đã huỷ" : "Chưa thanh toán"}</span>

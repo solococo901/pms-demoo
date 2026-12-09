@@ -83,6 +83,8 @@ export default function BookingPage() {
   const [error, setError] = useState("");
 
   const [hotelName, setHotelName] = useState("");
+  // Trang thai mac dinh cho don moi: doc tu profile.defaultDirectStatus cua KS.
+  const [defaultStatus, setDefaultStatus] = useState<"confirmed" | "pending">("confirmed");
   const [coverPhoto, setCoverPhoto] = useState<{ url: string; caption?: string } | null>(null);
 
   const nights = Math.max(0, Math.round((toTime(checkOut) - toTime(checkIn)) / DAY_MS));
@@ -268,6 +270,8 @@ export default function BookingPage() {
       );
       if (hotelRes.data) {
         setHotelName(hotelRes.data.name ?? "");
+        const prof = (hotelRes.data.profile ?? {}) as { defaultDirectStatus?: string };
+        if (prof.defaultDirectStatus === "pending") setDefaultStatus("pending");
         const photos = (hotelRes.data.profile as { photos?: { url: string; caption?: string }[] } | null)?.photos ?? [];
         setCoverPhoto(photos[0] ?? null);
       }
@@ -313,6 +317,7 @@ export default function BookingPage() {
   async function confirm() {
     if (!guestName.trim()) return setError("Chưa nhập họ tên.");
     if (!guestPhone.trim()) return setError("Chưa nhập số điện thoại.");
+    if (guestEmail.trim() && !guestEmail.includes("@")) return setError("Email chưa đúng định dạng — cần có @.");
     if (!plan || !planType) return;
     setError("");
     setSaving(true);
@@ -452,6 +457,7 @@ export default function BookingPage() {
       account_id: ACCOUNT_ID,
       guest_name: guestName.trim(),
       guest_phone: guestPhone.trim(),
+      guest_email: guestEmail.trim() || null,
       channel_code: "website",
       payment_collector: "hotel_collect",
       room_type_id: plan.roomTypeId,
@@ -462,7 +468,7 @@ export default function BookingPage() {
       children: 0,
       total_amount: grandTotal,
       paid_amount: 0,
-      status: "confirmed",
+      status: defaultStatus,
       note: note || null,
       booked_at: todayStr,
     });
@@ -477,7 +483,7 @@ export default function BookingPage() {
       entityType: "reservation",
       entityId: bookingCode,
       summary: `Tạo đơn ${guestName.trim()} · ${dShort(checkIn)} → ${dShort(checkOut)}`,
-      details: { reservationId: bookingCode, guestName: guestName.trim(), checkIn, checkOut, roomNumbers: [], roomTypeId: plan.roomTypeId, ratePlanId: plan.id, totalAmount: grandTotal, status: "confirmed", channelCode: "website" },
+      details: { reservationId: bookingCode, guestName: guestName.trim(), checkIn, checkOut, roomNumbers: [], roomTypeId: plan.roomTypeId, ratePlanId: plan.id, totalAmount: grandTotal, status: defaultStatus, channelCode: "website" },
     });
     // The room is now taken in this page's own availability too.
     setReservationsDb((prev) => [
@@ -498,7 +504,7 @@ export default function BookingPage() {
         children: 0,
         totalAmount: grandTotal,
         paidAmount: 0,
-        status: "confirmed",
+        status: defaultStatus,
         createdAt: todayStr,
         note: note || undefined,
       },
@@ -634,7 +640,7 @@ export default function BookingPage() {
           {error && <p className="mt-3 text-sm text-[#e5484d]">{error}</p>}
           <div className="mt-5 flex gap-2">
             <button onClick={() => setStep(1)} className="cb-btn-ghost px-4 py-2.5 text-sm">← Quay lại</button>
-            <button onClick={() => { if (!guestName.trim() || !guestPhone.trim()) return setError("Nhập họ tên và số điện thoại trước khi tiếp tục."); setError(""); setStep(3); }} className="cb-btn-primary flex-1 py-2.5 text-sm">
+            <button onClick={() => { if (!guestName.trim() || !guestPhone.trim()) return setError("Nhập họ tên và số điện thoại trước khi tiếp tục."); if (guestEmail.trim() && !guestEmail.includes("@")) return setError("Email chưa đúng định dạng — cần có @."); setError(""); setStep(3); }} className="cb-btn-primary flex-1 py-2.5 text-sm">
               Tiếp tục thanh toán →
             </button>
           </div>

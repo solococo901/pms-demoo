@@ -1,7 +1,7 @@
 "use client";
 
-// NATEUI14 — app/[hotelId]/hotel-config/page.tsx (Cau hinh khach san)
-// Trang rieng 5 tab con: Cau hinh chung | Chinh sach thanh toan | Chinh sach huy | Phuong thuc thanh toan | Phuong thuc canh bao; luu ca profile de khong mat phan chua sua.
+// NATEUI14 — app/[hotelId]/hotel-config/page.tsx (Cau hinh van hanh)
+// Trang rieng 4 tab con: Cau hinh chung | Chinh sach thanh toan | Phuong thuc thanh toan | Phuong thuc canh bao; luu ca profile de khong mat phan chua sua.
 // Doi sang token toi gian 2026-11-21.
 
 import { useEffect, useRef, useState } from "react";
@@ -158,7 +158,7 @@ function PolicySection({
   );
 }
 
-type SubTab = "general" | "pay" | "cancel" | "methods" | "alerts";
+type SubTab = "general" | "pay" | "methods" | "alerts";
 
 export default function HotelConfigPage() {
   const params = useParams();
@@ -174,14 +174,17 @@ export default function HotelConfigPage() {
   const [photos, setPhotos] = useState<HotelPhoto[]>([]);
   const [nearby, setNearby] = useState<NearbyPlace[]>([]);
   const [payPolicies, setPayPolicies] = useState<NamedPolicy[]>([]);
-  const [cancelPolicies, setCancelPolicies] = useState<NamedPolicy[]>([]);
   const [methods, setMethods] = useState<PaymentMethods>(DEFAULT_METHODS);
+  // Tien te that cua khach san (cot hotels.currency) — thay cho config.currency chet.
+  const [currency, setCurrency] = useState("VND");
   const [alerts, setAlerts] = useState<HotelAlerts>(DEFAULT_ALERTS);
   const [roomCount, setRoomCount] = useState(0);
   const [savedMsg, setSavedMsg] = useState("");
   const [loading, setLoading] = useState(true);
   const [dbError, setDbError] = useState("");
   const loadedRef = useRef(false);
+  // Profile goc da nap — de khi luu thi gop, khong xoa key la (vd 6 key moi cua trang /property).
+  const [loadedProfile, setLoadedProfile] = useState<Record<string, any> | null>(null);
   const [sub, setSub] = useState<SubTab>("general");
 
   // ----- LOAD this hotel's row + room count from Supabase -----
@@ -198,6 +201,7 @@ export default function HotelConfigPage() {
       }
       loadedRef.current = true;
       const profile = (row.profile ?? {}) as Record<string, any>;
+      setLoadedProfile(profile);
       setHotel({
         id: row.id, code: row.code ?? undefined, name: row.name,
         nameEn: profile.nameEn, address: row.address ?? "", country: profile.country,
@@ -213,11 +217,11 @@ export default function HotelConfigPage() {
         descriptionVi: profile.descriptionVi, descriptionEn: profile.descriptionEn,
       });
       if (profile.config) setConfig(profile.config as HotelConfig);
+      setCurrency((row.currency as string) || "VND");
       setAmenities(profile.amenities ?? []);
       setPhotos(profile.photos ?? []);
       setNearby(profile.nearby ?? []);
       setPayPolicies(profile.paymentPolicies ?? []);
-      setCancelPolicies(profile.cancellationPolicies ?? []);
       if (profile.paymentMethods) setMethods(profile.paymentMethods as PaymentMethods);
       if (profile.alerts) setAlerts(profile.alerts as HotelAlerts);
       setRoomCount((roomsRes.data ?? []).length);
@@ -225,22 +229,24 @@ export default function HotelConfigPage() {
     })();
   }, [id]);
 
-  // ----- SAVE: one update of the hotels row (whole profile, so nothing is lost) -----
+  // ----- SAVE: gop voi profile goc da nap roi moi ghi (khong xoa key la) -----
   const save = async () => {
     if (!loadedRef.current) return;
     const profile = {
+      ...(loadedProfile ?? {}),
       nameEn: hotel.nameEn, country: hotel.country, ward: hotel.ward, area: hotel.area,
       phone: hotel.phone, email: hotel.email, businessType: hotel.businessType,
       websiteUrl: hotel.websiteUrl, bookingEngineUrl: hotel.bookingEngineUrl, logoUrl: hotel.logoUrl,
       descriptionVi: hotel.descriptionVi, descriptionEn: hotel.descriptionEn, mapZoom: hotel.mapZoom,
       config, amenities, photos, nearby,
-      paymentPolicies: payPolicies, cancellationPolicies: cancelPolicies,
+      paymentPolicies: payPolicies,
       paymentMethods: methods, alerts,
     };
     const { error } = await supabase.from("hotels").update({
       name: hotel.name, address: hotel.address || null, city: hotel.city || null,
       star_rating: hotel.starRating ?? null,
       timezone: hotel.timezone || null,
+      currency: currency || "VND",
       check_in_time: hotel.checkInTime, check_out_time: hotel.checkOutTime,
       latitude: hotel.latitude ?? null, longitude: hotel.longitude ?? null,
       profile,
@@ -276,7 +282,6 @@ export default function HotelConfigPage() {
         <div className="flex flex-wrap gap-1.5">
           <button className={subBtn(sub === "general")} onClick={() => setSub("general")}>Cấu hình chung</button>
           <button className={subBtn(sub === "pay")} onClick={() => setSub("pay")}>Chính sách thanh toán</button>
-          <button className={subBtn(sub === "cancel")} onClick={() => setSub("cancel")}>Chính sách huỷ đặt phòng</button>
           <button className={subBtn(sub === "methods")} onClick={() => setSub("methods")}>Phương thức thanh toán</button>
           <button className={subBtn(sub === "alerts")} onClick={() => setSub("alerts")}>Phương thức cảnh báo</button>
         </div>
@@ -394,7 +399,7 @@ export default function HotelConfigPage() {
             <GroupTitle>Đơn vị tiền tệ & mức thuế / phí</GroupTitle>
             <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <Field label="Đơn vị tiền tệ">
-                <select className={inputCls} value={config.currency} onChange={(e) => setConfig({ ...config, currency: e.target.value })}>
+                <select className={inputCls} value={currency} onChange={(e) => setCurrency(e.target.value)}>
                   {["VND", "USD", "EUR", "GBP", "JPY", "KRW", "SGD", "THB", "AUD", "CAD", "CNY", "HKD"].map((c) => (
                     <option key={c} value={c}>{c}</option>
                   ))}
@@ -431,6 +436,31 @@ export default function HotelConfigPage() {
 
             <GroupTitle>Thông tin khác</GroupTitle>
             <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <Field label="Múi giờ khách sạn">
+                <select className={inputCls} value={hotel.timezone ?? "Asia/Ho_Chi_Minh"} onChange={(e) => setHotel({ ...hotel, timezone: e.target.value })}>
+                  {[
+                    ["Asia/Ho_Chi_Minh", "Việt Nam (UTC+7)"],
+                    ["Asia/Bangkok", "Bangkok (UTC+7)"],
+                    ["Asia/Singapore", "Singapore (UTC+8)"],
+                    ["Asia/Jakarta", "Jakarta (UTC+7)"],
+                    ["Asia/Kuala_Lumpur", "Kuala Lumpur (UTC+8)"],
+                    ["Asia/Manila", "Manila (UTC+8)"],
+                    ["Asia/Tokyo", "Tokyo (UTC+9)"],
+                    ["Asia/Seoul", "Seoul (UTC+9)"],
+                    ["Asia/Shanghai", "Thượng Hải (UTC+8)"],
+                    ["Asia/Hong_Kong", "Hồng Kông (UTC+8)"],
+                    ["Asia/Dubai", "Dubai (UTC+4)"],
+                    ["Europe/London", "London (UTC+0)"],
+                    ["Europe/Paris", "Paris (UTC+1)"],
+                    ["America/New_York", "New York (UTC-5)"],
+                    ["America/Los_Angeles", "Los Angeles (UTC-8)"],
+                    ["Australia/Sydney", "Sydney (UTC+11)"],
+                    ["UTC", "UTC"],
+                  ].map(([v, l]) => (
+                    <option key={v} value={v}>{l}</option>
+                  ))}
+                </select>
+              </Field>
               <Field label="Giờ nhận phòng">
                 <input type="time" className={inputCls} value={hotel.checkInTime} onChange={(e) => setHotel({ ...hotel, checkInTime: e.target.value })} />
               </Field>
@@ -462,12 +492,6 @@ export default function HotelConfigPage() {
                 <input type="number" step="0.1" className={inputCls} value={config.distanceCenterKm || ""} onChange={(e) => setConfig({ ...config, distanceCenterKm: Number(e.target.value) || 0 })} />
               </Field>
             </div>
-            <div className="mt-3">
-              <Field label="Quy định của khách sạn">
-                <textarea className={inputCls} rows={2} value={config.regulations} onChange={(e) => setConfig({ ...config, regulations: e.target.value })} />
-              </Field>
-            </div>
-
             <SaveRow msg={savedMsg} onSave={save} />
           </div>
         )}
@@ -476,14 +500,6 @@ export default function HotelConfigPage() {
         {sub === "pay" && (
           <div className="mt-5">
             <PolicySection items={payPolicies} setItems={setPayPolicies} />
-            <SaveRow msg={savedMsg} onSave={save} />
-          </div>
-        )}
-
-        {/* ----- cancellation policies ----- */}
-        {sub === "cancel" && (
-          <div className="mt-5">
-            <PolicySection items={cancelPolicies} setItems={setCancelPolicies} />
             <SaveRow msg={savedMsg} onSave={save} />
           </div>
         )}

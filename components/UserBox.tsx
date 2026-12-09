@@ -12,15 +12,17 @@
 // ============================================================
 
 import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { HOTEL_STORAGE_KEY } from "@/lib/current-hotel";
+import { useToast } from "@/components/Toast";
 
 export default function UserBox() {
-  const router = useRouter();
+  const { showToast } = useToast();
   const [name, setName] = useState("...");
   const [sub, setSub] = useState("");
   const [email, setEmail] = useState("");
   const [open, setOpen] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -42,9 +44,15 @@ export default function UserBox() {
     })();
   }, []);
 
+  // Dang xuat: bao loi ro thay vi im lang, ve trang dang nhap bang
+  // cach nap lai toan bo trang (giong nut Thoat o trang Khach san).
   async function signOut() {
-    await supabase.auth.signOut();
-    router.replace("/login");
+    if (signingOut) return;
+    setSigningOut(true);
+    const { error } = await supabase.auth.signOut();
+    if (error) { showToast("Đăng xuất không thành công: " + error.message, "error"); setSigningOut(false); setOpen(false); return; }
+    window.sessionStorage.removeItem(HOTEL_STORAGE_KEY);
+    window.location.href = "/login";
   }
 
   return (
@@ -71,8 +79,8 @@ export default function UserBox() {
             <div className="truncate text-sm font-semibold text-[var(--cb-text)]">{name}</div>
             <div className="truncate text-xs text-[var(--cb-muted)]">{email}</div>
             <div className="mt-1 text-xs text-[var(--cb-muted)]">{sub}</div>
-            <button onClick={signOut} className="cb-btn-ghost mt-3 w-full px-3 py-2 text-sm">
-              Đăng xuất
+            <button onClick={signOut} disabled={signingOut} className="cb-btn-ghost mt-3 w-full px-3 py-2 text-sm disabled:opacity-50">
+              {signingOut ? "Đang đăng xuất…" : "Đăng xuất"}
             </button>
           </div>
         </>

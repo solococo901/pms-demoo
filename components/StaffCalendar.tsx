@@ -220,6 +220,10 @@ export default function StaffCalendar() {
     setStartDate(addDays(s, -2));
     setBfFrom(s);
     setBfTo(s);
+    // Form giu phong cung lay ngay that (truoc day chi form chan duoc sua,
+    // form giu van lay ngay mau 21/10).
+    setHfFrom(s);
+    setHfTo(s);
   }, []);
 
   // ---------- load everything from Supabase ----------
@@ -386,10 +390,15 @@ export default function StaffCalendar() {
         id: r.id, roomTypeId: r.room_type_id, from: r.from_date, to: r.to_date, price: Number(r.price),
       }));
       setBasePeriods(baseList);
+      // Goi dai dien de hien gia o dau lich: uu tien Website truoc,
+      // roi Le tan, roi moi goi ke khac — truoc day lay goi dau tien
+      // theo ten nen roi vao goi OTA (vd Agoda +16% ra 638.000₫) trong
+      // khi wizard mac dinh hien gia Website (+5% ra 578.000₫).
+      const rank = (c: string) => c === "website" ? 0 : c === "frontdesk" ? 1 : 2;
       const chosen = new Map<string, RatePlan>();
       for (const p of [...planObjs].sort((a, b) => a.name.localeCompare(b.name))) {
         const cur = chosen.get(p.roomTypeId);
-        if (!cur || (p.channelCode === "frontdesk" && cur.channelCode !== "frontdesk"))
+        if (!cur || rank(p.channelCode) < rank(cur.channelCode))
           chosen.set(p.roomTypeId, p);
       }
       if (chosen.size > 0) {
@@ -458,8 +467,8 @@ export default function StaffCalendar() {
   function openNewBlock() {
     setEditingBlock(null);
     setBfRoom("");
-    setBfFrom(TODAY);
-    setBfTo(TODAY);
+    setBfFrom(todayStr);
+    setBfTo(todayStr);
     setBfKind("out_of_order");
     setBfReason("");
     setShowBlockForm(true);
@@ -468,8 +477,8 @@ export default function StaffCalendar() {
   // Mo form giu phong o che do tao moi.
   function openNewHold() {
     setHfRoom("");
-    setHfFrom(TODAY);
-    setHfTo(TODAY);
+    setHfFrom(todayStr);
+    setHfTo(todayStr);
     setHfGuest("");
     setHfPhone("");
     setHfReason("");
@@ -479,7 +488,8 @@ export default function StaffCalendar() {
 
   // Luu giu phong tam: kiem tra trung phong / phong hong / giu khac truoc khi luu.
   async function saveHold() {
-    if (!hfRoom || !hfFrom || !hfTo) return;
+    if (!hfRoom) { showToast("Chưa chọn phòng — chọn phòng cần giữ trước khi lưu.", "error"); return; }
+    if (!hfFrom || !hfTo) { showToast("Chưa chọn ngày giữ phòng.", "error"); return; }
     const check = validateHold(availData, hfRoom, hfFrom, hfTo);
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
     const dShort = (d: string) => d.split("-").reverse().join("/");
@@ -562,7 +572,8 @@ export default function StaffCalendar() {
 
   // Luu lan chan: tao moi, hoac cap nhat lan dang sua.
   async function saveBlock() {
-    if (!bfRoom || !bfFrom || !bfTo || bfTo < bfFrom) return;
+    if (!bfRoom) { showToast("Chưa chọn phòng — chọn phòng cần chặn trước khi lưu.", "error"); return; }
+    if (!bfFrom || !bfTo || bfTo < bfFrom) { showToast("Chưa chọn đúng ngày chặn phòng — ngày kết thúc phải sau ngày bắt đầu.", "error"); return; }
     // Khong chan duoc phong dang co khach o trong khoang nay,
     // va khong chan trung len lan chan da co cua phong.
     // Khi sua, loai chinh lan dang sua ra khoi danh sach kiem tra
@@ -1063,8 +1074,13 @@ export default function StaffCalendar() {
     // Huy don thi dong popup + thanh booking bien khoi lich ngay
     if (status === "cancelled") closePopup();
     queueChannexDates(stayDates(r.checkIn, r.checkOut));
-    // Tra phong xong: phong dang Sach tu chuyen Chua don (helper khong bao gio lam hong viec tra phong).
-    if (status === "checked_out") void markRoomsDirtyAfterCheckout(HOTEL_ID, r.roomNumbers);
+    // Tra phong xong: phong dang Sach tu chuyen Chua don. Doi ket qua va
+    // bao ngay neu khong chuyen duoc (truoc day loi bi nuot lang).
+    if (status === "checked_out") {
+      const hk = await markRoomsDirtyAfterCheckout(HOTEL_ID, r.roomNumbers);
+      if (hk.error) showToast(`Đã trả phòng nhưng chưa chuyển phòng ${r.roomNumbers.join(", ")} sang Chưa dọn: ${hk.error} — chạy file SQL 22 trong Supabase rồi đổi tay ở trang Buồng phòng.`, "error");
+      else if (r.roomNumbers.length > 0 && hk.flipped === 0 && r.roomNumbers.some((n) => rooms.find((rm) => rm.number === n)?.housekeepingStatus === "clean")) showToast(`Đã trả phòng nhưng phòng ${r.roomNumbers.join(", ")} vẫn đang Sạch — kiểm tra lại ở trang Buồng phòng.`, "error");
+    }
     return true;
   }
 

@@ -8,6 +8,7 @@
 // thay cho cac the xep chong; doi tab khong mat thay doi chua luu.
 // BASERATE7: tab cach nhau 10px, nhieu loai phong thi keo ngang duoc.
 // BASERATE8: the loai phong co hieu ung mo dan + truot nhe khi doi tab.
+// GENDET2: them "Khoảng giá an toàn" theo tung loai phong (min/max_price).
 
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "@/lib/supabase";
@@ -21,7 +22,7 @@ import { DatePicker } from "@/components/DatePicker";
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
-type RoomType = { id: string; name: string; code?: string | null };
+type RoomType = { id: string; name: string; code?: string | null; minPrice?: number; maxPrice?: number };
 type Period = { id: string; roomTypeId: string; from: string; to: string; price: number };
 
 const p2 = (n: number) => String(n).padStart(2, "0");
@@ -67,6 +68,9 @@ export default function BaseRatePage() {
   const { showToast } = useToast();
   const [err, setErr] = useState("");
   const [plans, setPlans] = useState<RatePlan[]>([]);
+  // Khoang gia an toan theo tung loai phong (room_types.min_price/max_price).
+  const [guards, setGuards] = useState<Record<string, { min?: number; max?: number }>>({});
+  const [savedGuards, setSavedGuards] = useState<Record<string, { min?: number; max?: number }>>({});
   // Tick de khi luu gia goc thi xoa luon gia sua tay trong khoang vua doi,
   // de gia moi ap dung cho ca cac ngay da sua tay (mac dinh: giu nguyen gia sua tay).
   const [clearOverrides, setClearOverrides] = useState(false);
@@ -84,8 +88,8 @@ export default function BaseRatePage() {
   const [tabType, setTabType] = useState("");
 
   const dirty = useMemo(
-    () => JSON.stringify(periods) !== JSON.stringify(saved) || deletedIds.length > 0,
-    [periods, saved, deletedIds]
+    () => JSON.stringify(periods) !== JSON.stringify(saved) || JSON.stringify(guards) !== JSON.stringify(savedGuards) || deletedIds.length > 0,
+    [periods, saved, guards, savedGuards, deletedIds]
   );
 
   useEffect(() => {
@@ -97,14 +101,19 @@ export default function BaseRatePage() {
     if (!silent) setLoading(true);
     setErr("");
     const [tRes, pRes, plRes] = await Promise.all([
-      supabase.from("room_types").select("id, name, code").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID).order("name"),
+      supabase.from("room_types").select("id, name, code, min_price, max_price").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID).order("name"),
       supabase.from("base_rate_periods").select("id, room_type_id, from_date, to_date, price").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID).order("from_date").order("room_type_id").order("to_date"),
       supabase.from("rate_plans").select("id, channel_code, room_type_id, name, cancellation_policy, public_name, meal_plan, base_occupancy, extra_adult_fee, extra_child_fee, derived_from_id, formula_id").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID),
     ]);
     if (tRes.error) { setErr("Không tải được loại phòng: " + tRes.error.message); if (!silent) setLoading(false); return; }
     if (pRes.error) { setErr("Không tải được giai đoạn giá gốc: " + pRes.error.message); if (!silent) setLoading(false); return; }
     if (plRes.error) { setErr("Không tải được gói giá: " + plRes.error.message); if (!silent) setLoading(false); return; }
-    setTypes((tRes.data ?? []) as RoomType[]);
+    const typeRows = ((tRes.data ?? []) as { id: string; name: string; code: string | null; min_price: number | null; max_price: number | null }[]);
+    setTypes(typeRows.map((r) => ({ id: r.id, name: r.name, code: r.code, minPrice: r.min_price ?? undefined, maxPrice: r.max_price ?? undefined })));
+    const freshGuards: Record<string, { min?: number; max?: number }> = {};
+    for (const r of typeRows) freshGuards[r.id] = { min: r.min_price ?? undefined, max: r.max_price ?? undefined };
+    setGuards(freshGuards);
+    setSavedGuards(freshGuards);
     const list = ((pRes.data ?? []) as { id: string; room_type_id: string; from_date: string; to_date: string; price: number }[]).map((r) => ({
       id: r.id, roomTypeId: r.room_type_id, from: r.from_date, to: r.to_date, price: Number(r.price),
     }));
@@ -175,6 +184,13 @@ export default function BaseRatePage() {
     setEditId(null);
     setEditPrice("");
     setErr("");
+  }
+
+  // Khoang gia an toan: nhap gia dung chung cach nhap gia goc (dau "." sau 3 chu so la phan cach nghin).
+  function setGuard(typeId: string, key: "min" | "max", raw: string) {
+    const v = raw === "" ? undefined : Number(raw);
+    if (v !== undefined && (!Number.isFinite(v) || v < 0)) return;
+    setGuards((prev) => ({ ...prev, [typeId]: { ...prev[typeId], [key]: v } }));
   }
 
   function removePeriod(id: string) {
@@ -282,6 +298,16 @@ export default function BaseRatePage() {
     if ((!dirty && !clearOverrides) || saving) return;
     setSaving(true);
     setErr("");
+    // Khoang gia an toan: san khong duoc cao hon tran — chan truoc khi luu bat cu thu gi.
+    const changedGuardIds = Object.keys(guards).filter((tid) => JSON.stringify(guards[tid]) !== JSON.stringify(savedGuards[tid]));
+    for (const tid of changedGuardIds) {
+      const g = guards[tid];
+      if (g.min !== undefined && g.max !== undefined && g.min > g.max) {
+        setErr(`Giá sàn (${fmt(g.min)}₫) đang cao hơn giá trần (${fmt(g.max)}₫) ở loại "${types.find((t) => t.id === tid)?.name ?? tid}" — sửa lại trước khi bấm Xác nhận.`);
+        setSaving(false);
+        return;
+      }
+    }
     const news = periods.filter((p) => p.id.startsWith("tmp-"));
     const deletedPeriods = saved.filter((p) => deletedIds.includes(p.id));
     // Giai doan da luu nhung bi sua (doi ngay/gia) — doi chieu voi ban da luu.
@@ -300,6 +326,14 @@ export default function BaseRatePage() {
       for (const p of edited) {
         const { error } = await supabase.from("base_rate_periods").update({ from_date: p.from, to_date: p.to, price: p.price }).eq("id", p.id).eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID);
         if (error) { setErr(`Không lưu được giai đoạn đã sửa (${fmtDate(p.from)} – ${fmtDate(p.to)}): ` + error.message); setSaving(false); return; }
+      }
+    }
+    // Luu khoang gia an toan cua cac loai phong vua doi (chi luu loai doi).
+    if (changedGuardIds.length > 0) {
+      for (const tid of changedGuardIds) {
+        const g = guards[tid];
+        const { error } = await supabase.from("room_types").update({ min_price: g.min ?? null, max_price: g.max ?? null }).eq("id", tid).eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID);
+        if (error) { setErr(`Không lưu được khoảng giá an toàn: ${error.message}`); setSaving(false); return; }
       }
     }
     // Tick "Ap dung cho ca cac ngay da sua tay": xoa gia sua tay trong cac
@@ -324,6 +358,7 @@ export default function BaseRatePage() {
     if (news.length > 0) parts.push(`${news.length} giai đoạn mới`);
     if (edited.length > 0) parts.push(`${edited.length} giai đoạn đã sửa`);
     if (deletedIds.length > 0) parts.push(`${deletedIds.length} giai đoạn đã xoá`);
+    if (changedGuardIds.length > 0) parts.push(`khoảng giá an toàn cho ${changedGuardIds.length} loại phòng`);
     let toast = parts.length > 0
       ? `Đã lưu thay đổi giá gốc (${parts.join(", ")}). Lịch giá và giá kênh OTA sẽ tự cập nhật.`
       : "Đã áp dụng giá gốc hiện tại. Lịch giá và giá kênh OTA sẽ tự cập nhật.";
@@ -345,6 +380,7 @@ export default function BaseRatePage() {
   const activeToday = activeType ? priceOn(periods, activeType.id, viewDate) : 0;
   const activePeriod = activeList.find((p) => p.from <= viewDate && viewDate <= p.to);
   const activeEditing = editId ? activeList.find((p) => p.id === editId) ?? null : null;
+  const guard = activeType ? (guards[activeType.id] ?? {}) : {};
 
   if (loading) {
     return (
@@ -465,6 +501,43 @@ export default function BaseRatePage() {
                   ))}
                 </tbody>
               </table>
+              {/* Khoang gia an toan cua loai phong nay */}
+              <div className="border-t border-[var(--nui-bg)] px-4 py-3">
+                <div className="text-sm font-bold text-ink">Khoảng giá an toàn</div>
+                <p className="mt-1 text-xs text-[var(--cb-muted)]">
+                  Rào chắn: giá ở các gói giá theo kênh không được thấp hơn giá sàn hoặc cao hơn giá trần — chống gõ nhầm giá 0₫ hoặc thừa một số 0. Để trống 1 ô nghĩa là không giới hạn phía đó.
+                </p>
+                <div className="mt-2 flex flex-wrap items-center gap-3 text-sm text-ink">
+                  <label className="flex items-center gap-2 font-medium">
+                    Giá sàn
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={guard.min === undefined ? "" : fmt(guard.min)}
+                      onChange={(e) => setGuard(activeType.id, "min", parsePriceInput(e.target.value))}
+                      placeholder="Không giới hạn"
+                      className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
+                    />
+                    <span className="text-[var(--cb-muted)]">VND</span>
+                  </label>
+                  <label className="flex items-center gap-2 font-medium">
+                    Giá trần
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={guard.max === undefined ? "" : fmt(guard.max)}
+                      onChange={(e) => setGuard(activeType.id, "max", parsePriceInput(e.target.value))}
+                      placeholder="Không giới hạn"
+                      className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
+                    />
+                    <span className="text-[var(--cb-muted)]">VND</span>
+                  </label>
+                </div>
+                {guard.min !== undefined && guard.max !== undefined && guard.min > guard.max && (
+                  <p className="mt-1.5 text-xs font-medium text-danger">Giá sàn đang cao hơn giá trần — sửa lại trước khi bấm Xác nhận.</p>
+                )}
+                <p className="mt-1.5 text-xs text-[var(--cb-muted)]">Đổi xong bấm Xác nhận ở trên để lưu vào cơ sở dữ liệu.</p>
+              </div>
               {activeEditing ? (
                 <div className="flex flex-wrap items-center gap-2 border-t border-[var(--nui-bg)] bg-primary-soft/50 px-4 py-3 text-sm text-ink">
                   <span className="font-semibold">Sửa giai đoạn</span>

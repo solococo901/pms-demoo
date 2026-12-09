@@ -6,7 +6,6 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { HOTEL_STORAGE_KEY } from "@/lib/current-hotel";
 import { useCurrentRole } from "@/lib/current-role";
@@ -24,12 +23,13 @@ type HotelRow = {
 export default function HotelsPage() {
   const role = useCurrentRole();
   const { showToast } = useToast();
-  const router = useRouter();
   const [hotels, setHotels] = useState<HotelRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [dbError, setDbError] = useState("");
   const [query, setQuery] = useState("");
   const [showForm, setShowForm] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [enteringId, setEnteringId] = useState<string | null>(null);
   const [form, setForm] = useState({ name: "", code: "", address: "", phone: "", email: "" });
 
   useEffect(() => {
@@ -57,15 +57,27 @@ export default function HotelsPage() {
   }, []);
 
   // Dang xuat tu trang dung doc lap (trang nay khong co khung app nen khong co nut Thoat cua sidebar).
+  // Nap lai toan bo trang thay vi chuyen noi bo — tranh truong hop bam
+  // Thoat ma router doi trang khong xong, nhin nhu nut chet.
   async function signOut() {
-    await supabase.auth.signOut();
-    router.replace("/login");
+    if (signingOut) return;
+    setSigningOut(true);
+    const { error } = await supabase.auth.signOut();
+    if (error) { showToast("Đăng xuất không thành công: " + error.message, "error"); setSigningOut(false); return; }
+    // Xoa luon khach san dang chon theo tab — dang nhap lai se chon lai tu dau.
+    window.sessionStorage.removeItem(HOTEL_STORAGE_KEY);
+    window.location.href = "/login";
   }
   // Vao lam viec o khach san nay: luu lua chon roi nap lai toan bo app de moi trang deu nhan khach san moi.
   // Luu theo tab (sessionStorage): moi tab giu khach san rieng, mo song song nhieu khach san duoc.
-  function enterHotel(id: string) {
+  function enterHotel(id: string, name: string) {
+    if (enteringId) return;
+    setEnteringId(id);
+    showToast(`Đang mở dashboard của ${name}…`, "success");
     window.sessionStorage.setItem(HOTEL_STORAGE_KEY, id);
     window.location.href = `/${id}/dashboard`;
+    // Neu sau 5 giay van con o day la dieu huong that bai — mo lai nut de bam lai.
+    window.setTimeout(() => setEnteringId(null), 5000);
   }
 
   async function addHotel() {
@@ -120,9 +132,10 @@ export default function HotelsPage() {
         </div>
         <button
           onClick={signOut}
-          className="rounded-lg px-3 py-1.5 text-sm font-medium text-muted hover:bg-surface hover:text-danger"
+          disabled={signingOut}
+          className="rounded-lg px-3 py-1.5 text-sm font-medium text-muted hover:bg-surface hover:text-danger disabled:opacity-50"
         >
-          Thoát
+          {signingOut ? "Đang thoát…" : "Thoát"}
         </button>
       </div>
 
@@ -234,10 +247,11 @@ export default function HotelsPage() {
                 </td>
                 <td className="px-4 py-3 text-right">
                   <button
-                    onClick={() => enterHotel(h.id)}
-                    className="font-semibold text-primary hover:underline"
+                    onClick={() => enterHotel(h.id, h.name)}
+                    disabled={enteringId === h.id}
+                    className="font-semibold text-primary hover:underline disabled:opacity-50"
                   >
-                    Truy cập ↗
+                    {enteringId === h.id ? "Đang vào…" : "Truy cập ↗"}
                   </button>
                   {role === "admin" && (
                     <Link

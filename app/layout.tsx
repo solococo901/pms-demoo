@@ -78,19 +78,16 @@ import { useCurrentRole } from "@/lib/current-role";
 // Left menu items. To add/remove a menu item, edit only this list.
 // adminOnly = chi quan tri vien thay (nhan vien bi an + chan duong dan).
 // group = tieu de nhom hien tren menu; thu tu nhom theo MENU_GROUPS.
-// THU TU MENU = flow thiet lap khach san moi (MENU1, 2026-11-10):
-// nhom "Thiet lap khach san" (7 buoc danh so, chi admin) len dau —
-// vao khach san moi thi di tu buoc 1 xuong buoc 7 la xong phan dung;
-// roi moi den Van hanh (dung hang ngay) va Quan li. Tao khach san
-// thi lam o trang Danh sach (nut "+ Them khach san"), khong nam
-// trong menu nay.
+// Nhom "Thiet lap khach san" (chi admin) len dau — trang /property
+// gop thong tin + anh, con lai la loai phong / kenh ban / lich gia /
+// cau hinh van hanh. Tao khach san thi lam o trang Danh sach
+// (nut "+ Them khach san"), khong nam trong menu nay.
 const MENU = [
-  { label: "1. Thông tin chung", href: "/hotel-info", icon: "hotel", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "2. Thư viện ảnh", href: "/hotel-photos", icon: "image", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "3. Cấu hình khách sạn", href: "/hotel-config", icon: "tune", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "4. Thông tin loại phòng", href: "/room-types", icon: "bed", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "5. Kênh bán", href: "/channels", icon: "channels", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "6. Lịch giá", href: "/rates", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Thông tin khách sạn", href: "/property", icon: "hotel", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Cấu hình vận hành", href: "/hotel-config", icon: "tune", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Accommodations", href: "/room-types", icon: "bed", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Kênh bán", href: "/channels", icon: "channels", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Lịch giá", href: "/rates", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "Giá gốc (Base Rate)", href: "/rates/base", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "Giá kênh bán", href: "/rates/ota", icon: "channels", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "7. Chặn phòng & Đóng bán", href: "/inventory", icon: "archive", group: "Thiết lập khách sạn", adminOnly: true },
@@ -100,6 +97,7 @@ const MENU = [
   { label: "Buồng phòng", href: "/housekeeping", icon: "housekeeping", group: "Vận hành" },
   { label: "Khách hàng", href: "/guests", icon: "user", group: "Vận hành" },
   { label: "Sổ phải thu", href: "/receivables", icon: "wallet", group: "Vận hành" },
+  { label: "Kiểm đêm", href: "/night-audit", icon: "moon", group: "Vận hành" },
   { label: "Báo cáo", href: "/reports", icon: "reports", group: "Quản lí", adminOnly: true },
   { label: "Nhật ký thao tác", href: "/audit", icon: "reservations", group: "Quản lí", adminOnly: true },
   { label: "Cài đặt", href: "/settings", icon: "settings", group: "Quản lí", adminOnly: true },
@@ -127,6 +125,7 @@ const ICONS: Record<string, string> = {
   user: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
   housekeeping: "M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z",
   wallet: "M21 12V7H5a2 2 0 0 1 0-4h14v4M3 5v14a2 2 0 0 0 2 2h16v-5M18 12a2 2 0 0 0 0 4h4v-4z",
+  moon: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z",
 };
 function MenuIcon({ name }: { name: string }) {
   return (
@@ -426,7 +425,7 @@ function Shell({ children }: { children: ReactNode }) {
   const blockedForStaff =
     role === "staff" &&
     (wsSub
-      ? ["rates", "channels", "reports", "settings", "hotel-info", "hotel-config", "hotel-photos", "room-types", "rate-plans", "inventory"].includes(wsSub)
+      ? ["rates", "channels", "reports", "settings", "property", "hotel-config", "room-types", "rate-plans", "inventory"].includes(wsSub)
       : ADMIN_ROUTES.some((r) => (pathname ?? "").startsWith(r)));
 
   // Dropdown menu: moi nhom tu dong/mo doc lap — an tieu de thi mo,
@@ -441,10 +440,18 @@ function Shell({ children }: { children: ReactNode }) {
       return next;
     });
 
-  // Menu day (push): nut ☰ mo/dong, nut X dong, bam 1 muc menu thi
-  // chuyen trang + dong menu. Menu la 1 cot flex nam canh cot noi
-  // dung — mo ra thi noi dung dich sang phai, dong thi dich ve.
+  // Menu day (push): nut ☰ mo/dong, nut X dong. Menu MO SUOT khi
+  // chuyen trang (kieu Cloudbeds) — truoc day bam 1 muc la dong menu
+  // nen sang trang moi menu lai an di, phai mo lai moi lan, bam vao
+  // luc menu dang dong thi nhu bam vao khoang trong.
   const [menuOpen, setMenuOpen] = useState(false);
+
+  // Chuyen trang thi dong het lop phu (tim kiem / chuong) — tranh lop
+  // trong suot con sot lai an mat luot bam o trang moi.
+  useEffect(() => {
+    setSearchOpen(false);
+    setBellOpen(false);
+  }, [pathname]);
 
   // The login page stands alone — no shell, no gate.
   if (pathname === "/login") {
@@ -475,13 +482,12 @@ function Shell({ children }: { children: ReactNode }) {
       <div className="flex min-h-screen bg-[var(--nui-bg)]">
         {/* ============ ASIDE (push: mo thi day noi dung sang phai) ============ */}
         <aside
-          className={`sticky top-0 flex h-screen shrink-0 flex-col overflow-hidden border-r border-line bg-surface transition-all duration-300 ease-in-out ${menuOpen ? "w-72" : "w-0 border-r-0"}`}
+          className={`sticky top-0 flex h-screen shrink-0 flex-col overflow-hidden border-r border-line bg-surface transition-all duration-300 ease-in-out ${menuOpen ? "w-72" : "w-0 border-r-0 pointer-events-none"}`}
         >
           <div className="flex min-h-0 w-72 shrink-0 flex-1 flex-col">
             <div className="flex items-center justify-between border-b border-line px-5 py-2.5">
               <Link
                 href="/hotels"
-                onClick={() => setMenuOpen(false)}
                 title="Về danh sách khách sạn"
                 className="flex items-center gap-2.5"
               >
@@ -529,7 +535,6 @@ function Shell({ children }: { children: ReactNode }) {
                           <Link
                             key={item.href}
                             href={item.href}
-                            onClick={() => setMenuOpen(false)}
                             aria-current={active ? "page" : undefined}
                             className={
                               active

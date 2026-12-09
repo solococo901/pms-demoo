@@ -64,6 +64,13 @@ export type RoomType = {
   bedOptions?: string[]; // bed setups the guest can choose
   photos?: HotelPhoto[]; // first photo = the type's cover photo
   amenities?: string[]; // keys from ROOM_AMENITY_GROUPS
+  // --- Accommodations kieu Cloudbeds (ACCOM1) ---
+  label?: string; // ten chuan (dropdown) — vd "Deluxe Studio"
+  adultsIncluded?: number; // nguoi lon da gom trong gia goc (chi luu, khong tinh phi them)
+  childrenIncluded?: number; // tre em da gom trong gia goc (chi luu)
+  tags?: string[]; // nhan noi bo cua loai phong (khong hien cho khach)
+  areas?: { sleeping: { bedType: string; qty: number }[]; bathrooms: { kind: string; privacy: string; location: string }[] };
+  sortOrder?: number; // thu tu keo-tha o bang Types
 };
 
 export const ROOM_TYPES: RoomType[] = [
@@ -147,10 +154,60 @@ export const ROOM_AMENITY_GROUPS: { title: string; items: { key: string; label: 
   },
 ];
 
+// Ten chuan cua loai phong (Cloudbeds "Label") — chon tu danh sach co dinh,
+// dung de dich ten nhat quan + dong bo noi dung sang Booking.com sau nay.
+export const ROOM_TYPE_LABELS: string[] = [
+  "Standard Studio",
+  "Superior Studio",
+  "Deluxe Studio",
+  "Deluxe Studio With Balcony",
+  "Standard Room",
+  "Deluxe Room",
+  "Standard Twin Room",
+  "Deluxe Twin Room",
+  "Suite",
+  "Family Room",
+  "Apartment",
+  "Deluxe Apartment",
+];
+
+// Suy label mac dinh tu ten loai phong (loai cu chua co label + loai moi tao).
+export function inferRoomTypeLabel(name: string): string {
+  const n = name.toLowerCase();
+  const hasStudio = n.includes("studio");
+  if (hasStudio && n.includes("superior")) return "Superior Studio";
+  if (hasStudio && n.includes("deluxe")) return "Deluxe Studio";
+  if (hasStudio) return "Standard Studio";
+  return "Standard Room";
+}
+
+// Loai giuong dung chung cho tab Areas (khu vuc ngu).
+export const BED_TYPES: string[] = [
+  "Giường King",
+  "Giường Queen",
+  "Giường Double",
+  "Giường đơn",
+  "Giường tầng",
+  "Sofa bed",
+  "Giường phụ",
+];
+
+// So nguoi 1 giuong loai do ngu duoc (de hien "ngu N nguoi" o tab Areas).
+export const BED_SLEEP_CAPACITY: Record<string, number> = {
+  "Giường King": 2,
+  "Giường Queen": 2,
+  "Giường Double": 2,
+  "Giường đơn": 1,
+  "Giường tầng": 2,
+  "Sofa bed": 1,
+  "Giường phụ": 1,
+};
+
 export type Room = {
   number: string; // "101", "102"...
   roomTypeId: string;
   housekeepingStatus: "clean" | "dirty" | "in_progress" | "out_of_order";
+  doorlockId?: string; // ma phong trong he thong khoa cua (text, chua tich hop khoa)
 };
 
 export const ROOMS: Room[] = [
@@ -885,7 +942,7 @@ export const HOTEL_DATA: Record<string, HotelData> = {
 // reservation itself) + these extra items - payments (payments
 // live on the reservation's paidAmount). This is how laundry,
 // minibar, airport shuttle... get charged to the guest.
-export type FolioItemKind = "service" | "room_revenue" | "payment" | "refund" | "adjustment";
+export type FolioItemKind = "room" | "service" | "room_revenue" | "payment" | "refund" | "adjustment";
 export type FolioItem = {
   id: string;
   reservationId: string;
@@ -900,6 +957,7 @@ export type FolioItem = {
   folioId?: string | null; // folio chua dong nay (null = Folio 1 mac dinh)
   invoiceId?: string | null; // hoa don da xuat dong nay (INVOICE1) — dong da xuat thi khoa, khong huy duoc
   createdAt?: string; // gio tao that (FOLIOTAB1) — cot Ngay gio tao; dong cu de trong
+  postedAt?: string; // gio ghi so (NIGHTAUDIT1) — null = cho ghi (pending), co gia tri = posted
 };
 
 // Folio tach (Split Folio, kieu Cloudbeds): moi don mac dinh co 1 folio ("Folio 1").
@@ -934,6 +992,19 @@ export type Invoice = {
   paidAmount: number; // da thu tai luc xuat (anh chup)
   lines: InvoiceLine[];
   voidedInvoiceId?: string | null; // phieu dieu chinh nay huy hoa don nao
+  createdAt: string;
+};
+
+// ---------- KIEM DEM (Night Audit, kieu Cloudbeds) ----------
+// 1 dong cho moi lan chot ngay lam viec: ngay vua dong, so don da ghi
+// tien phong, tong tien phong, chay tay hay tu dong luc 2h sang.
+export type NightAuditRun = {
+  id: string;
+  businessDate: string; // ngay vua chot, YYYY-MM-DD
+  roomsPosted: number; // so don da ghi tien phong trong lan chay nay
+  roomTotal: number; // tong tien phong da ghi
+  auto: boolean; // true = tu dong luc 2h sang, false = admin bam tay
+  runBy?: string; // id Auth nguoi chay, hoac "auto"
   createdAt: string;
 };
 

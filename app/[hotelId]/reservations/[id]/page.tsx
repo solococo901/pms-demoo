@@ -52,7 +52,6 @@ import {
   releaseExpiredHolds,
   roomFits,
   standardPlanFor,
-  transferableAmount,
   validateEdit,
   validateExtend,
   validatePayment,
@@ -73,6 +72,13 @@ const nightsOf = (r: Reservation) =>
   Math.round((new Date(r.checkOut + "T00:00:00Z").getTime() - new Date(r.checkIn + "T00:00:00Z").getTime()) / DAY_MS);
 const fmt = (n: number) => n.toLocaleString("vi-VN");
 const fmtDate = (d: string) => d.split("-").reverse().join("/");
+// Ngay dia phuong cua 1 moc thoi gian (created_at luu gio UTC — cat truc
+// tiep se lech 1 ngay neu tao sau nua dem gio Viet Nam).
+const localDateOf = (iso: string) => {
+  const d = new Date(iso);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
 const localToday = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -107,6 +113,9 @@ export default function ReservationDetailPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [todayStr, setTodayStr] = useState("");
+  // Ngay lam viec dang mo (NIGHTAUDIT1) — null = khach san chua chay
+  // kiem dem lan nao; ngay dich vu < ngay nay la ngay da chot (khoa).
+  const [businessDate, setBusinessDate] = useState<string | null>(null);
   const [roomBlocks, setRoomBlocks] = useState<RoomBlock[]>([]);
   const [holds, setHolds] = useState<RoomHold[]>([]);
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]);
@@ -129,7 +138,6 @@ export default function ReservationDetailPage() {
   const [folios, setFolios] = useState<Folio[]>([]);
   const [folioId, setFolioId] = useState<string>("default");
   const [arEntries, setArEntries] = useState<{ id: string; amount: number; createdAt: string; status: string }[]>([]);
-  const [transferring, setTransferring] = useState(false);
   const [menuOpen, setMenuOpen] = useState<"" | "pay" | "charge">("");
   const [drawer, setDrawer] = useState<"" | "pay" | "refund" | "adjust" | "revenue" | "invoice">("");
   const [drawerBusy, setDrawerBusy] = useState(false);
@@ -207,6 +215,8 @@ export default function ReservationDetailPage() {
   const [upgradingId, setUpgradingId] = useState<string | null>(null);
 
   const detail = reservations.find((r) => r.id === RES_ID) ?? null;
+  // Ngay dich vu thuoc ngay lam viec da chot kiem dem thi khoa (NIGHTAUDIT1).
+  const isDateClosed = (d: string) => businessDate !== null && d < businessDate;
   const roomTypeName = (id: string) => catalog.roomTypes.find((t) => t.id === id)?.name ?? id;
   const detailNights = detail ? nightsOf(detail) : 0;
   const detailExtras = detail ? folioItems.filter((f) => f.reservationId === detail.id) : [];
@@ -216,17 +226,23 @@ export default function ReservationDetailPage() {
   const servicesTotal = folioExtrasTotal(detailExtras) - roomRevTotal;
   const totalDue = detail ? detail.totalAmount + extrasTotal : 0;
   const transferredAmount = detail?.transferredAmount ?? 0;
-  const balance = detail ? totalDue - detail.paidAmount - transferredAmount : 0;
+  // Don da huy / khach khong den thi khong con no — giong Tong quan (o do
+  // vong tinh tien bo qua han 2 trang thai nay). Chi don con hieu luc moi
+  // tinh tong phai thu tru da thu / da chuyen.
+  const balance = detail && detail.status !== "cancelled" && detail.status !== "no_show"
+    ? totalDue - detail.paidAmount - transferredAmount
+    : 0;
   // Don nhom (loai A): cac don cung group_id — tong gop ca nhom (xep theo ma don: chinh truoc, -2, -3 sau).
   const groupOrder = (id: string) => { const m = id.match(/-(\d+)$/); return m ? Number(m[1]) : 0; };
   const groupMembers = (detail?.groupId ? reservations.filter((r) => r.groupId === detail.groupId) : []).sort((a, b) => groupOrder(a.id) - groupOrder(b.id));
   const isGroup = groupMembers.length > 1;
-  const groupTotal = groupMembers.reduce((sum, m) => sum + m.totalAmount, 0);
-  const groupBalance = groupMembers.reduce((sum, m) => {
+  // Thanh vien da huy / khong den khong tinh vao tong nhom — cung luat nhu balance o tren.
+  const activeMembers = groupMembers.filter((m) => m.status !== "cancelled" && m.status !== "no_show");
+  const groupTotal = activeMembers.reduce((sum, m) => sum + m.totalAmount, 0);
+  const groupBalance = activeMembers.reduce((sum, m) => {
     const ex = folioExtrasTotal(folioItems.filter((f) => f.reservationId === m.id));
     return sum + (m.totalAmount + ex - m.paidAmount - (m.transferredAmount ?? 0));
   }, 0);
-  const transferable = detail ? transferableAmount(detail, detailExtras, transferredAmount) : 0;
   // Hinh thuc thu tien theo ben thu ho (kieu Cloudbeds: tien kenh tra ghi rieng, khach khong tra trung).
   const payMethods = detail?.paymentCollector === "channel_collect" ? ["Thẻ", "Chuyển khoản"] : ["Tiền mặt", "Chuyển khoản", "Thẻ"];
   const isChannelPay = detail?.paymentCollector === "channel_collect";
@@ -271,7 +287,7 @@ export default function ReservationDetailPage() {
     if (!HOTEL_ID || !RES_ID) return;
     (async () => {
       void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
-      const [res, rr, folio, typesRes, roomsRes, plansRes, blocksRes, invRes, notesRes, logsRes, baseRes, arRes, gpRes, holdsRes, foliosRes, invoicesRes] = await Promise.all([
+      const [res, rr, folio, typesRes, roomsRes, plansRes, blocksRes, invRes, notesRes, logsRes, baseRes, arRes, gpRes, holdsRes, foliosRes, invoicesRes, hotelBdRes] = await Promise.all([
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("booked_at", { ascending: false }),
         supabase.from("reservation_rooms").select("reservation_id, room_number, locked"),
         supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID),
@@ -289,6 +305,8 @@ export default function ReservationDetailPage() {
         supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("folios").select("id, reservation_id, name, created_at").eq("reservation_id", RES_ID).order("created_at", { ascending: true }),
         supabase.from("invoices").select("*").eq("reservation_id", RES_ID).order("created_at", { ascending: false }),
+        // Ngay lam viec (NIGHTAUDIT1) — chua chay SQL thi loi, bo qua (giu luat cu).
+        supabase.from("hotels").select("business_date").eq("id", HOTEL_ID).single(),
       ]);
       const err = res.error ?? rr.error ?? folio.error ?? typesRes.error ?? roomsRes.error ?? plansRes.error ?? blocksRes.error ?? invRes.error ?? notesRes.error ?? logsRes.error;
       if (err) {
@@ -346,13 +364,15 @@ export default function ReservationDetailPage() {
           transferredAmount: arMap.get(r.id) ?? 0,
           tags: tagsMap.get(guestKey(r.guest_name, r.guest_phone ?? "")) ?? [],
           status: r.status,
-          createdAt: String(r.booked_at).slice(0, 10),
+          createdAt: localDateOf(String(r.booked_at)),
           note: r.note ?? undefined,
         }))
       );
       setFolioItems(
-        (folio.data ?? []).map((f) => ({ id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: f.amount, method: f.method ?? undefined, voided: f.voided ?? undefined, note: f.note ?? undefined, quantity: f.quantity ?? undefined, kind: f.kind ?? undefined, folioId: f.folio_id ?? undefined, invoiceId: f.invoice_id ?? undefined, createdAt: f.created_at ?? undefined }))
+        (folio.data ?? []).map((f) => ({ id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: f.amount, method: f.method ?? undefined, voided: f.voided ?? undefined, note: f.note ?? undefined, quantity: f.quantity ?? undefined, kind: f.kind ?? undefined, folioId: f.folio_id ?? undefined, invoiceId: f.invoice_id ?? undefined, createdAt: f.created_at ?? undefined, postedAt: f.posted_at ?? undefined }))
       );
+      // Ngay lam viec (NIGHTAUDIT1) — loi (chua chay SQL) thi giu null = luat cu.
+      if (!hotelBdRes.error && hotelBdRes.data) setBusinessDate((hotelBdRes.data.business_date as string | null) ?? null);
       // Folio tach: chua chay SQL FOLIO1 thi coi nhu chi co Folio 1 mac dinh (khong chan load trang).
       const loadedFolios: Folio[] = (foliosRes.data ?? []).map((fo) => ({ id: fo.id, reservationId: fo.reservation_id, name: fo.name, createdAt: fo.created_at ?? undefined }));
       setFolios(loadedFolios);
@@ -536,9 +556,18 @@ export default function ReservationDetailPage() {
   }
 
   // ---------- doi trang thai: chay bo kiem tra dung chung truoc ----------
-  // Tat ca trang thai kieu Cloudbeds (tru trang thai hien tai) — vien trang thai bam ra doi duoc bat ky muc nao.
-  const ALL_STATUSES: ReservationStatus[] = ["pending", "confirmed", "in_house", "checked_out", "no_show", "cancelled"];
-  const statusOptions = (s: ReservationStatus): ReservationStatus[] => ALL_STATUSES.filter((x) => x !== s);
+  // Chi cho doi sang trang thai hop le tu trang thai hien tai — don da tra
+  // phong / da huy / khong den thi khong doi duoc nua (vien trang thai chi
+  // hien vien trang thai, khong mo menu).
+  const NEXT_STATUSES: Record<ReservationStatus, ReservationStatus[]> = {
+    pending: ["confirmed", "cancelled", "no_show"],
+    confirmed: ["in_house", "cancelled", "no_show"],
+    in_house: ["checked_out"],
+    checked_out: [],
+    cancelled: [],
+    no_show: [],
+  };
+  const statusOptions = (s: ReservationStatus): ReservationStatus[] => NEXT_STATUSES[s] ?? [];
 
   // ---------- khoa / mo khoa phong (LOCK2) ----------
   // Chi khoa phong da gan: khoa chan keo-tha tren Lich phong.
@@ -594,8 +623,13 @@ export default function ReservationDetailPage() {
       });
       if (id === RES_ID) await loadActivityLogs();
     }
-    // Tra phong xong: phong dang Sach tu chuyen Chua don (helper khong bao gio lam hong viec tra phong).
-    if (ok && status === "checked_out") void markRoomsDirtyAfterCheckout(HOTEL_ID, r.roomNumbers);
+    // Tra phong xong: phong dang Sach tu chuyen Chua don. Doi ket qua va
+    // bao ngay neu khong chuyen duoc (truoc day loi bi nuot lang).
+    if (ok && status === "checked_out") {
+      const hk = await markRoomsDirtyAfterCheckout(HOTEL_ID, r.roomNumbers);
+      if (hk.error) setAlertMsg(`Đã trả phòng nhưng chưa chuyển phòng ${r.roomNumbers.join(", ")} sang Chưa dọn: ${hk.error} — chạy file SQL 22 trong Supabase rồi đổi tay ở trang Buồng phòng.`);
+      else if (r.roomNumbers.length > 0 && hk.flipped === 0 && r.roomNumbers.some((n) => catalog.rooms.find((rm) => rm.number === n)?.housekeepingStatus === "clean")) setAlertMsg(`Đã trả phòng nhưng phòng ${r.roomNumbers.join(", ")} vẫn đang Sạch — kiểm tra lại ở trang Buồng phòng.`);
+    }
   }
 
   // ---------- folio kieu Cloudbeds (FOLIO1): drawer + folio tach ----------
@@ -607,8 +641,12 @@ export default function ReservationDetailPage() {
   // So da hoan (de hien o khoi tong ket): dong hoan co so am nen doi dau.
   const refundIssued = -detailExtras.filter((f) => !f.voided && f.kind === "refund").reduce((a, f) => a + f.amount, 0);
   const folioBalance = (fid: string) => {
+    // Don da huy / khong den: khong con no o bat ky folio nao — giong balance o tren.
+    if (!detail || detail.status === "cancelled" || detail.status === "no_show") return 0;
     const items = folioItemsOf(fid).filter((f) => !f.voided);
-    const charges = items.filter((f) => !f.method).reduce((a, f) => a + f.amount, 0);
+    // Dong tien phong da ghi (kind room, NIGHTAUDIT1) khong cong vao
+    // phi them — tien phong da nam trong totalAmount cua don roi.
+    const charges = items.filter((f) => !f.method && f.kind !== "room").reduce((a, f) => a + f.amount, 0);
     const paid = items.filter((f) => f.method).reduce((a, f) => a + f.amount, 0);
     const rooms = fid === roomFolioId ? (detail?.totalAmount ?? 0) : 0;
     const transferred = fid === roomFolioId ? transferredAmount : 0;
@@ -620,7 +658,9 @@ export default function ReservationDetailPage() {
     setMenuOpen("");
     setDMethod(payMethods[0]);
     setDNote("");
-    setDDate(todayStr || localToday());
+    // Mac dinh ngay lam viec hien tai (ngay da chot kiem dem
+    // thi khong ghi duoc nua — xem guard o cac ham submit ben duoi).
+    setDDate(businessDate ?? (todayStr || localToday()));
     setDChargeType("room");
     setDRevType("manual");
     setDAmount(kind === "pay" ? balance : 0);
@@ -632,6 +672,9 @@ export default function ReservationDetailPage() {
     const check = validatePayment(dAmount, balance);
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
     if (dDate && dDate > (todayStr || localToday())) { showToast("Ngày ghi không được sau hôm nay — ngày tương lai (hẹn thu) để làm sau.", "error"); return; }
+    // Khong ghi moi giao dich vao ngay lam viec da chot kiem
+    // dem (ngay do tong da khoa). Loi nay phat hien luc test NIGHTAUDIT1.
+    if (businessDate !== null && dDate && dDate < businessDate) { showToast(`Ngày ghi ${fmtDate(dDate)} đã chốt kiểm đêm — chọn ngày làm việc hiện tại ${fmtDate(businessDate)} để ghi.`, "error"); return; }
     setDrawerBusy(true);
     try {
       const item: FolioItem = { id: `fi-pay-${Date.now()}`, reservationId: detail.id, date: dDate || localToday(), label: isChannelPay ? "Kênh trả tiền" : "Thanh toán", amount: dAmount, method: dMethod, kind: "payment", note: dNote.trim() || undefined, quantity: 1, createdAt: new Date().toISOString(), folioId: folioId === "default" ? null : folioId };
@@ -660,6 +703,8 @@ export default function ReservationDetailPage() {
     const check = validateRefund(dAmount, detail.paidAmount);
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
     if (dDate && dDate > (todayStr || localToday())) { showToast("Ngày ghi không được sau hôm nay.", "error"); return; }
+    // Khong ghi moi giao dich vao ngay lam viec da chot kiem dem.
+    if (businessDate !== null && dDate && dDate < businessDate) { showToast(`Ngày ghi ${fmtDate(dDate)} đã chốt kiểm đêm — chọn ngày làm việc hiện tại ${fmtDate(businessDate)} để ghi.`, "error"); return; }
     if (!(await askConfirm(`Hoàn ${fmt(dAmount)}₫ (${dMethod}) cho ${detail.guestName}? Dòng hoàn không xoá được — ghi sai thì ghi nhận thanh toán bù lại.`, "Xác nhận hoàn tiền"))) return;
     setDrawerBusy(true);
     try {
@@ -688,6 +733,8 @@ export default function ReservationDetailPage() {
     if (!detail || drawerBusy) return;
     if (!(dAmount > 0)) { showToast("Số tiền cộng thêm phải lớn hơn 0.", "error"); return; }
     if (dDate && dDate > (todayStr || localToday())) { showToast("Ngày ghi không được sau hôm nay.", "error"); return; }
+    // Khong ghi moi giao dich vao ngay lam viec da chot kiem dem.
+    if (businessDate !== null && dDate && dDate < businessDate) { showToast(`Ngày ghi ${fmtDate(dDate)} đã chốt kiểm đêm — chọn ngày làm việc hiện tại ${fmtDate(businessDate)} để ghi.`, "error"); return; }
     const typeLabel = dRevType === "cancel" ? "Phí huỷ" : dRevType === "noshow" ? "Phí không đến" : "Thủ công";
     setDrawerBusy(true);
     try {
@@ -714,6 +761,8 @@ export default function ReservationDetailPage() {
     if (!detail || drawerBusy) return;
     if (!(dAmount > 0)) { showToast("Số tiền trừ phải lớn hơn 0.", "error"); return; }
     if (dDate && dDate > (todayStr || localToday())) { showToast("Ngày ghi không được sau hôm nay.", "error"); return; }
+    // Khong ghi moi giao dich vao ngay lam viec da chot kiem dem.
+    if (businessDate !== null && dDate && dDate < businessDate) { showToast(`Ngày ghi ${fmtDate(dDate)} đã chốt kiểm đêm — chọn ngày làm việc hiện tại ${fmtDate(businessDate)} để ghi.`, "error"); return; }
     const typeLabel = dChargeType === "room" ? "Tiền phòng" : dChargeType === "service" ? "Dịch vụ" : dChargeType === "manual" ? "Doanh thu phòng thủ công" : dChargeType === "cancel" ? "Phí huỷ" : "Phí không đến";
     setDrawerBusy(true);
     try {
@@ -743,11 +792,20 @@ export default function ReservationDetailPage() {
     if (role !== "admin") { showToast("Chỉ admin mới huỷ được giao dịch.", "error"); return; }
     if (item.kind === "refund") { showToast("Dòng hoàn tiền không huỷ được — ghi sai thì ghi nhận thanh toán bù lại đúng số đó.", "error"); return; }
     if (item.invoiceId) { showToast("Dòng này đã xuất hoá đơn — huỷ hoá đơn trước đã.", "error"); return; }
+    // NIGHTAUDIT1 — tien phong da ghi khong huy truc tiep (sua gia bang
+    // Dieu chinh giam, von tinh dung vao so con no).
+    if (item.kind === "room") { showToast("Tiền phòng đã ghi không huỷ trực tiếp — dùng Điều chỉnh giảm để sửa giá đêm đó.", "error"); return; }
     // Cloudbeds (19/02/2026): tien ghi tay khong huy — chi tien mat duoc huy trong ngay.
     if (item.kind === "payment") {
       if (item.method !== "Tiền mặt") { showToast("Khoản thanh toán bằng thẻ/chuyển khoản không huỷ được — ghi sai thì hoàn tiền hoặc điều chỉnh giảm.", "error"); return; }
-      if (item.date !== (todayStr || localToday())) { showToast("Tiền mặt chỉ huỷ được trong ngày ghi — quá ngày thì dùng Điều chỉnh giảm.", "error"); return; }
+      // NIGHTAUDIT1: tien mat chi huy duoc khi ngay ghi con trong ngay lam
+      // viec dang mo. Chua chay kiem dem lan nao thi giu luat cu: trong ngay.
+      const cashOpen = businessDate !== null ? item.date >= businessDate : item.date === (todayStr || localToday());
+      if (!cashOpen) { showToast("Tiền mặt chỉ huỷ được khi ngày ghi còn trong ngày làm việc đang mở — ngày đã chốt kiểm đêm thì dùng Hoàn tiền.", "error"); return; }
     }
+    // NIGHTAUDIT1 — giao dich thuoc ngay da chot kiem dem thi khoa, khong
+    // huy bang void thuong (sua theo co che dieu chinh / hoan tien).
+    if (isDateClosed(item.date)) { showToast(`Giao dịch ngày ${fmtDate(item.date)} đã chốt kiểm đêm — không huỷ được, dùng Điều chỉnh giảm / Hoàn tiền.`, "error"); return; }
     // Cloudbeds: khoan phi/dich vu chi huy duoc trong 24 gio sau khi ghi.
     // createdAt chua co (chua chay SQL FOLIOTAB1) thi lui ve luat trong ngay.
     if (item.kind === "service" || item.kind === "room_revenue") {
@@ -772,6 +830,10 @@ export default function ReservationDetailPage() {
     if (!detail) return;
     const item = folioItems.find((f) => f.id === itemId);
     if (!item || !newDate || newDate === item.date) return;
+    // NIGHTAUDIT1 — ngay dem phong gan voi ngay o, khong doi duoc; giao
+    // dich thuoc ngay da chot kiem dem (cu hay moi) cung khong doi duoc.
+    if (item.kind === "room") { showToast("Ngày đêm phòng gắn với ngày ở, không đổi được.", "error"); return; }
+    if (isDateClosed(item.date) || isDateClosed(newDate)) { showToast("Không sửa ngày dịch vụ của giao dịch thuộc ngày đã chốt kiểm đêm.", "error"); return; }
     const { error } = await supabase.from("folio_items").update({ date: newDate }).eq("id", itemId);
     if (error) { showToast("Sửa ngày dịch vụ không thành công: " + error.message, "error"); return; }
     setFolioItems((prev) => prev.map((f) => (f.id === itemId ? { ...f, date: newDate } : f)));
@@ -890,24 +952,62 @@ export default function ReservationDetailPage() {
     invoiceId?: string;
   };
   const folioRowType = (f: FolioItem) =>
-    f.kind === "room_revenue" ? "Doanh thu phòng" : f.kind === "payment" ? "Thanh toán" : f.kind === "refund" ? "Hoàn tiền" : f.kind === "adjustment" ? "Điều chỉnh" : "Dịch vụ";
-  const roomRows: FolioRow[] = (folioId === roomFolioId ? roomNights : []).map((n) => ({
-    key: `room-${n.date}`,
-    serviceDate: n.date,
-    name: `Tiền phòng — đêm ${fmtDate(n.date)}${(detail?.roomNumbers.length ?? 0) > 1 ? ` (${detail?.roomNumbers.length} phòng)` : ""}`,
+    f.kind === "room" ? "Tiền phòng" : f.kind === "room_revenue" ? "Doanh thu phòng" : f.kind === "payment" ? "Thanh toán" : f.kind === "refund" ? "Hoàn tiền" : f.kind === "adjustment" ? "Điều chỉnh" : "Dịch vụ";
+  // Dong tien phong da ghi (NIGHTAUDIT1): dem nao da co dong luu that
+  // (kind room) thi hien dong luu that (co menu ⋮), dem chua ghi thi hien
+  // dong tinh ra nhu cu. Dong da huy thi bo qua — hien lai dong tinh ra.
+  const storedRoomByDate = new Map<string, FolioItem>();
+  for (const f of detailExtras) {
+    if (f.kind === "room" && !f.voided && !storedRoomByDate.has(f.date)) storedRoomByDate.set(f.date, f);
+  }
+  const roomRowName = (date: string) => `Tiền phòng — đêm ${fmtDate(date)}${(detail?.roomNumbers.length ?? 0) > 1 ? ` (${detail?.roomNumbers.length} phòng)` : ""}`;
+  const storedRoomRow = (f: FolioItem): FolioRow => ({
+    key: f.id,
+    serviceDate: f.date,
+    name: f.label,
     room: detail?.roomNumbers.join(", ") ?? "",
     type: "Tiền phòng",
-    notes: "",
-    qty: 1,
-    debit: n.price ?? 0,
+    notes: f.note ?? "",
+    qty: f.quantity ?? 1,
+    debit: f.amount,
     credit: 0,
-    unpriced: n.price === null,
-    status: (n.date >= (todayStr || localToday()) ? "pending" : "posted") as "posted" | "pending",
+    unpriced: false,
+    status: "posted" as const,
     voided: false,
     kind: "room" as const,
-    itemId: undefined,
-  }));
-  const itemRows: FolioRow[] = folioItemsOf(folioId).map((f) => ({
+    itemId: f.id,
+    createdAt: f.createdAt ?? undefined,
+    invoiceId: f.invoiceId ?? undefined,
+  });
+  const roomRows: FolioRow[] = folioId === roomFolioId ? [
+    ...roomNights.map((n) => {
+      const stored = storedRoomByDate.get(n.date);
+      if (stored) return storedRoomRow(stored);
+      return {
+        key: `room-${n.date}`,
+        serviceDate: n.date,
+        name: roomRowName(n.date),
+        room: detail?.roomNumbers.join(", ") ?? "",
+        type: "Tiền phòng",
+        notes: "",
+        qty: 1,
+        debit: n.price ?? 0,
+        credit: 0,
+        unpriced: n.price === null,
+        status: (n.date >= (todayStr || localToday()) ? "pending" : "posted") as "posted" | "pending",
+        voided: false,
+        kind: "room" as const,
+        itemId: undefined,
+      };
+    }),
+    // Dong tien phong da ghi ma ngay khong con trong lich o (doi ngay sau
+    // khi ghi) — van hien de doi chieu.
+    ...[...storedRoomByDate.values()]
+      .filter((f) => !roomNights.some((n) => n.date === f.date))
+      .map((f) => storedRoomRow(f)),
+  ] : [];
+  // Dong room luu that hien o roomRows ben tren, khong lap lai o day.
+  const itemRows: FolioRow[] = folioItemsOf(folioId).filter((f) => f.kind !== "room").map((f) => ({
     key: f.id,
     serviceDate: f.date,
     name: f.label,
@@ -918,7 +1018,9 @@ export default function ReservationDetailPage() {
     debit: f.kind === "service" || f.kind === "room_revenue" || f.kind === "adjustment" ? f.amount : 0,
     credit: f.kind === "payment" || f.kind === "refund" ? f.amount : 0,
     unpriced: false,
-    status: "posted" as const,
+    // NIGHTAUDIT1: da ghi so thi posted; chua co business date thi giu
+    // luat cu (ngay dich vu <= hom nay = posted).
+    status: (f.postedAt ? "posted" : f.date <= (businessDate ?? (todayStr || localToday())) ? "posted" : "pending") as "posted" | "pending",
     voided: f.voided ?? false,
     kind: (f.kind ?? "service") as "service" | "room_revenue" | "payment" | "refund" | "adjustment",
     itemId: f.id,
@@ -927,7 +1029,7 @@ export default function ReservationDetailPage() {
   }));
   const arRows: FolioRow[] = (folioId === roomFolioId ? arEntries : []).map((a) => ({
     key: `ar-${a.id}`,
-    serviceDate: a.createdAt ? a.createdAt.slice(0, 10) : (todayStr || localToday()),
+    serviceDate: a.createdAt ? localDateOf(a.createdAt) : (todayStr || localToday()),
     name: "Chuyển sang phải thu (kênh)",
     room: detail?.roomNumbers.join(", ") ?? "",
     type: "Chuyển phải thu",
@@ -971,22 +1073,27 @@ export default function ReservationDetailPage() {
   const invoicedItemIds = new Set(liveInvoices.flatMap((inv) => inv.lines.map((l) => l.folioItemId).filter((x): x is string => !!x)));
   const invoicedRoomDates = new Set(liveInvoices.flatMap((inv) => inv.lines.filter((l) => !l.folioItemId && l.type === "Tiền phòng").map((l) => l.serviceDate)));
   const invoiceableRows: FolioRow[] = [
-    ...roomNights.filter((n) => n.price !== null).map((n) => ({
-      key: `room-${n.date}`,
-      serviceDate: n.date,
-      name: `Tiền phòng — đêm ${fmtDate(n.date)}${(detail?.roomNumbers.length ?? 0) > 1 ? ` (${detail?.roomNumbers.length} phòng)` : ""}`,
-      room: detail?.roomNumbers.join(", ") ?? "",
-      type: "Tiền phòng",
-      notes: "",
-      qty: 1,
-      debit: n.price ?? 0,
-      credit: 0,
-      unpriced: false,
-      status: "posted" as const,
-      voided: false,
-      kind: "room" as const,
-      itemId: undefined,
-    })),
+    // NIGHTAUDIT1: dem da ghi thi xuat theo dong luu that (khoa dong do
+    // bang invoice_id); dem chua ghi thi xuat theo dong tinh ra nhu cu.
+    ...roomNights.filter((n) => n.price !== null || storedRoomByDate.has(n.date)).map((n) => {
+      const stored = storedRoomByDate.get(n.date);
+      return {
+        key: stored ? stored.id : `room-${n.date}`,
+        serviceDate: n.date,
+        name: stored ? stored.label : roomRowName(n.date),
+        room: detail?.roomNumbers.join(", ") ?? "",
+        type: "Tiền phòng",
+        notes: "",
+        qty: 1,
+        debit: stored ? stored.amount : (n.price ?? 0),
+        credit: 0,
+        unpriced: false,
+        status: "posted" as const,
+        voided: false,
+        kind: "room" as const,
+        itemId: stored ? stored.id : undefined,
+      };
+    }),
     ...detailExtras.filter((f) => !f.voided && !f.method && (f.kind === "service" || f.kind === "room_revenue" || f.kind === "adjustment")).map((f) => ({
       key: f.id,
       serviceDate: f.date,
@@ -1024,39 +1131,10 @@ export default function ReservationDetailPage() {
     return () => document.removeEventListener("keydown", onKey);
   }, [drawer]);
 
-  // Chuyen phan tien phong kenh chua tra sang so phai thu (kieu Cloudbeds):
-  // folio ve 0 de tra phong duoc, kenh van no — tien kenh tra sau ghi trong So phai thu.
-  async function transferToAr() {
-    if (!detail || transferring) return;
-    const amount = transferableAmount(detail, detailExtras, detail.transferredAmount ?? 0);
-    if (amount <= 0) return;
-    if (!(await askConfirm(`Chuyển ${fmt(amount)}₫ tiền kênh chưa trả sang sổ phải thu (${getChannelName(detail.channelCode)})? Sau khi chuyển, Folio về 0 và trả phòng được; tiền kênh trả sau sẽ ghi trong Sổ phải thu.`, "Chuyển sang phải thu"))) return;
-    setTransferring(true);
-    try {
-      const entryId = `ar-${Date.now()}`;
-      const { error } = await supabase.from("ar_entries").insert({
-        id: entryId, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
-        reservation_id: detail.id, debtor_type: "channel", debtor_name: detail.channelCode,
-        amount, paid_amount: 0, status: "open",
-      });
-      if (error) { showToast("Chuyển sang phải thu không thành công: " + error.message, "error"); return; }
-      setReservations((prev) => prev.map((r) => (r.id === detail.id ? { ...r, transferredAmount: (r.transferredAmount ?? 0) + amount } : r)));
-      setArEntries((prev) => [...prev, { id: entryId, amount, createdAt: new Date().toISOString(), status: "open" }]);
-      showToast(`Đã chuyển ${fmt(amount)}₫ sang sổ phải thu (${getChannelName(detail.channelCode)}).`);
-      const dShort = (d: string) => d.split("-").reverse().join("/");
-      await writeAuditLog({
-        hotelId: HOTEL_ID,
-        accountId: ACCOUNT_ID,
-        action: "ar_transferred",
-        entityType: "ar_entry",
-        entityId: entryId,
-        summary: `Chuyển phải thu ${fmt(amount)}₫ (${getChannelName(detail.channelCode)}) — ${detail.guestName} · ${dShort(detail.checkIn)} → ${dShort(detail.checkOut)}`,
-        details: { reservationId: detail.id, guestName: detail.guestName, amount, debtorName: detail.channelCode },
-      });
-    } finally {
-      setTransferring(false);
-    }
-  }
+  // Dong bo ngay ghi theo ngay lam viec khi mo ngan truoc luc businessDate tai xong.
+  useEffect(() => {
+    if (businessDate && drawer && drawer !== "invoice" && dDate && dDate < businessDate) setDDate(businessDate);
+  }, [businessDate, drawer, dDate]);
 
   // ---------- ghi chu (mau BookingPopup) ----------
   async function addNote() {
@@ -1115,6 +1193,9 @@ export default function ReservationDetailPage() {
   }
   useEffect(() => {
     if (tab === "guest" && detail && !guestNotesLoaded) void loadGuestNotes();
+    // Mo tab Hoat dong thi nap lai nhat ky — sua ngay dich vu, tao hoa don,
+    // ghi tien... xong mo tab la thay dong moi ngay, khoi tai lai trang.
+    if (tab === "activity" && detail) void loadActivityLogs();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, detail?.id]);
 
@@ -1453,23 +1534,30 @@ export default function ReservationDetailPage() {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl font-extrabold tracking-tight text-ink">{detail.guestName}</h1>
-              <div ref={statusMenuRef} className="relative">
-                <button onClick={() => setStatusMenuOpen((v) => !v)} className="flex items-center gap-1.5 rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold text-ink">
+              {statusOptions(detail.status).length > 0 ? (
+                <div ref={statusMenuRef} className="relative">
+                  <button onClick={() => setStatusMenuOpen((v) => !v)} className="flex items-center gap-1.5 rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold text-ink">
+                    <span className={`inline-block h-2 w-2 rounded-full ${STATUS_STYLES[detail.status].split(" ")[0]}`} />
+                    {STATUS_LABELS[detail.status]}
+                    <span className="text-muted">▾</span>
+                  </button>
+                  {statusMenuOpen && (
+                    <div className="absolute left-0 top-full z-40 mt-1 w-56 rounded-xl border border-line bg-surface py-1 shadow-lg">
+                      {statusOptions(detail.status).map((s) => (
+                        <button key={s} onClick={() => { setStatusMenuOpen(false); changeStatus(detail.id, s); }} className="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-ink hover:bg-[var(--nui-bg)]">
+                          <span className={`inline-block h-2.5 w-2.5 rounded-full ${STATUS_STYLES[s].split(" ")[0]}`} />
+                          {STATUS_LABELS[s]}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <span className="flex items-center gap-1.5 rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold text-ink">
                   <span className={`inline-block h-2 w-2 rounded-full ${STATUS_STYLES[detail.status].split(" ")[0]}`} />
                   {STATUS_LABELS[detail.status]}
-                  <span className="text-muted">▾</span>
-                </button>
-                {statusMenuOpen && (
-                  <div className="absolute left-0 top-full z-40 mt-1 w-56 rounded-xl border border-line bg-surface py-1 shadow-lg">
-                    {statusOptions(detail.status).map((s) => (
-                      <button key={s} onClick={() => { setStatusMenuOpen(false); changeStatus(detail.id, s); }} className="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-ink hover:bg-[var(--nui-bg)]">
-                        <span className={`inline-block h-2.5 w-2.5 rounded-full ${STATUS_STYLES[s].split(" ")[0]}`} />
-                        {STATUS_LABELS[s]}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+                </span>
+              )}
               {balance > 0 && (
                 <span className="rounded-full bg-danger-soft px-3 py-1 text-xs font-semibold text-danger">Còn nợ {fmt(balance)}₫</span>
               )}
@@ -1479,7 +1567,7 @@ export default function ReservationDetailPage() {
               {detail.isLongStay && (
                 <span className="rounded-full bg-warning-soft px-3 py-1 text-xs font-semibold text-warning">Dài hạn</span>
               )}
-              {balance <= 0 && detail.totalAmount > 0 && (
+              {balance <= 0 && detail.totalAmount > 0 && detail.status !== "cancelled" && detail.status !== "no_show" && (
                 <span className="rounded-full bg-success-soft px-3 py-1 text-xs font-semibold text-success">Đã thanh toán đủ</span>
               )}
             </div>
@@ -1514,7 +1602,10 @@ export default function ReservationDetailPage() {
               <button onClick={() => changeStatus(detail.id, "cancelled")} className="rounded-lg border border-danger px-4 py-2 text-sm font-semibold text-danger hover:bg-danger-soft">Huỷ đơn</button>
             )}
             {/* Nut khoa phong (LOCK2b): nut gon, cung hang voi cac nut hanh dong. */}
-            {detail.roomNumbers.map((n) => {
+            {/* Nut khoa chi co nghia khi don con hieu luc (khoa de tranh keo
+                nham tren Lich phong) — don da tra / da huy / khong den thi
+                keo da bi chan san nen nut nay khong co tac dung. */}
+            {["pending", "confirmed", "in_house"].includes(detail.status) && detail.roomNumbers.map((n) => {
               const locked = (detail.lockedRooms ?? []).includes(n);
               return (
                 <button
@@ -1984,7 +2075,7 @@ export default function ReservationDetailPage() {
                     {g.label && (<tr className="bg-[var(--nui-bg)]"><td colSpan={11} className="px-2 py-1.5 text-xs font-bold text-ink">{g.label}</td></tr>)}
                     {g.rows.map((r) => (
                       <tr key={r.key} className={`border-b border-line ${r.voided ? "bg-pink-100" : r.kind === "transfer" ? "bg-yellow-100" : r.status === "pending" ? "opacity-70" : ""}`}>
-                        <td className="py-2 pr-2">{r.itemId ? (<input type="checkbox" checked={moveSel.includes(r.itemId)} onChange={(e) => setMoveSel((prev) => (e.target.checked ? [...prev, r.itemId!] : prev.filter((x) => x !== r.itemId)))} aria-label={`Chọn dòng ${r.name}`} />) : null}</td>
+                        <td className="py-2 pr-2">{r.itemId && r.kind !== "room" ? (<input type="checkbox" checked={moveSel.includes(r.itemId)} onChange={(e) => setMoveSel((prev) => (e.target.checked ? [...prev, r.itemId!] : prev.filter((x) => x !== r.itemId)))} aria-label={`Chọn dòng ${r.name}`} />) : null}</td>
                         <td className="py-2 pr-2 whitespace-nowrap">{fmtDate(r.serviceDate)}</td>
                         <td className="py-2 pr-2 whitespace-nowrap text-muted">{r.createdAt ? fmtDateTime(r.createdAt) : "—"}</td>
                         <td className="py-2 pr-2">{r.name}{r.voided ? (<span className="text-danger"> · Đã huỷ</span>) : null}{r.status === "pending" ? (<span className="text-muted"> · Chờ ghi</span>) : null}</td>
@@ -2033,13 +2124,7 @@ export default function ReservationDetailPage() {
                 {pendingTotal > 0 && (<p className="text-xs text-muted">Trong đó {fmt(pendingTotal)}₫ là tiền phòng các đêm chưa tới (chờ ghi) — vẫn tính vào tổng phải thu và còn nợ, như Cloudbeds.</p>)}
                 {detail.totalAmount === 0 && detailNights > 0 && !["cancelled", "no_show"].includes(detail.status) && (<p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">⚠ Tổng đơn đang là 0₫ — có thể do chưa nhập giá cho các đêm này ở Lịch giá. Kiểm tra giá theo kênh rồi sửa đơn.</p>)}
               </div>
-              {transferable > 0 && ["in_house", "checked_out"].includes(detail.status) && (
-                <div className="mt-3">
-                  <button onClick={transferToAr} disabled={transferring} className="cb-btn-ghost px-3 py-2 text-sm">{transferring ? "Đang chuyển..." : `Chuyển sang phải thu (${fmt(transferable)}₫)`}</button>
-                  <p className="mt-1 text-xs text-muted">Kênh chưa trả kịp mà cần trả phòng: chuyển phần tiền phòng kênh chưa trả sang sổ phải thu, Folio về 0; tiền kênh trả sau ghi trong Sổ phải thu.</p>
-                </div>
-              )}
-              {detail.paymentCollector === "channel_collect" && (<p className="mt-2 text-xs text-muted">Đơn này do kênh thu hộ tiền của khách — khách sạn nhận tiền từ kênh sau, không thu thêm tại quầy. Kênh trả bằng thẻ ảo (khách sạn tự trừ trên extranet của kênh) hoặc chuyển khoản; khi tiền đã về thì ghi nhận ở nút ADD/REFUND PAYMENT, hoặc chuyển sang phải thu rồi ghi trong Sổ phải thu.</p>)}
+              {detail.paymentCollector === "channel_collect" && (<p className="mt-2 text-xs text-muted">Đơn này do kênh thu hộ tiền của khách — khách sạn nhận tiền từ kênh sau, không thu thêm tại quầy. Kênh trả bằng thẻ ảo (khách sạn tự trừ trên extranet của kênh) hoặc chuyển khoản; khi tiền đã về thì ghi nhận ở nút ADD/REFUND PAYMENT.</p>)}
             </div>
             <div className="cb-card mt-4 p-5 text-sm">
               <div className="flex items-center justify-between">
@@ -2053,7 +2138,7 @@ export default function ReservationDetailPage() {
                   {invoices.map((inv) => (
                     <div key={inv.id} className="flex flex-wrap items-center gap-2 rounded-xl border border-line px-3 py-2">
                       <span className="font-semibold text-ink">{inv.number}</span>
-                      <span className="text-xs text-muted">{inv.kind === "credit_note" ? "Phiếu điều chỉnh" : "Hoá đơn"} · {inv.createdAt ? fmtDate(inv.createdAt.slice(0, 10)) : ""}</span>
+                      <span className="text-xs text-muted">{inv.kind === "credit_note" ? "Phiếu điều chỉnh" : "Hoá đơn"} · {inv.createdAt ? fmtDate(localDateOf(inv.createdAt)) : ""}</span>
                       <span className={`rounded-full bg-[var(--nui-bg)] px-2 py-0.5 text-xs font-semibold ${inv.status === "paid" ? "text-success" : inv.status === "voided" ? "text-danger" : "text-warning"}`}>{inv.status === "paid" ? "Đã thanh toán" : inv.status === "voided" ? "Đã huỷ" : "Chưa thanh toán"}</span>
                       <span className="ml-auto font-semibold text-ink">{fmt(inv.totalAmount)}₫</span>
                       <button onClick={() => window.open(`/print/invoice/${inv.id}`, "_blank")} className="text-sm text-muted underline hover:text-ink">Xem/In</button>
@@ -2167,8 +2252,8 @@ export default function ReservationDetailPage() {
               )}
               <label className="block">
                 <span className="font-medium text-ink">Ngày ghi</span>
-                <DatePicker value={dDate} onChange={setDDate} />
-                <span className="mt-1 block text-xs text-muted">Mặc định hôm nay. Ngày tương lai (hẹn thu) để làm sau.</span>
+                <DatePicker value={dDate} onChange={setDDate} min={businessDate ?? undefined} />
+                <span className="mt-1 block text-xs text-muted">Mặc định ngày làm việc hiện tại{businessDate ? ` (${fmtDate(businessDate)})` : ""}. Ngày đã chốt kiểm đêm không chọn được; ngày tương lai (hẹn thu) để làm sau.</span>
               </label>
               <label className="block">
                 <span className="font-medium text-ink">{drawer === "pay" || drawer === "refund" ? "Payment notes" : "Ghi chú"}</span>
@@ -2193,12 +2278,14 @@ export default function ReservationDetailPage() {
               <>
                 <button
                   onClick={() => { const r = rowMenu.row; setRowMenu(null); if (r.itemId) void voidFolioItem(r.itemId); }}
-                  disabled={rowMenu.row.kind === "refund" || role !== "admin"}
+                  disabled={rowMenu.row.kind === "refund" || rowMenu.row.kind === "room" || role !== "admin" || isDateClosed(rowMenu.row.serviceDate)}
                   className="block w-full px-4 py-2.5 text-left text-sm text-danger hover:bg-[var(--nui-bg)] disabled:opacity-50"
-                  title={rowMenu.row.kind === "refund" ? "Dòng hoàn tiền không huỷ được" : role !== "admin" ? "Chỉ admin mới huỷ được giao dịch" : undefined}
+                  title={rowMenu.row.kind === "refund" ? "Dòng hoàn tiền không huỷ được" : rowMenu.row.kind === "room" ? "Tiền phòng đã ghi không huỷ trực tiếp — dùng Điều chỉnh giảm" : isDateClosed(rowMenu.row.serviceDate) ? "Giao dịch ngày đã chốt kiểm đêm không huỷ được" : role !== "admin" ? "Chỉ admin mới huỷ được giao dịch" : undefined}
                 >Huỷ giao dịch</button>
                 <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">CHUYỂN SANG FOLIO</div>
-                {folioList.length <= 1 ? (
+                {rowMenu.row.kind === "room" ? (
+                  <div className="px-4 py-2 text-sm text-muted">Tiền phòng luôn ở Folio 1.</div>
+                ) : folioList.length <= 1 ? (
                   <div className="px-4 py-2 text-sm text-muted">Chỉ có 1 folio.</div>
                 ) : (
                   folioList.filter((f) => f.id !== folioId).map((f) => (
@@ -2208,9 +2295,9 @@ export default function ReservationDetailPage() {
                 <div className="mx-4 my-1 border-t border-line" />
                 <button
                   onClick={() => { setEditDateVal(rowMenu.row.serviceDate); setRowMenuDate(true); }}
-                  disabled={!!rowMenu.row.invoiceId}
+                  disabled={!!rowMenu.row.invoiceId || rowMenu.row.kind === "room" || isDateClosed(rowMenu.row.serviceDate)}
                   className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)] disabled:opacity-50"
-                  title={rowMenu.row.invoiceId ? "Dòng đã xuất hoá đơn — huỷ hoá đơn trước đã" : undefined}
+                  title={rowMenu.row.invoiceId ? "Dòng đã xuất hoá đơn — huỷ hoá đơn trước đã" : rowMenu.row.kind === "room" ? "Ngày đêm phòng gắn với ngày ở, không đổi được" : isDateClosed(rowMenu.row.serviceDate) ? "Giao dịch ngày đã chốt kiểm đêm không sửa ngày được" : undefined}
                 >Sửa ngày dịch vụ</button>
               </>
             ) : (
@@ -2259,7 +2346,7 @@ export default function ReservationDetailPage() {
                 {guestNotes.filter((n) => !n.archived).map((n) => (
                   <div key={n.id} className="rounded-xl border border-line px-4 py-3">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
-                      <span>{n.createdAt ? fmtDate(n.createdAt.slice(0, 10)) : ""}</span>
+                      <span>{n.createdAt ? fmtDate(localDateOf(n.createdAt)) : ""}</span>
                       <button onClick={() => void archiveGuestNote(n.id, true)} className="text-muted underline hover:text-ink">Lưu trữ</button>
                     </div>
                     <p className="mt-1 whitespace-pre-wrap text-ink">{n.body}</p>
@@ -2277,7 +2364,7 @@ export default function ReservationDetailPage() {
                     {guestNotes.filter((n) => n.archived).map((n) => (
                       <div key={n.id} className="rounded-xl border border-line px-4 py-3 opacity-70">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
-                          <span>{n.createdAt ? fmtDate(n.createdAt.slice(0, 10)) : ""}</span>
+                          <span>{n.createdAt ? fmtDate(localDateOf(n.createdAt)) : ""}</span>
                           <button onClick={() => void archiveGuestNote(n.id, false)} className="text-muted underline hover:text-ink">Khôi phục</button>
                         </div>
                         <p className="mt-1 whitespace-pre-wrap text-ink">{n.body}</p>
@@ -2306,7 +2393,7 @@ export default function ReservationDetailPage() {
                 <div key={n.id} className="rounded-xl border border-line px-4 py-3">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
                     <b className="text-ink">{n.author}</b>
-                    {n.createdAt && <span>{fmtDate(n.createdAt.slice(0, 10))}</span>}
+                    {n.createdAt && <span>{fmtDate(localDateOf(n.createdAt))}</span>}
                   </div>
                   <p className="mt-1 whitespace-pre-wrap text-ink">{n.body}</p>
                 </div>

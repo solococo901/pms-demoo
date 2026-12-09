@@ -77,8 +77,17 @@ const guestInitials = (name: string) => {
 };
 // Tat ca trang thai kieu Cloudbeds (tru trang thai hien tai) — vien trang thai bam ra doi duoc bat ky muc nao.
 // Cac chuyen doi khong hop le van bi chan boi changeStatus (vd huy don da tra, nhan phong chua gan phong).
-const ALL_STATUSES: ReservationStatus[] = ["pending", "confirmed", "in_house", "checked_out", "no_show", "cancelled"];
-const statusOptions = (s: ReservationStatus): ReservationStatus[] => ALL_STATUSES.filter((x) => x !== s);
+// Chi cho doi sang trang thai hop le (giong trang chi tiet don) — don da
+// tra/huy/khong den thi khong con doi duoc nua.
+const VALID_TRANSITIONS: Record<ReservationStatus, ReservationStatus[]> = {
+  pending: ["confirmed", "cancelled", "no_show"],
+  confirmed: ["in_house", "cancelled", "no_show"],
+  in_house: ["checked_out"],
+  checked_out: [],
+  cancelled: [],
+  no_show: [],
+};
+const statusOptions = (s: ReservationStatus): ReservationStatus[] => VALID_TRANSITIONS[s] ?? [];
 // Buoc hien tai cua timeline: 0 = moi dat, 1 = da nhan phong, 2 = da tra phong.
 const timelineStage = (s: ReservationStatus) => (s === "in_house" ? 1 : s === "checked_out" ? 2 : 0);
 const HK_LABEL: Record<string, string> = { clean: "Sạch", dirty: "Chưa dọn", in_progress: "Đang dọn", out_of_order: "Ngừng bán" };
@@ -187,7 +196,12 @@ export default function ReservationsPage() {
   const extrasTotal = folioExtrasTotal(detailExtras);
   const totalDue = detail ? detail.totalAmount + extrasTotal : 0;
   const transferredAmount = detail?.transferredAmount ?? 0;
-  const balance = detail ? totalDue - detail.paidAmount - transferredAmount : 0;
+  // Don da huy / khach khong den thi khong con no — giong Tong quan (o do
+  // vong tinh tien bo qua han 2 trang thai nay). Chi don con hieu luc moi
+  // tinh tong phai thu tru da thu / da chuyen.
+  const balance = detail && detail.status !== "cancelled" && detail.status !== "no_show"
+    ? totalDue - detail.paidAmount - transferredAmount
+    : 0;
   const transferable = detail ? transferableAmount(detail, detailExtras, transferredAmount) : 0;
   const isChannelPay = detail?.paymentCollector === "channel_collect";
   // Ghi chu cu o cot note cua don (neu co) hien nhu 1 ghi chu dau tien.
@@ -650,8 +664,13 @@ export default function ReservationsPage() {
       });
       if (detailId === id) await loadDetailActivity(id);
     }
-    // Tra phong xong: phong dang Sach tu chuyen Chua don (helper khong bao gio lam hong viec tra phong).
-    if (ok && status === "checked_out") void markRoomsDirtyAfterCheckout(HOTEL_ID, r.roomNumbers);
+    // Tra phong xong: phong dang Sach tu chuyen Chua don. Doi ket qua va
+    // bao ngay neu khong chuyen duoc (truoc day loi bi nuot lang).
+    if (ok && status === "checked_out") {
+      const hk = await markRoomsDirtyAfterCheckout(HOTEL_ID, r.roomNumbers);
+      if (hk.error) setAlertMsg(`Đã trả phòng nhưng chưa chuyển phòng ${r.roomNumbers.join(", ")} sang Chưa dọn: ${hk.error} — chạy file SQL 22 trong Supabase rồi đổi tay ở trang Buồng phòng.`);
+      else if (r.roomNumbers.length > 0 && hk.flipped === 0 && r.roomNumbers.some((n) => catalog.rooms.find((rm) => rm.number === n)?.housekeepingStatus === "clean")) setAlertMsg(`Đã trả phòng nhưng phòng ${r.roomNumbers.join(", ")} vẫn đang Sạch — kiểm tra lại ở trang Buồng phòng.`);
+    }
   }
 
   async function saveEdit() {
@@ -906,6 +925,7 @@ export default function ReservationsPage() {
 
   // ---------- CSV export (really downloads a file) ----------
   function exportCsv(rows: Reservation[]) {
+    if (rows.length === 0) { showToast("Không có đơn nào để xuất.", "error"); return; }
     const header = "Reservation,Guest,Phone,Date Booked,Rooms,Room Type,Check-In,Check-Out,Nights,Total,Status,Source";
     const lines = rows.map((r) =>
       [r.id, r.guestName, r.guestPhone, fmtDate(r.createdAt), r.roomNumbers.join(" ") || "-", roomTypeName(r.roomTypeId),
@@ -919,6 +939,7 @@ export default function ReservationsPage() {
     a.download = "reservations.csv";
     a.click();
     URL.revokeObjectURL(url);
+    showToast(`Đã xuất ${rows.length} đơn ra file CSV — kiểm tra thư mục tải về của trình duyệt.`, "success");
   }
 
   async function applyBulk() {
@@ -952,6 +973,7 @@ export default function ReservationsPage() {
       if (detailId && okRows.some((r) => r.id === detailId)) await loadDetailActivity(detailId);
       queueChannexDates(okRows.flatMap((r) => stayDates(r.checkIn, r.checkOut)));
       setSelected(new Set());
+      showToast(`Đã huỷ ${okRows.length} đơn.`, "success");
     }
   }
 
@@ -966,9 +988,9 @@ export default function ReservationsPage() {
           (giong Cloudbeds), mo trang tao don 5 buoc. */}
       <div className="flex items-center justify-between">
         <h1 className="text-[28px] font-extrabold tracking-tight text-ink">Đặt phòng</h1>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 print:hidden">
           <button onClick={() => exportCsv(filtered)} className="flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-base text-ink shadow-sm hover:bg-[var(--nui-bg)]" title="Xuất toàn bộ danh sách đang lọc ra file CSV"><IconDownload className="h-4 w-4" /></button>
-          <button onClick={() => window.print()} className="flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-base text-ink shadow-sm hover:bg-[var(--nui-bg)]" title="In danh sách"><IconPrinter className="h-4 w-4" /></button>
+          <button onClick={() => { showToast("Đang mở hộp thoại in — chọn máy in rồi bấm In.", "success"); window.print(); }} className="flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-base text-ink shadow-sm hover:bg-[var(--nui-bg)]" title="In danh sách"><IconPrinter className="h-4 w-4" /></button>
         </div>
       </div>
 
@@ -1138,13 +1160,22 @@ export default function ReservationsPage() {
                 <button onClick={() => { setDetailId(null); setEditing(false); setExtending(false); }} className="cb-btn-ghost flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sm">✕</button>
               </div>
               <div ref={statusMenuRef} className="relative mt-3">
-                <button onClick={() => setStatusMenuOpen((v) => !v)} className="flex w-full items-center justify-between rounded-full border border-line bg-surface px-4 py-2 text-sm font-semibold text-ink">
-                  <span className="flex items-center gap-2">
-                    <span className={`inline-block h-2.5 w-2.5 rounded-full ${STATUS_STYLES[detail.status].split(" ")[0]}`} />
-                    {STATUS_LABELS[detail.status]}
-                  </span>
-                  <span className="text-muted">▾</span>
-                </button>
+                {statusOptions(detail.status).length === 0 ? (
+                  <div className="flex w-full items-center justify-between rounded-full border border-line bg-surface px-4 py-2 text-sm font-semibold text-ink">
+                    <span className="flex items-center gap-2">
+                      <span className={`inline-block h-2.5 w-2.5 rounded-full ${STATUS_STYLES[detail.status].split(" ")[0]}`} />
+                      {STATUS_LABELS[detail.status]}
+                    </span>
+                  </div>
+                ) : (
+                  <button onClick={() => setStatusMenuOpen((v) => !v)} className="flex w-full items-center justify-between rounded-full border border-line bg-surface px-4 py-2 text-sm font-semibold text-ink">
+                    <span className="flex items-center gap-2">
+                      <span className={`inline-block h-2.5 w-2.5 rounded-full ${STATUS_STYLES[detail.status].split(" ")[0]}`} />
+                      {STATUS_LABELS[detail.status]}
+                    </span>
+                    <span className="text-muted">▾</span>
+                  </button>
+                )}
                 {statusMenuOpen && (
                   <div className="absolute left-0 right-0 top-full z-40 mt-1 rounded-xl border border-line bg-surface py-1 shadow-lg">
                     {statusOptions(detail.status).length === 0 ? (
@@ -1162,8 +1193,10 @@ export default function ReservationsPage() {
               </div>
               <Link href={`/${HOTEL_ID}/reservations/${detail.id}`} className="mt-2 inline-block text-sm font-medium text-primary hover:underline">Mở trang chi tiết ↗</Link>
             </div>
-            {/* O khoa phong (LOCK2): duoi dau ngan keo, hien o moi tab. */}
-            {detail.roomNumbers.length > 0 && (
+            {/* O khoa phong (LOCK2): duoi dau ngan keo. */}
+            {/* O khoa phong chi co nghia khi don con hieu luc — don da tra /
+                da huy / khong den thi keo da bi chan san nen khoa khong co tac dung. */}
+            {["pending", "confirmed", "in_house"].includes(detail.status) && detail.roomNumbers.length > 0 && (
               <div className="space-y-2 border-b border-[var(--nui-bg)] p-4">
                 {detail.roomNumbers.map((n) => {
                 const locked = (detail.lockedRooms ?? []).includes(n);
@@ -1364,8 +1397,8 @@ export default function ReservationsPage() {
                   <div className="rounded-xl border border-line p-4">
                     <div className="flex items-center justify-between gap-3">
                       <div>
-                        <div className="text-lg font-bold text-ink">{fmt(detail.totalAmount - detail.paidAmount)}₫</div>
-                        <div className="text-xs text-muted">Còn nợ · Đã thu {fmt(detail.paidAmount)}₫ / Tổng {fmt(detail.totalAmount)}₫</div>
+                        <div className="text-lg font-bold text-ink">{fmt(balance)}₫</div>
+                        <div className="text-xs text-muted">Còn nợ · Đã thu {fmt(detail.paidAmount)}₫ / Tổng {fmt(totalDue)}₫</div>
                       </div>
                       <button onClick={() => setDetailTab("folio")} className="shrink-0 rounded-full border border-primary px-3 py-1.5 text-xs font-semibold text-primary hover:bg-primary-soft">+ Thu tiền</button>
                     </div>
@@ -1527,7 +1560,7 @@ export default function ReservationsPage() {
                   {transferredAmount > 0 && (
                     <div className="flex justify-between"><span className="text-muted">Đã chuyển sang phải thu</span><span className="font-semibold text-ink">{fmt(transferredAmount)}₫</span></div>
                   )}
-                  <div className="flex justify-between"><span className="font-semibold text-ink">Còn nợ</span><span className={`font-bold ${balance > 0 ? "text-danger" : "text-success"}`}>{balance > 0 ? fmt(balance) + "₫" : "Đã thanh toán đủ"}</span></div>
+                  <div className="flex justify-between"><span className="font-semibold text-ink">Còn nợ</span><span className={`font-bold ${balance > 0 ? "text-danger" : "text-success"}`}>{balance > 0 ? fmt(balance) + "₫" : detail.status === "cancelled" || detail.status === "no_show" ? "Không còn nợ" : "Đã thanh toán đủ"}</span></div>
                   {pendingTotal > 0 && (
                     <p className="text-xs text-muted">Trong đó {fmt(pendingTotal)}₫ là tiền phòng các đêm chưa tới (chờ ghi) — vẫn tính vào tổng phải thu và còn nợ, như Cloudbeds.</p>
                   )}

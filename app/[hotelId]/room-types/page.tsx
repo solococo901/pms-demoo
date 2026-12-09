@@ -1,27 +1,23 @@
 "use client";
 
-// NATEUI9 — app/[hotelId]/room-types/page.tsx (Loai phong)
-// 1 man hinh: moi loai phong la 1 dong mo rong duoc, phong vat ly nam trong dong do; doi sang token toi gian 2026-11-21.
-// Gia ban KHONG nam o day — nhap o Lich gia.
+// ACCOM2 — app/[hotelId]/room-types/page.tsx (Accommodations — tab Types + Amenities)
+// Tab Types: bang kieu Cloudbeds (thong ke, tim/loc, keo-tha, menu ⋮, Tags sua ngay trong bang).
+// Tab Amenities: tien ich tung loai phong — dropdown moi tien ich chon loai phong ap dung.
+// Suy luan (chua xac nhan tren Cloudbeds that): badge X/Y = so tien ich trong nhom da gan cho >= 1 loai.
+// Phong vat ly xem/sua o tab Units trong trang chi tiet. Gia ban KHONG nam o day — nhap o Lich gia.
 
-import { Fragment, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import type { Room, RoomType } from "@/lib/mock-data";
+import { ROOM_TYPE_LABELS, ROOM_AMENITY_GROUPS, inferRoomTypeLabel } from "@/lib/mock-data";
 import { useToast } from "@/components/Toast";
 
 const inputSm =
   "rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary";
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
-
-const HK_LABELS: Record<Room["housekeepingStatus"], string> = {
-  clean: "Sạch",
-  dirty: "Chưa dọn",
-  in_progress: "Đang dọn",
-  out_of_order: "Ngừng bán",
-};
 
 // Ma loai phong tu ten tieng Viet: bo dau, noi bang gach ngang ("Phòng Đôi" -> "phong-doi").
 function slugifyTypeName(name: string): string {
@@ -49,221 +45,31 @@ function autoCodeFromName(name: string): string {
   return code || "PHG";
 }
 
-// Sap xep so phong: so truoc (101 < 102 < 201), chu sau.
-function sortRoomNumbers(a: string, b: string): number {
-  const na = Number(a);
-  const nb = Number(b);
-  if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
-  return a.localeCompare(b);
-}
-
-// Doc o them nhieu phong: danh sach cach dau phay + khoang so ("101, 102, 105-110").
-function parseRoomSpec(text: string): { numbers: string[]; invalid: string[] } {
-  const numbers: string[] = [];
-  const invalid: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of text.split(/[,;\s]+/)) {
-    const tok = raw.trim();
-    if (!tok) continue;
-    const range = tok.match(/^(\d+)-(\d+)$/);
-    if (range) {
-      const a = parseInt(range[1], 10);
-      const b = parseInt(range[2], 10);
-      if (b < a || b - a > 500) {
-        invalid.push(tok);
-        continue;
-      }
-      for (let n = a; n <= b; n++) {
-        const s = String(n);
-        if (!seen.has(s)) {
-          seen.add(s);
-          numbers.push(s);
-        }
-      }
-    } else if (/^[A-Za-z0-9]+$/.test(tok)) {
-      if (!seen.has(tok)) {
-        seen.add(tok);
-        numbers.push(tok);
-      }
-    } else {
-      invalid.push(tok);
-    }
+// Icon don sac cho tung nhom tien ich (duong net, khong dung emoji).
+function AmenityGroupIcon({ title }: { title: string }) {
+  const cls = "h-4 w-4 shrink-0 text-ink";
+  if (title === "Phòng tắm") {
+    return (
+      <svg viewBox="0 0 24 24" className={cls} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3 12h18v2a5 5 0 0 1-5 5H8a5 5 0 0 1-5-5v-2Z" />
+        <path d="M6 12V6a2 2 0 0 1 4 0" />
+      </svg>
+    );
   }
-  return { numbers, invalid };
-}
-
-// Danh so tu dong: tu so bat dau, tao N phong lien tiep; so 0 o dau thi giu do dai ("001".."010").
-function autoNumbers(start: string, count: number): { numbers: string[]; invalid: string[] } {
-  const s = start.trim();
-  if (!/^\d+$/.test(s) || !Number.isFinite(count) || count < 1 || count > 500) {
-    return { numbers: [], invalid: s || count < 1 ? [s || "số lượng"] : [] };
+  if (title === "Ăn uống & thư giãn") {
+    return (
+      <svg viewBox="0 0 24 24" className={cls} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+        <path d="M5 8h11v6a5 5 0 0 1-5 5h-1a5 5 0 0 1-5-5V8Z" />
+        <path d="M16 9.5h1.5a2.5 2.5 0 0 1 0 5H16" />
+      </svg>
+    );
   }
-  const width = s.startsWith("0") ? s.length : 0;
-  const first = parseInt(s, 10);
-  const numbers: string[] = [];
-  for (let i = 0; i < count; i++) {
-    const n = String(first + i);
-    numbers.push(width > 0 ? n.padStart(width, "0") : n);
-  }
-  return { numbers, invalid: [] };
-}
-
-// Panel phong vat ly nam trong dong loai phong — dat o cap module
-// de React khong tao lai component moi lan ve lai (khong thi o nhap mat chu khi go).
-function TypeRoomsPanel(props: {
-  hotelId: string;
-  typeId: string;
-  rooms: Room[]; // phong cua loai nay (da loc + da sap xep)
-  totalRooms: number; // tong phong cua loai nay (chua loc)
-  allRoomNumbers: Set<string>;
-  roomTypes: RoomType[];
-  activeRoomNumbers: Set<string>;
-  onAddRooms: (typeId: string, numbers: string[]) => void;
-  onDeleteRoom: (number: string) => void;
-  onSetHK: (number: string, status: Room["housekeepingStatus"]) => void;
-  onMoveRoom: (number: string, newTypeId: string) => void;
-}) {
-  const [mode, setMode] = useState<"list" | "auto">("list");
-  const [listText, setListText] = useState("");
-  const [autoStart, setAutoStart] = useState("");
-  const [autoCount, setAutoCount] = useState(10);
-
-  const parsed = mode === "list" ? parseRoomSpec(listText) : autoNumbers(autoStart, autoCount);
-  const fresh = parsed.numbers.filter((n) => !props.allRoomNumbers.has(n));
-  const dups = parsed.numbers.filter((n) => props.allRoomNumbers.has(n));
-  const preview = fresh.slice(0, 8).join(", ") + (fresh.length > 8 ? ` … và ${fresh.length - 8} phòng nữa` : "");
-
-  function addRooms() {
-    if (fresh.length === 0) return;
-    props.onAddRooms(props.typeId, fresh);
-    setListText("");
-    setAutoStart("");
-  }
-
   return (
-    <div className="rounded-lg bg-[var(--nui-bg)] px-4 py-3">
-      <div className="flex flex-wrap items-center gap-3">
-        <span className="text-sm font-semibold text-ink">
-          Phòng của loại này ({props.totalRooms} phòng)
-        </span>
-        <Link
-          href={`/hotels/${props.hotelId}/room-types/${props.typeId}`}
-          className="text-[13px] font-medium text-primary hover:underline"
-        >
-          Sửa chi tiết loại phòng →
-        </Link>
-      </div>
-
-      {/* danh sach phong cua loai nay */}
-      {props.rooms.length === 0 ? (
-        <p className="mt-2 text-[13px] text-muted">
-          {props.totalRooms === 0
-            ? "Chưa có phòng nào — thêm phòng ở ô dưới."
-            : "Không có phòng nào khớp với bộ lọc."}
-        </p>
-      ) : (
-        <div className="mt-2">
-          {props.rooms.map((r) => (
-            <div key={r.number} className="flex flex-wrap items-center gap-2 border-b border-line py-1.5 last:border-b-0">
-              <span className="w-16 font-bold text-ink">{r.number}</span>
-              <select
-                className="rounded-lg border border-line bg-surface px-2 py-1 text-[13px] outline-none focus:border-primary"
-                value={r.housekeepingStatus}
-                onChange={(e) => props.onSetHK(r.number, e.target.value as Room["housekeepingStatus"])}
-                title="Trạng thái dọn phòng"
-              >
-                {(Object.keys(HK_LABELS) as Room["housekeepingStatus"][]).map((s) => (
-                  <option key={s} value={s}>{HK_LABELS[s]}</option>
-                ))}
-              </select>
-              <select
-                className="max-w-56 rounded-lg border border-line bg-surface px-2 py-1 text-[13px] outline-none focus:border-primary"
-                value={r.roomTypeId}
-                onChange={(e) => props.onMoveRoom(r.number, e.target.value)}
-                title="Chuyển phòng sang loại khác"
-              >
-                {props.roomTypes.map((t) => (
-                  <option key={t.id} value={t.id}>{t.name}</option>
-                ))}
-              </select>
-              <button
-                onClick={() => props.onDeleteRoom(r.number)}
-                className="ml-auto text-[13px] font-medium text-danger hover:underline"
-                title={props.activeRoomNumbers.has(r.number) ? "Phòng đang có đơn đang hiệu lực — không xoá được" : "Xoá phòng này"}
-              >
-                Xoá
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* them nhieu phong 1 lan */}
-      <div className="mt-3 border-t border-line pt-3">
-        <div className="flex gap-1">
-          <button
-            onClick={() => setMode("list")}
-            className={`rounded-full px-3 py-1 text-[13px] font-medium ${mode === "list" ? "bg-primary text-white" : "bg-surface text-ink"}`}
-          >
-            Danh sách / khoảng số
-          </button>
-          <button
-            onClick={() => setMode("auto")}
-            className={`rounded-full px-3 py-1 text-[13px] font-medium ${mode === "auto" ? "bg-primary text-white" : "bg-surface text-ink"}`}
-          >
-            Đánh số tự động
-          </button>
-        </div>
-        {mode === "list" ? (
-          <div className="mt-2 flex flex-wrap gap-2">
-            <input
-              className={`${inputSm} min-w-64 flex-1`}
-              placeholder="Số phòng — VD: 101, 102, 105-110"
-              value={listText}
-              onChange={(e) => setListText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") addRooms();
-              }}
-            />
-            <button className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50" onClick={addRooms} disabled={fresh.length === 0}>
-              + Thêm phòng
-            </button>
-          </div>
-        ) : (
-          <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-ink">
-            <span>Từ số</span>
-            <input
-              className={`${inputSm} w-24`}
-              placeholder="VD: 301"
-              value={autoStart}
-              onChange={(e) => setAutoStart(e.target.value)}
-            />
-            <span>tạo</span>
-            <input
-              type="number"
-              min={1}
-              max={500}
-              className={`${inputSm} w-20`}
-              value={autoCount}
-              onChange={(e) => setAutoCount(Number(e.target.value))}
-            />
-            <span>phòng</span>
-            <button className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50" onClick={addRooms} disabled={fresh.length === 0}>
-              + Thêm phòng
-            </button>
-          </div>
-        )}
-        {fresh.length > 0 && (
-          <p className="mt-1.5 text-[13px] text-success">Sẽ tạo {fresh.length} phòng: {preview}</p>
-        )}
-        {dups.length > 0 && (
-          <p className="mt-1 text-[13px] text-warning">Đã có rồi, sẽ bỏ qua: {dups.slice(0, 8).join(", ")}{dups.length > 8 ? ` … và ${dups.length - 8} số nữa` : ""}</p>
-        )}
-        {parsed.invalid.length > 0 && (
-          <p className="mt-1 text-[13px] text-danger">Không hiểu: {parsed.invalid.slice(0, 8).join(", ")} — chỉ nhận số, dấu phẩy và khoảng (VD: 105-110).</p>
-        )}
-      </div>
-    </div>
+    <svg viewBox="0 0 24 24" className={cls} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2 20v-8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8" />
+      <path d="M2 17h20" />
+      <path d="M6 10V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v4" />
+    </svg>
   );
 }
 
@@ -286,18 +92,38 @@ export default function HotelRoomTypesPage() {
   // Trang thai tu dong luu (luu am tham 600ms sau moi thay doi).
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const loadedRef = useRef(false);
+  // details goc da tai (de luu gop — khong xoa key ma trang khac quan, vd nameEn).
+  const loadedDetailsRef = useRef<Record<string, Record<string, any>>>({});
 
   // ----- toolbar state -----
   const [typeSearch, setTypeSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "inactive">("all");
-  const [hkFilter, setHkFilter] = useState<"all" | Room["housekeepingStatus"]>("all");
+  const [privacyFilter, setPrivacyFilter] = useState<"all" | "private" | "shared">("all");
+  const [physicalFilter, setPhysicalFilter] = useState<"all" | "physical" | "virtual">("all");
   const [showAddType, setShowAddType] = useState(false);
-  // Loai phong nao dang mo rong (xem phong ben trong).
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  // ----- sua Tags ngay trong bang -----
+  const [editingTagsId, setEditingTagsId] = useState<string | null>(null);
+  const [tagsDraft, setTagsDraft] = useState("");
+  const tagsCancelRef = useRef(false);
+
+  // ----- tab Amenities hang loat -----
+  const [subTab, setSubTab] = useState<"types" | "amenities">("types");
+  const [amenSearch, setAmenSearch] = useState("");
+  const [amenOnlyAssigned, setAmenOnlyAssigned] = useState(false);
+  const [openAmenGroups, setOpenAmenGroups] = useState<string[]>([ROOM_AMENITY_GROUPS[0].title]);
+  const [openAmenKey, setOpenAmenKey] = useState<string | null>(null);
+
+  // ----- thu tu keo-tha (ban nhap, chua luu) -----
+  const [displayOrder, setDisplayOrder] = useState<string[]>([]);
+  const [orderDirty, setOrderDirty] = useState(false);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
 
   // ----- form tao loai phong -----
   const [typeName, setTypeName] = useState("");
   const [typeCode, setTypeCode] = useState("");
+  const [typeLabel, setTypeLabel] = useState("");
+  const [labelTouched, setLabelTouched] = useState(false);
   const [typeAdults, setTypeAdults] = useState(2);
   const [typeChildren, setTypeChildren] = useState(0);
   const [typeBed, setTypeBed] = useState("");
@@ -324,8 +150,10 @@ export default function HotelRoomTypesPage() {
       setHotelName(hotelRes.data.name);
       setHotelCode(hotelRes.data.code ?? undefined);
       setHotelStars(hotelRes.data.star_rating ?? undefined);
+      const detailsMap: Record<string, Record<string, any>> = {};
       const types: RoomType[] = (typesRes.data ?? []).map((t) => {
         const d = (t.details ?? {}) as Record<string, any>;
+        detailsMap[t.id] = d;
         return {
           id: t.id, code: t.code ?? undefined, name: t.name,
           maxOccupancy: t.max_occupancy, maxAdults: t.max_adults, maxChildren: t.max_children,
@@ -333,13 +161,24 @@ export default function HotelRoomTypesPage() {
           bedConfig: t.bed_config ?? "—", priceFloor: t.min_price ?? undefined, priceCeiling: t.max_price ?? undefined,
           descriptionVi: t.description_vi ?? undefined, descriptionEn: t.description_en ?? undefined,
           views: d.views ?? [], bedOptions: d.bedOptions ?? [], photos: d.photos ?? [], amenities: d.amenities ?? [],
+          label: typeof d.label === "string" ? d.label : undefined,
+          adultsIncluded: d.adultsIncluded ?? undefined,
+          childrenIncluded: d.childrenIncluded ?? undefined,
+          tags: d.tags ?? [],
+          areas: d.areas ?? undefined,
+          sortOrder: t.sort_order ?? undefined,
           active: t.active !== false,
         };
       });
+      loadedDetailsRef.current = detailsMap;
+      // Thu tu hien thi: sort_order (chua co thi xuong cuoi) roi den ten.
+      types.sort((a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999) || a.name.localeCompare(b.name));
       setRoomTypes(types);
+      setDisplayOrder(types.map((t) => t.id));
       setRooms((roomsRes.data ?? []).map((r) => ({
         number: r.number, roomTypeId: r.room_type_id,
         housekeepingStatus: (r.housekeeping_status ?? "clean") as Room["housekeepingStatus"],
+        doorlockId: r.doorlock_id ?? undefined,
       })));
       setPlanTypeIds(new Set((planTypesRes.data ?? []).map((p) => p.room_type_id)));
 
@@ -366,7 +205,15 @@ export default function HotelRoomTypesPage() {
         min_price: rt.priceFloor ?? null, max_price: rt.priceCeiling ?? null,
         description_vi: rt.descriptionVi ?? null, description_en: rt.descriptionEn ?? null,
         active: rt.active !== false,
-        details: { views: rt.views ?? [], bedOptions: rt.bedOptions ?? [], photos: rt.photos ?? [], amenities: rt.amenities ?? [] },
+        sort_order: rt.sortOrder ?? null,
+        // Luu gop details: giu key trang khac quan (vd nameEn o trang chi tiet).
+        details: {
+          ...(loadedDetailsRef.current[rt.id] ?? {}),
+          views: rt.views ?? [], bedOptions: rt.bedOptions ?? [], photos: rt.photos ?? [], amenities: rt.amenities ?? [],
+          label: rt.label ?? null, tags: rt.tags ?? [],
+          areas: rt.areas ?? { sleeping: [], bathrooms: [] },
+          adultsIncluded: rt.adultsIncluded ?? null, childrenIncluded: rt.childrenIncluded ?? null,
+        },
       }));
       if (typeRows.length > 0) {
         const { error } = await supabase.from("room_types").upsert(typeRows);
@@ -383,7 +230,7 @@ export default function HotelRoomTypesPage() {
       const roomRows = rooms.map((r) => ({
         id: `${id}-${r.number}`, hotel_id: id, account_id: ACCOUNT_ID,
         room_type_id: r.roomTypeId, number: r.number, floor: Number(r.number.charAt(0)) || 1,
-        housekeeping_status: r.housekeepingStatus,
+        housekeeping_status: r.housekeepingStatus, doorlock_id: r.doorlockId ?? null,
       }));
       if (roomRows.length > 0) {
         const { error } = await supabase.from("rooms").upsert(roomRows);
@@ -407,6 +254,7 @@ export default function HotelRoomTypesPage() {
     if (roomTypes.some((t) => (t.code ?? "").toUpperCase() === code)) { showToast(`Mã "${code}" đã có — đổi mã khác.`, "error"); return; }
     const size = typeSize.trim() === "" ? undefined : Number(typeSize);
     if (size !== undefined && (!Number.isFinite(size) || size <= 0)) { showToast("Diện tích phải là số lớn hơn 0.", "error"); return; }
+    const label = labelTouched && typeLabel ? typeLabel : inferRoomTypeLabel(typeName);
     setRoomTypes((p) => [
       ...p,
       {
@@ -416,86 +264,169 @@ export default function HotelRoomTypesPage() {
         maxOccupancy: typeAdults + typeChildren,
         maxAdults: typeAdults,
         maxChildren: typeChildren,
+        adultsIncluded: typeAdults,
+        childrenIncluded: typeChildren,
         bedConfig: typeBed.trim() || "—",
         sizeM2: size,
         descriptionVi: typeDesc.trim() || undefined,
+        label,
+        tags: [],
+        sortOrder: p.length,
         active: true,
       },
     ]);
-    // Mo luon phan phong cua loai moi de them phong ngay.
-    setExpandedIds((p) => new Set(p).add(newId));
-    setTypeName(""); setTypeCode(""); setTypeBed(""); setTypeSize(""); setTypeDesc("");
+    setDisplayOrder((p) => [...p, newId]);
+    setTypeName(""); setTypeCode(""); setTypeLabel(""); setLabelTouched(false);
+    setTypeBed(""); setTypeSize(""); setTypeDesc("");
     setTypeAdults(2); setTypeChildren(0);
     setShowAddType(false);
+    showToast(`Đã tạo loại phòng "${typeName.trim()}" — bấm tên loại phòng để thêm phòng vật lý ở tab Units.`, "success");
+  }
+
+  // Sua Tags ngay trong bang: Enter / bam ra ngoai thi luu (qua luu tu dong),
+  // Esc thi huy. Co huy de bo qua lan blur khi input bi go khoi DOM.
+  function commitTags(t: RoomType) {
+    if (tagsCancelRef.current) { tagsCancelRef.current = false; return; }
+    const tags = tagsDraft.split(",").map((s) => s.trim()).filter(Boolean);
+    setRoomTypes((prev) => prev.map((x) => (x.id === t.id ? { ...x, tags } : x)));
+    setEditingTagsId(null);
+  }
+
+  function copyRoomType(t: RoomType) {
+    let baseId = slugifyTypeName(t.name + " ban sao");
+    let newId = baseId;
+    let n = 2;
+    while (roomTypes.some((x) => x.id === newId)) { newId = `${baseId}-${n}`; n++; }
+    let newCode = ((t.code ?? autoCodeFromName(t.name)) + "C").toUpperCase();
+    let m = 2;
+    while (roomTypes.some((x) => (x.code ?? "").toUpperCase() === newCode)) { newCode = `${(t.code ?? autoCodeFromName(t.name)).toUpperCase()}C${m}`; m++; }
+    const copy: RoomType = {
+      ...t,
+      id: newId,
+      code: newCode,
+      name: `${t.name} (bản sao)`,
+      views: [...(t.views ?? [])],
+      bedOptions: [...(t.bedOptions ?? [])],
+      photos: (t.photos ?? []).map((p) => ({ ...p })),
+      amenities: [...(t.amenities ?? [])],
+      tags: [...(t.tags ?? [])],
+      areas: t.areas
+        ? { sleeping: (t.areas.sleeping ?? []).map((s) => ({ ...s })), bathrooms: (t.areas.bathrooms ?? []).map((b) => ({ ...b })) }
+        : undefined,
+      sortOrder: roomTypes.length,
+      active: true,
+    };
+    setRoomTypes((p) => [...p, copy]);
+    setDisplayOrder((p) => [...p, newId]);
+    setOpenMenuId(null);
+    showToast(`Đã sao chép thành "${copy.name}" (chưa có phòng nào) — sửa tên/mã ở trang chi tiết nếu cần.`, "success");
   }
 
   function deleteRoomType(typeId: string) {
-    if (rooms.some((r) => r.roomTypeId === typeId)) { showToast("Không xoá được: khách sạn này vẫn còn phòng thuộc loại đó — chuyển hoặc xoá hết phòng của loại này trước.", "error"); return; }
+    if (rooms.some((r) => r.roomTypeId === typeId)) { showToast("Không xoá được: khách sạn này vẫn còn phòng thuộc loại đó — chuyển hoặc xoá hết phòng của loại này trước (tab Units trong trang chi tiết).", "error"); return; }
     if (planTypeIds.has(typeId)) { showToast("Không xoá được: vẫn còn gói giá thuộc loại này.", "error"); return; }
     setRoomTypes((p) => p.filter((t) => t.id !== typeId));
-    setExpandedIds((p) => {
-      const s = new Set(p);
-      s.delete(typeId);
-      return s;
-    });
+    setDisplayOrder((p) => p.filter((x) => x !== typeId));
+    setOpenMenuId(null);
   }
 
-  function addRoomsBulk(typeId: string, numbers: string[]) {
-    setRooms((p) => [
-      ...p,
-      ...numbers.map((n) => ({ number: n, roomTypeId: typeId, housekeepingStatus: "clean" as Room["housekeepingStatus"] })),
-    ]);
+  // ----- luu thu tu keo-tha (1 lan, sau khi bam nut) -----
+  async function saveOrder() {
+    setSaveState("saving");
+    for (let i = 0; i < displayOrder.length; i++) {
+      const { error } = await supabase.from("room_types").update({ sort_order: i }).eq("id", displayOrder[i]);
+      if (error) { setDbError(error.message); setSaveState("error"); return; }
+    }
+    setRoomTypes((p) => p.map((t) => ({ ...t, sortOrder: displayOrder.indexOf(t.id) })));
+    setOrderDirty(false);
+    setSaveState("saved");
+    showToast("Đã lưu thứ tự loại phòng.", "success");
   }
 
-  function deleteRoom(number: string) {
-    if (activeRoomNumbers.has(number))
-      showToast(`Không xoá được: phòng ${number} đang có đơn đang hiệu lực.`, "error");
-      return;
-    setRooms((p) => p.filter((r) => r.number !== number));
+  function resetOrder() {
+    const saved = [...roomTypes]
+      .sort((a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999) || a.name.localeCompare(b.name))
+      .map((t) => t.id);
+    setDisplayOrder(saved);
+    setOrderDirty(false);
   }
 
-  function toggleExpand(typeId: string) {
-    setExpandedIds((p) => {
-      const s = new Set(p);
-      if (s.has(typeId)) s.delete(typeId);
-      else s.add(typeId);
-      return s;
-    });
+  // ----- tab Amenities: loai phong nao ap dung 1 tien ich -----
+  function amenTypeIds(amenKey: string): string[] {
+    return roomTypes.filter((t) => (t.amenities ?? []).includes(amenKey)).map((t) => t.id);
   }
+  // Tick/bo tick 1 loai phong cho 1 tien ich — luu qua luu tu dong 600ms da co.
+  function toggleAmenityForType(amenKey: string, typeId: string) {
+    setRoomTypes((prev) => prev.map((t) => {
+      if (t.id !== typeId) return t;
+      const cur = t.amenities ?? [];
+      return { ...t, amenities: cur.includes(amenKey) ? cur.filter((k) => k !== amenKey) : [...cur, amenKey] };
+    }));
+  }
+  function toggleAmenGroup(title: string) {
+    setOpenAmenGroups((p) => (p.includes(title) ? p.filter((x) => x !== title) : [...p, title]));
+  }
+  // Dong dropdown tien ich khi bam Esc.
+  useEffect(() => {
+    if (!openAmenKey) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpenAmenKey(null); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openAmenKey]);
 
-  // ----- filtering: tim khop ca ten loai, ma loai VA so phong -----
+  // ----- filtering -----
   const q = typeSearch.trim().toLowerCase();
-  const allRoomNumbers = new Set(rooms.map((r) => r.number));
+  // Phase 1: moi loai phong deu la Private + Physical (khong co dorm, khong co phong ao).
+  const dragLocked = q !== "" || privacyFilter !== "all" || physicalFilter !== "all";
+
+  const orderedTypes = displayOrder
+    .map((typeId) => roomTypes.find((t) => t.id === typeId))
+    .filter((t): t is RoomType => !!t);
+
+  const shownTypes = orderedTypes.filter((t) => {
+    if (q && !t.name.toLowerCase().includes(q) && !(t.code ?? "").toLowerCase().includes(q)) return false;
+    if (privacyFilter === "shared") return false;
+    if (physicalFilter === "virtual") return false;
+    return true;
+  });
 
   function roomsOfType(t: RoomType): Room[] {
     return rooms.filter((r) => r.roomTypeId === t.id);
   }
 
-  const shownTypes = roomTypes.filter((t) => {
-    const nameMatch = !q || t.name.toLowerCase().includes(q) || (t.code ?? "").toLowerCase().includes(q);
-    const roomMatch = !!q && roomsOfType(t).some((r) => r.number.toLowerCase().includes(q));
-    if (q && !nameMatch && !roomMatch) return false;
-    if (statusFilter === "active" && !(t.active ?? true)) return false;
-    if (statusFilter === "inactive" && (t.active ?? true)) return false;
-    if (hkFilter !== "all" && !roomsOfType(t).some((r) => r.housekeepingStatus === hkFilter)) return false;
-    return true;
-  });
-
-  // Phong trong panel: tim theo so phong thi chi hien phong khop; tim theo ten loai thi hien het.
-  function shownRoomsOfType(t: RoomType): Room[] {
-    const nameMatch = !q || t.name.toLowerCase().includes(q) || (t.code ?? "").toLowerCase().includes(q);
-    let list = roomsOfType(t);
-    if (q && !nameMatch) list = list.filter((r) => r.number.toLowerCase().includes(q));
-    if (hkFilter !== "all") list = list.filter((r) => r.housekeepingStatus === hkFilter);
-    return [...list].sort((a, b) => sortRoomNumbers(a.number, b.number));
+  // ----- keo-tha doi thu tu -----
+  function onDropOn(targetId: string) {
+    if (!dragId || dragId === targetId) { setDragId(null); setDragOverId(null); return; }
+    setDisplayOrder((p) => {
+      const next = p.filter((x) => x !== dragId);
+      const idx = next.indexOf(targetId);
+      next.splice(idx < 0 ? next.length : idx, 0, dragId);
+      return next;
+    });
+    setOrderDirty(true);
+    setDragId(null);
+    setDragOverId(null);
   }
 
-  // Go so phong thi tu mo loai chua phong do ra.
-  function isExpanded(t: RoomType): boolean {
-    if (expandedIds.has(t.id)) return true;
-    if (q) return roomsOfType(t).some((r) => r.number.toLowerCase().includes(q));
-    return false;
-  }
+  const totalUnits = rooms.length;
+
+  // ----- tab Amenities: nhom hien sau khi tim/loc -----
+  // Tim khong dau: dung slugify co san (bo dau + noi bang "-"), bo het "-" roi so sanh.
+  const amenQ = slugifyTypeName(amenSearch).split("-").join("");
+  const amenFiltering = amenQ !== "" || amenOnlyAssigned;
+  const amenGroupsVisible = ROOM_AMENITY_GROUPS.map((g) => {
+    const items = g.items.filter((item) => {
+      if (amenQ && !slugifyTypeName(item.label).split("-").join("").includes(amenQ)) return false;
+      if (amenOnlyAssigned && amenTypeIds(item.key).length === 0) return false;
+      return true;
+    });
+    return {
+      title: g.title,
+      items,
+      total: g.items.length,
+      assignedCount: g.items.filter((item) => amenTypeIds(item.key).length > 0).length,
+    };
+  }).filter((g) => g.items.length > 0);
 
   return (
     <div>
@@ -520,66 +451,91 @@ export default function HotelRoomTypesPage() {
       {loading && <p className="mt-3 text-sm text-muted">Đang tải dữ liệu từ Supabase...</p>}
       {dbError && <p className="mt-3 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">Lỗi cơ sở dữ liệu: {dbError}</p>}
 
-      {/* ===== LOAI PHONG + PHONG VAT LY (1 man hinh) ===== */}
+      {/* ===== ACCOMMODATIONS — TAB TYPES ===== */}
       <div className="cb-card mt-5 p-5">
         <div className="flex flex-wrap items-center gap-3">
-          <h2 className="text-base font-bold text-ink">Loại phòng</h2>
-          <div className="ml-auto flex items-center gap-2">
-            <button
-              onClick={() => setExpandedIds(new Set(shownTypes.map((t) => t.id)))}
-              className="rounded-lg border border-line bg-surface px-3 py-2 text-[13px] font-medium text-ink hover:bg-[var(--nui-bg)]"
-            >
-              Mở tất cả
-            </button>
-            <button
-              onClick={() => setExpandedIds(new Set())}
-              className="rounded-lg border border-line bg-surface px-3 py-2 text-[13px] font-medium text-ink hover:bg-[var(--nui-bg)]"
-            >
-              Thu tất cả
-            </button>
-            <button onClick={() => setShowAddType((v) => !v)} className="cb-btn-primary px-4 py-2 text-sm">
-              + Thêm loại phòng
-            </button>
+          <h2 className="text-base font-bold text-ink">Accommodations</h2>
+          {subTab === "types" && (
+            <div className="ml-auto">
+              <button onClick={() => setShowAddType((v) => !v)} className="cb-btn-primary px-4 py-2 text-sm transition hover:brightness-95 active:scale-95">
+                + Accommodation type
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="mt-3 flex gap-1 border-b border-line">
+          <button
+            type="button"
+            onClick={() => { setSubTab("types"); setOpenAmenKey(null); }}
+            className={`border-b-2 px-4 py-2 text-sm transition hover:text-[var(--cb-text)] active:scale-95 ${subTab === "types" ? "border-primary font-semibold text-primary" : "border-transparent text-muted"}`}
+          >
+            Types
+          </button>
+          <button
+            type="button"
+            onClick={() => { setSubTab("amenities"); setOpenAmenKey(null); }}
+            className={`border-b-2 px-4 py-2 text-sm transition hover:text-[var(--cb-text)] active:scale-95 ${subTab === "amenities" ? "border-primary font-semibold text-primary" : "border-transparent text-muted"}`}
+          >
+            Amenities
+          </button>
+        </div>
+
+        {subTab === "types" && (<>
+        {/* thong ke dau trang */}
+        <div className="mt-4 grid gap-3 sm:grid-cols-2">
+          <div className="flex items-center gap-8 rounded-xl border border-line px-5 py-4">
+            <div>
+              <div className="text-xs text-muted">Total types</div>
+              <div className="mt-0.5 text-xl font-bold text-ink">{roomTypes.length}</div>
+            </div>
+            <div>
+              <div className="text-xs text-muted">Total units</div>
+              <div className="mt-0.5 text-xl font-bold text-ink">{totalUnits}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-8 rounded-xl border border-line px-5 py-4">
+            <div>
+              <div className="text-xs text-muted">Private units</div>
+              <div className="mt-0.5 text-xl font-bold text-ink">{totalUnits}</div>
+            </div>
+            <div>
+              <div className="text-xs text-muted">Shared units</div>
+              <div className="mt-0.5 text-xl font-bold text-ink">0</div>
+            </div>
           </div>
         </div>
-        <p className="mt-0.5 text-sm text-muted">Mỗi loại phòng có mã ngắn để khớp nối với các kênh bán. Tắt công tắc = ngừng bán mà không xoá dữ liệu. Bấm mũi tên ▸ ở đầu dòng để xem phòng vật lý của loại đó.</p>
 
-        {/* toolbar: tim kiem + loc trang thai + loc don phong */}
-        <div className="mt-4 flex flex-wrap items-center gap-4">
+        {/* toolbar: tim kiem + loc */}
+        <div className="mt-4 flex flex-wrap items-center gap-3">
           <input
             className={`${inputSm} min-w-64 flex-1`}
-            placeholder="Tìm mã / tên loại phòng / số phòng"
+            placeholder="Tìm theo tên hoặc mã loại phòng"
             value={typeSearch}
             onChange={(e) => setTypeSearch(e.target.value)}
           />
-          <div className="flex items-center gap-4 text-sm text-ink">
-            <label className="flex items-center gap-1.5">
-              <input type="radio" name="typeStatus" checked={statusFilter === "all"} onChange={() => setStatusFilter("all")} className="h-4 w-4 accent-primary" />
-              Tất cả
-            </label>
-            <label className="flex items-center gap-1.5">
-              <input type="radio" name="typeStatus" checked={statusFilter === "active"} onChange={() => setStatusFilter("active")} className="h-4 w-4 accent-primary" />
-              Đang hoạt động
-            </label>
-            <label className="flex items-center gap-1.5">
-              <input type="radio" name="typeStatus" checked={statusFilter === "inactive"} onChange={() => setStatusFilter("inactive")} className="h-4 w-4 accent-primary" />
-              Ngừng hoạt động
-            </label>
-          </div>
-          <select
-            className={inputSm}
-            value={hkFilter}
-            onChange={(e) => setHkFilter(e.target.value as "all" | Room["housekeepingStatus"])}
-            title="Lọc theo trạng thái dọn phòng"
-          >
-            <option value="all">Mọi trạng thái dọn phòng</option>
-            {(Object.keys(HK_LABELS) as Room["housekeepingStatus"][]).map((s) => (
-              <option key={s} value={s}>{HK_LABELS[s]}</option>
-            ))}
+          <select className={inputSm} value={privacyFilter} onChange={(e) => setPrivacyFilter(e.target.value as "all" | "private" | "shared")} title="Lọc theo quyền riêng tư">
+            <option value="all">Privacy: All</option>
+            <option value="private">Private</option>
+            <option value="shared">Shared</option>
+          </select>
+          <select className={inputSm} value={physicalFilter} onChange={(e) => setPhysicalFilter(e.target.value as "all" | "physical" | "virtual")} title="Lọc theo phòng vật lý hay phòng ảo">
+            <option value="all">Physical or Virtual: All</option>
+            <option value="physical">Physical</option>
+            <option value="virtual">Virtual</option>
           </select>
         </div>
+        {dragLocked && (
+          <p className="mt-2 text-xs text-muted">Đang tìm kiếm hoặc lọc — tắt tìm kiếm/bộ lọc để kéo đổi thứ tự loại phòng.</p>
+        )}
+        {orderDirty && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg bg-primary-soft px-3 py-2 text-sm text-ink">
+            <span>Đã đổi thứ tự — bấm Lưu thứ tự để ghi lại.</span>
+            <button onClick={saveOrder} className="cb-btn-primary px-3 py-1.5 text-xs transition hover:brightness-95 active:scale-95">Lưu thứ tự</button>
+            <button onClick={resetOrder} className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-[var(--nui-bg)] active:scale-95">Hoàn tác</button>
+          </div>
+        )}
 
-        {/* form tao loai phong (co nhan ro rang, khong chen chuc) */}
+        {/* form tao loai phong */}
         {showAddType && (
           <div className="mt-4 rounded-lg border border-line bg-[var(--nui-bg)] p-4">
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -592,16 +548,29 @@ export default function HotelRoomTypesPage() {
                 <input className={`${inputSm} mt-1 w-full`} placeholder="VD: DLX — để trống: tự lấy từ tên (Phòng Đôi → PD)" value={typeCode} onChange={(e) => setTypeCode(e.target.value.toUpperCase())} />
               </label>
               <label className="text-xs font-medium text-muted">
+                Label (tên chuẩn)
+                <select
+                  className={`${inputSm} mt-1 w-full`}
+                  value={labelTouched ? typeLabel : ""}
+                  onChange={(e) => { setTypeLabel(e.target.value); setLabelTouched(true); }}
+                >
+                  <option value="">Tự động theo tên ({inferRoomTypeLabel(typeName) || "Standard Room"})</option>
+                  {ROOM_TYPE_LABELS.map((l) => (
+                    <option key={l} value={l}>{l}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-xs font-medium text-muted">
+                Kiểu giường
+                <input className={`${inputSm} mt-1 w-full`} placeholder="VD: King / 2 giường đơn" value={typeBed} onChange={(e) => setTypeBed(e.target.value)} />
+              </label>
+              <label className="text-xs font-medium text-muted">
                 Người lớn tối đa
                 <input type="number" min={1} className={`${inputSm} mt-1 w-full`} value={typeAdults} onChange={(e) => setTypeAdults(Number(e.target.value))} />
               </label>
               <label className="text-xs font-medium text-muted">
                 Trẻ em tối đa
                 <input type="number" min={0} className={`${inputSm} mt-1 w-full`} value={typeChildren} onChange={(e) => setTypeChildren(Number(e.target.value))} />
-              </label>
-              <label className="text-xs font-medium text-muted">
-                Kiểu giường
-                <input className={`${inputSm} mt-1 w-full`} placeholder="VD: King / 2 giường đơn" value={typeBed} onChange={(e) => setTypeBed(e.target.value)} />
               </label>
               <label className="text-xs font-medium text-muted">
                 Diện tích (m²)
@@ -613,15 +582,15 @@ export default function HotelRoomTypesPage() {
               </label>
             </div>
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              <button className="cb-btn-primary px-4 py-2 text-sm" onClick={addRoomType}>+ Thêm loại phòng</button>
+              <button className="cb-btn-primary px-4 py-2 text-sm transition hover:brightness-95 active:scale-95" onClick={addRoomType}>+ Thêm loại phòng</button>
               <button
-                className="rounded-lg border border-line bg-surface px-4 py-2 text-sm font-medium text-ink"
+                className="rounded-lg border border-line bg-surface px-4 py-2 text-sm font-medium text-ink transition hover:bg-[var(--nui-bg)] active:scale-95"
                 onClick={() => setShowAddType(false)}
               >
                 Huỷ
               </button>
               <span className="text-xs text-muted">
-                Giá bán nhập ở <Link href={`/${id}/rates`} className="font-medium text-primary hover:underline">Lịch giá</Link> sau khi tạo loại phòng.
+                Giá bán nhập ở <Link href={`/${id}/rates`} className="font-medium text-primary hover:underline">Lịch giá</Link> sau khi tạo loại phòng. Số khách gồm trong giá mặc định bằng sức chứa tối đa — sửa ở trang chi tiết nếu cần.
               </span>
             </div>
           </div>
@@ -631,97 +600,247 @@ export default function HotelRoomTypesPage() {
           <thead>
             <tr className="border-b border-[var(--nui-bg)] text-left text-xs uppercase tracking-wide text-muted">
               <th className="w-8 py-2 pr-1 font-semibold"></th>
-              <th className="py-2 pr-3 font-semibold">STT</th>
-              <th className="py-2 pr-3 font-semibold">Mã phòng</th>
-              <th className="py-2 pr-3 font-semibold">Tên phòng</th>
-              <th className="py-2 pr-3 font-semibold">Sức chứa</th>
-              <th className="py-2 pr-3 font-semibold">Giường</th>
-              <th className="py-2 pr-3 font-semibold">Tổng số phòng</th>
-              <th className="py-2 pr-3 font-semibold">Trạng thái</th>
-              <th className="py-2 text-right font-semibold">Thao tác</th>
+              <th className="py-2 pr-3 font-semibold">#</th>
+              <th className="py-2 pr-3 font-semibold">Name</th>
+              <th className="py-2 pr-3 font-semibold">Code</th>
+              <th className="py-2 pr-3 font-semibold">Max unit occupancy</th>
+              <th className="py-2 pr-3 font-semibold">Total units</th>
+              <th className="py-2 pr-3 font-semibold">Tags</th>
+              <th className="py-2 pr-3 font-semibold">Privacy</th>
+              <th className="w-10 py-2 text-right font-semibold"></th>
             </tr>
           </thead>
           <tbody>
             {shownTypes.map((t, i) => {
-              const open = isExpanded(t);
               const typeRooms = roomsOfType(t);
+              const menuOpen = openMenuId === t.id;
               return (
-                <Fragment key={t.id}>
-                  <tr className="border-b border-[var(--nui-bg)] align-top">
-                    <td className="py-2.5 pr-1">
+                <tr
+                  key={t.id}
+                  draggable={!dragLocked && editingTagsId !== t.id}
+                  onDragStart={(e) => { e.dataTransfer.setData("text/plain", t.id); setDragId(t.id); }}
+                  onDragEnd={() => { setDragId(null); setDragOverId(null); }}
+                  onDragOver={(e) => { if (dragId && dragId !== t.id) { e.preventDefault(); setDragOverId(t.id); } }}
+                  onDrop={(e) => { e.preventDefault(); onDropOn(t.id); }}
+                  className={`border-b border-[var(--nui-bg)] align-top ${dragOverId === t.id ? "border-t-2 border-t-primary bg-primary-soft" : ""} ${dragId === t.id ? "opacity-50" : ""}`}
+                >
+                  <td className="py-2.5 pr-1">
+                    <span className={`cursor-grab text-base leading-none text-muted ${dragLocked ? "opacity-30" : ""}`} title={dragLocked ? "Đang tìm/lọc — không kéo được" : "Kéo để đổi thứ tự"}>⠿</span>
+                  </td>
+                  <td className="py-2.5 pr-3 text-muted">{i + 1}</td>
+                  <td className="py-2.5 pr-3 font-medium">
+                    <Link href={`/hotels/${id}/room-types/${t.id}`} className="text-primary hover:underline" title="Mở trang chi tiết loại phòng này">
+                      {t.name}
+                    </Link>
+                    {(t.active ?? true) === false && (
+                      <span className="ml-2 rounded-full bg-danger-soft px-2 py-0.5 text-[11px] font-medium text-danger">Ngừng bán</span>
+                    )}
+                    <div className="text-xs font-normal text-muted">Physical</div>
+                  </td>
+                  <td className="py-2.5 pr-3">
+                    <span className="rounded-md bg-primary-soft px-2 py-0.5 text-xs font-semibold text-muted">{t.code ?? "—"}</span>
+                  </td>
+                  <td className="py-2.5 pr-3">{t.maxOccupancy} khách</td>
+                  <td className="py-2.5 pr-3">{typeRooms.length}</td>
+                  <td className="py-2.5 pr-3">
+                    {editingTagsId === t.id ? (
+                      <input
+                        autoFocus
+                        className="w-44 rounded-lg border border-[var(--cb-blue)] px-2 py-1 text-xs outline-none"
+                        value={tagsDraft}
+                        placeholder="VD: View biển, Mới sửa"
+                        onChange={(e) => setTagsDraft(e.target.value)}
+                        onBlur={() => commitTags(t)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+                          if (e.key === "Escape") { tagsCancelRef.current = true; setEditingTagsId(null); }
+                        }}
+                      />
+                    ) : (
                       <button
-                        onClick={() => toggleExpand(t.id)}
-                        className="rounded px-1 text-base leading-none text-muted hover:text-primary"
-                        title={open ? "Thu lại" : "Mở ra xem phòng vật lý"}
+                        type="button"
+                        onClick={() => { setEditingTagsId(t.id); setTagsDraft((t.tags ?? []).join(", ")); }}
+                        title="Bấm để sửa Tags"
+                        className="cursor-pointer rounded-lg px-1 py-0.5 text-left transition hover:bg-[var(--nui-bg)] active:scale-95"
                       >
-                        {open ? "▾" : "▸"}
+                        {(t.tags ?? []).length > 0 ? (
+                          <span className="flex flex-wrap gap-1">
+                            {(t.tags ?? []).map((tag) => (
+                              <span key={tag} className="rounded-full bg-primary-soft px-2 py-0.5 text-[11px] font-medium text-muted">{tag}</span>
+                            ))}
+                          </span>
+                        ) : (
+                          <span className="text-muted">—</span>
+                        )}
                       </button>
-                    </td>
-                    <td className="py-2.5 pr-3 text-muted">{i + 1}</td>
-                    <td className="py-2.5 pr-3">
-                      <span className="rounded-md bg-primary-soft px-2 py-0.5 text-xs font-semibold text-muted">{t.code ?? "—"}</span>
-                    </td>
-                    <td className="py-2.5 pr-3 font-medium">
-                      <Link href={`/hotels/${id}/room-types/${t.id}`} className="text-primary hover:underline" title="Mở trang quản lí loại phòng này">
-                        {t.name}
-                      </Link>
-                    </td>
-                    <td className="py-2.5 pr-3">
-                      {t.maxAdults !== undefined ? `${t.maxAdults} người lớn, ${t.maxChildren ?? 0} trẻ em` : `${t.maxOccupancy} khách`}
-                    </td>
-                    <td className="py-2.5 pr-3">{t.bedConfig}</td>
-                    <td className="py-2.5 pr-3">{typeRooms.length}</td>
-                    <td className="py-2.5 pr-3">
+                    )}
+                  </td>
+                  <td className="py-2.5 pr-3">
+                    <span className="rounded-full bg-primary-soft px-2 py-0.5 text-[11px] font-medium text-muted">Private</span>
+                  </td>
+                  <td className="py-2.5 text-right">
+                    <div className="relative inline-block">
                       <button
-                        onClick={() => setRoomTypes((p) => p.map((x) => (x.id === t.id ? { ...x, active: !(x.active ?? true) } : x)))}
-                        className={`relative h-5 w-9 rounded-full transition ${t.active ?? true ? "bg-primary" : "bg-gray-300"}`}
-                        title="Đang bán / ngừng bán"
+                        onClick={() => setOpenMenuId(menuOpen ? null : t.id)}
+                        className="rounded-lg px-2 py-1 text-base leading-none text-muted transition hover:bg-[var(--nui-bg)] hover:text-ink active:scale-90"
+                        title="Thao tác"
                       >
-                        <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-surface transition-all ${t.active ?? true ? "left-[18px]" : "left-0.5"}`} />
+                        ⋮
                       </button>
-                    </td>
-                    <td className="py-2.5 text-right">
-                      <button onClick={() => deleteRoomType(t.id)} className="font-medium text-danger hover:underline">Xoá</button>
-                    </td>
-                  </tr>
-                  {open && (
-                    <tr className="border-b border-[var(--nui-bg)]">
-                      <td colSpan={9} className="py-3 pl-8 pr-2">
-                        <TypeRoomsPanel
-                          hotelId={id}
-                          typeId={t.id}
-                          rooms={shownRoomsOfType(t)}
-                          totalRooms={typeRooms.length}
-                          allRoomNumbers={allRoomNumbers}
-                          roomTypes={roomTypes}
-                          activeRoomNumbers={activeRoomNumbers}
-                          onAddRooms={addRoomsBulk}
-                          onDeleteRoom={deleteRoom}
-                          onSetHK={(number, status) =>
-                            setRooms((p) =>
-                              p.map((x) => (x.number === number ? { ...x, housekeepingStatus: status } : x))
-                            )
-                          }
-                          onMoveRoom={(number, newTypeId) =>
-                            setRooms((p) =>
-                              p.map((x) => (x.number === number ? { ...x, roomTypeId: newTypeId } : x))
-                            )
-                          }
-                        />
-                      </td>
-                    </tr>
-                  )}
-                </Fragment>
+                      {menuOpen && (
+                        <>
+                          <div className="fixed inset-0 z-10" onClick={() => setOpenMenuId(null)} />
+                          <div className="absolute right-0 z-20 mt-1 w-48 rounded-xl border border-line bg-surface py-1 text-left shadow-lg">
+                            <Link
+                              href={`/hotels/${id}/room-types/${t.id}`}
+                              className="block px-3 py-2 text-[13px] text-ink transition hover:bg-[var(--nui-bg)]"
+                              onClick={() => setOpenMenuId(null)}
+                            >
+                              Sửa
+                            </Link>
+                            <button
+                              onClick={() => copyRoomType(t)}
+                              className="block w-full px-3 py-2 text-left text-[13px] text-ink transition hover:bg-[var(--nui-bg)] active:scale-[0.98]"
+                            >
+                              Sao chép loại phòng
+                            </button>
+                            <Link
+                              href={`/hotels/${id}/room-types/${t.id}?distribution=1`}
+                              className="block px-3 py-2 text-[13px] text-ink transition hover:bg-[var(--nui-bg)]"
+                              onClick={() => setOpenMenuId(null)}
+                            >
+                              Quản lý phân phối
+                            </Link>
+                            <button
+                              onClick={() => deleteRoomType(t.id)}
+                              className="block w-full px-3 py-2 text-left text-[13px] font-medium text-danger transition hover:bg-danger-soft active:scale-[0.98]"
+                            >
+                              Xoá
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </td>
+                </tr>
               );
             })}
             {shownTypes.length === 0 && (
-              <tr><td colSpan={9} className="py-6 text-center text-muted">{roomTypes.length === 0 ? "Chưa có loại phòng nào — bấm \"+ Thêm loại phòng\" để tạo." : "Không tìm thấy loại phòng nào khớp."}</td></tr>
+              <tr><td colSpan={9} className="py-6 text-center text-muted">{roomTypes.length === 0 ? "Chưa có loại phòng nào — bấm \"+ Accommodation type\" để tạo." : "Không tìm thấy loại phòng nào khớp."}</td></tr>
             )}
           </tbody>
         </table>
         <p className="mt-3 text-xs text-muted">
-          Giá bán không nằm ở đây: giá theo từng kênh nhập ở trang Lịch giá (tab Giá theo kênh) — để khỏi có 2 nơi cùng giữ 1 giá.
+          Giá bán không nằm ở đây: giá theo từng kênh nhập ở trang Lịch giá (tab Giá theo kênh) — để khỏi có 2 nơi cùng giữ 1 giá. Phòng vật lý của từng loại xem ở tab Units trong trang chi tiết.
         </p>
+        </>)}
+
+        {/* ===== ACCOMMODATIONS — TAB AMENITIES (hang loat) ===== */}
+        {subTab === "amenities" && (
+          <>
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              <input
+                className={`${inputSm} min-w-64 flex-1`}
+                placeholder="Tìm tiện ích..."
+                value={amenSearch}
+                onChange={(e) => setAmenSearch(e.target.value)}
+              />
+              <button
+                type="button"
+                onClick={() => setAmenOnlyAssigned((v) => !v)}
+                className={`rounded-lg border px-3 py-2 text-sm font-medium transition hover:brightness-95 active:scale-95 ${amenOnlyAssigned ? "border-primary bg-primary-soft text-primary" : "border-line bg-surface text-ink hover:bg-[var(--nui-bg)]"}`}
+                title="Chỉ hiện tiện ích đã gán cho ít nhất 1 loại phòng"
+              >
+                Chỉ hiện đã gán
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3">
+              {amenGroupsVisible.map((g) => {
+                const isOpen = amenFiltering || openAmenGroups.includes(g.title);
+                return (
+                  <div key={g.title} className="rounded-xl border border-line">
+                    <button
+                      type="button"
+                      onClick={() => toggleAmenGroup(g.title)}
+                      className="flex w-full items-center gap-2 px-4 py-3 text-left transition hover:bg-[var(--nui-bg)] active:scale-[0.99]"
+                    >
+                      <AmenityGroupIcon title={g.title} />
+                      <span className="text-sm font-semibold text-ink">{g.title}</span>
+                      <span className="ml-auto rounded-full bg-primary-soft px-2 py-0.5 text-[11px] font-medium text-muted">{g.assignedCount} / {g.total}</span>
+                      <span className={`text-base leading-none text-muted transition-transform ${isOpen ? "rotate-90" : ""}`}>›</span>
+                    </button>
+                    {isOpen && (
+                      <div className="border-t border-line">
+                        {g.items.map((item) => {
+                          const selectedIds = amenTypeIds(item.key);
+                          const ddOpen = openAmenKey === item.key;
+                          return (
+                            <div key={item.key} className="flex items-center gap-3 border-b border-[var(--nui-bg)] px-4 py-2.5 last:border-b-0">
+                              <span className="text-sm text-ink">{item.label}</span>
+                              <div className="relative ml-auto shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setOpenAmenKey(ddOpen ? null : item.key)}
+                                  className="flex w-72 items-center gap-1 rounded-lg border border-line bg-surface px-2 py-1.5 text-left text-sm transition hover:border-primary active:scale-[0.98]"
+                                >
+                                  {selectedIds.length === 0 ? (
+                                    <span className="flex-1 truncate text-muted">Chọn loại phòng...</span>
+                                  ) : (
+                                    <span className="flex flex-1 flex-wrap gap-1">
+                                      {selectedIds.slice(0, 2).map((typeId) => {
+                                        const t = roomTypes.find((x) => x.id === typeId);
+                                        return t ? (
+                                          <span key={typeId} className="rounded-full bg-primary-soft px-2 py-0.5 text-[11px] font-medium text-muted">{t.name}</span>
+                                        ) : null;
+                                      })}
+                                      {selectedIds.length > 2 && (
+                                        <span className="rounded-full bg-primary-soft px-2 py-0.5 text-[11px] font-medium text-muted">+{selectedIds.length - 2}</span>
+                                      )}
+                                    </span>
+                                  )}
+                                  <span className="shrink-0 text-xs text-muted">▾</span>
+                                </button>
+                                {ddOpen && (
+                                  <>
+                                    <div className="fixed inset-0 z-10" onClick={() => setOpenAmenKey(null)} />
+                                    <div className="absolute right-0 z-20 mt-1 w-72 rounded-xl border border-line bg-surface py-1 shadow-lg">
+                                      {roomTypes.length === 0 && (
+                                        <p className="px-3 py-2 text-sm text-muted">Chưa có loại phòng nào.</p>
+                                      )}
+                                      {roomTypes.map((t) => (
+                                        <label key={t.id} className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm text-ink transition hover:bg-[var(--nui-bg)]">
+                                          <input
+                                            type="checkbox"
+                                            className="accent-[var(--cb-blue)]"
+                                            checked={selectedIds.includes(t.id)}
+                                            onChange={() => toggleAmenityForType(item.key, t.id)}
+                                          />
+                                          <span className="flex-1">{t.name}</span>
+                                          {t.code && <span className="text-xs text-muted">{t.code}</span>}
+                                        </label>
+                                      ))}
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {amenGroupsVisible.length === 0 && (
+                <p className="py-6 text-center text-sm text-muted">Không tìm thấy tiện ích nào khớp.</p>
+              )}
+            </div>
+            <p className="mt-3 text-xs text-muted">
+              Tiện ích ở đây là tiện ích của từng loại phòng — cùng dữ liệu với tab Amenities trong trang chi tiết loại phòng. Thay đổi lưu tự động.
+            </p>
+          </>
+        )}
       </div>
     </div>
   );

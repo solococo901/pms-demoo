@@ -616,8 +616,10 @@ export function liveFolioItems(items: FolioItem[]): FolioItem[] {
   return items.filter((f) => !f.voided);
 }
 // Tong tien them (dong khong phai thu tien, chua huy): dich vu + doanh thu phong + dieu chinh am.
+// Dong tien phong da ghi (kind room, NIGHTAUDIT1) khong cong — tien phong
+// da nam trong totalAmount cua don roi, cong nua se thanh 2 lan.
 export function folioExtrasTotal(items: FolioItem[]): number {
-  return liveFolioItems(items).filter((f) => !f.method).reduce((a, f) => a + f.amount, 0);
+  return liveFolioItems(items).filter((f) => !f.method && f.kind !== "room").reduce((a, f) => a + f.amount, 0);
 }
 // Doanh thu phong them (dong kind room_revenue, chua huy) — tinh vao tien phong, khong phai tien dich vu.
 export function folioRoomRevenueTotal(items: FolioItem[]): number {

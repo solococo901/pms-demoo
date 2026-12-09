@@ -74,6 +74,10 @@ type CartItem = {
 type AddOn = { id: string; name: string; basis: "night" | "stay"; qty: number; unitPrice: number };
 
 const ADDON_NAMES = ["Ăn sáng", "Giường phụ", "Đưa đón sân bay", "Trả phòng muộn"];
+// Don gia mac dinh cho tung dich vu them — chi ghi gia nao da biet
+// chac (An sang 50.000₫ theo don test thuc te); dich vu chua biet
+// gia thi de 0 va hoi lai luc tao don, khong tu dat gia ao.
+const ADDON_DEFAULT_PRICES: Record<string, number> = { "Ăn sáng": 50000 };
 
 const STEPS = [
   { n: 1, label: "Availability" },
@@ -136,6 +140,8 @@ export default function NewReservationWizard({
   // So khach rieng tung dong loai phong o buoc 1 (mac dinh = so khach o form tim).
   const [rowGuests, setRowGuests] = useState<Record<string, { adults: number; children: number }>>({});
   const [cart, setCart] = useState<CartItem[]>([]);
+  // Trang thai mac dinh cho don moi: doc tu profile.defaultDirectStatus cua KS.
+  const [defaultStatus, setDefaultStatus] = useState<"confirmed" | "pending">("confirmed");
   // Gia tung dem sua tay cho tung loai phong (khoa: roomTypeId).
   const [rateEdits, setRateEdits] = useState<Record<string, Record<string, number>>>({});
   const [editingTypeId, setEditingTypeId] = useState<string | null>(null);
@@ -166,79 +172,89 @@ export default function NewReservationWizard({
     setTodayStr(t);
     setCheckIn(t);
     setCheckOut(addDays(t, 1));
-    // Mo tu 1 giu phong tren Lich phong: dien san ten / sdt / ngay / phong.
-    let holdId: string | null = null;
-    try { holdId = window.sessionStorage.getItem("pms-hold-to-booking"); } catch { /* bo qua */ }
-    let extJson: string | null = null;
-    try { extJson = window.sessionStorage.getItem("pms-extend-to-booking"); } catch { /* bo qua */ }
-    if (!holdId && !extJson) return;
-    if (extJson) {
-      try { window.sessionStorage.removeItem("pms-extend-to-booking"); } catch { /* bo qua */ }
+    // Mac dinh trang thai don moi: doc tu profile.defaultDirectStatus cua KS.
+    (async () => {
+      let dflt: "confirmed" | "pending" = "confirmed";
       try {
-        const ext = JSON.parse(extJson) as ExtendPrefill;
-        if (ext.checkIn && ext.checkOut && ext.checkOut > ext.checkIn) {
-          setExtendSource(ext);
-          setSource("frontdesk");
-          setCheckIn(ext.checkIn);
-          setCheckOut(ext.checkOut);
-          setGuestName(ext.guestName ?? "");
-          setGuestPhone(ext.guestPhone ?? "");
-          setGuestEmail(ext.guestEmail ?? "");
-          setGuestDob(ext.guestDob ?? "");
-          setGuestGender(ext.guestGender ?? "");
-          setGuestCountry(ext.guestCountry ?? "");
-          setGuestAddress(ext.guestAddress ?? "");
-          setGuestTaxId(ext.guestTaxId ?? "");
-          setAdults(ext.adults || 2);
-          setChildren(ext.children || 0);
-          setNote(`Gia hạn từ đơn ${ext.sourceBookingId} — đêm thêm bán trực tiếp (nguồn Lễ tân).`);
-          setSearched(true);
-          const room = ext.roomNumber ? rooms.find((r) => r.number === ext.roomNumber) : undefined;
-          const plan = standardPlanFor("frontdesk", ext.roomTypeId);
-          if (room && plan) {
-            const bd = priceBreakdown(plan, ratePlans, ext.checkIn, ext.checkOut, ext.adults || 2, ext.children || 0, priceOverrides, baseRatePeriods);
-            if (bd && bd.unpriced.length === 0) {
-              setCart([{ key: `ci-${Date.now()}`, roomTypeId: ext.roomTypeId, planId: plan.id, adults: ext.adults || 2, children: ext.children || 0, roomNumber: room.number, status: "confirmed" }]);
-              setStep(2);
-              setMaxStep(2);
+        const { data } = await supabase.from("hotels").select("profile").eq("id", hotelId).maybeSingle();
+        const p = (data?.profile ?? {}) as { defaultDirectStatus?: string };
+        if (p.defaultDirectStatus === "pending") dflt = "pending";
+      } catch { /* bo qua */ }
+      setDefaultStatus(dflt);
+      // Mo tu 1 giu phong tren Lich phong: dien san ten / sdt / ngay / phong.
+      let holdId: string | null = null;
+      try { holdId = window.sessionStorage.getItem("pms-hold-to-booking"); } catch { /* bo qua */ }
+      let extJson: string | null = null;
+      try { extJson = window.sessionStorage.getItem("pms-extend-to-booking"); } catch { /* bo qua */ }
+      if (!holdId && !extJson) return;
+      if (extJson) {
+        try { window.sessionStorage.removeItem("pms-extend-to-booking"); } catch { /* bo qua */ }
+        try {
+          const ext = JSON.parse(extJson) as ExtendPrefill;
+          if (ext.checkIn && ext.checkOut && ext.checkOut > ext.checkIn) {
+            setExtendSource(ext);
+            setSource("frontdesk");
+            setCheckIn(ext.checkIn);
+            setCheckOut(ext.checkOut);
+            setGuestName(ext.guestName ?? "");
+            setGuestPhone(ext.guestPhone ?? "");
+            setGuestEmail(ext.guestEmail ?? "");
+            setGuestDob(ext.guestDob ?? "");
+            setGuestGender(ext.guestGender ?? "");
+            setGuestCountry(ext.guestCountry ?? "");
+            setGuestAddress(ext.guestAddress ?? "");
+            setGuestTaxId(ext.guestTaxId ?? "");
+            setAdults(ext.adults || 2);
+            setChildren(ext.children || 0);
+            setNote(`Gia hạn từ đơn ${ext.sourceBookingId} — đêm thêm bán trực tiếp (nguồn Lễ tân).`);
+            setSearched(true);
+            const room = ext.roomNumber ? rooms.find((r) => r.number === ext.roomNumber) : undefined;
+            const plan = standardPlanFor("frontdesk", ext.roomTypeId);
+            if (room && plan) {
+              const bd = priceBreakdown(plan, ratePlans, ext.checkIn, ext.checkOut, ext.adults || 2, ext.children || 0, priceOverrides, baseRatePeriods);
+              if (bd && bd.unpriced.length === 0) {
+                setCart([{ key: `ci-${Date.now()}`, roomTypeId: ext.roomTypeId, planId: plan.id, adults: ext.adults || 2, children: ext.children || 0, roomNumber: room.number, status: dflt }]);
+                setStep(2);
+                setMaxStep(2);
+              }
             }
           }
-        }
-      } catch { /* bo qua */ }
-    }
-    if (!holdId) return;
-    try { window.sessionStorage.removeItem("pms-hold-to-booking"); } catch { /* bo qua */ }
-    (async () => {
-      const { data } = await supabase.from("room_holds").select("*").eq("id", holdId).single();
-      if (!data || data.status !== "active") return;
-      const hold: RoomHold = {
-        id: data.id, roomNumber: data.room_number, from: data.from_date, to: data.to_date,
-        guestName: data.guest_name ?? "", guestPhone: data.guest_phone ?? "",
-        reason: data.reason ?? "", expiresAt: data.expires_at, status: data.status,
-      };
-      setConvertHold(hold);
-      setCheckIn(hold.from);
-      setCheckOut(addDays(hold.to, 1));
-      setGuestName(hold.guestName);
-      setGuestPhone(hold.guestPhone);
-      setSearched(true);
-      const room = rooms.find((r) => r.number === hold.roomNumber);
-      if (!room) return;
-      const plan = standardPlanFor("frontdesk", room.roomTypeId);
-      if (!plan) return;
-      const bd = priceBreakdown(plan, ratePlans, hold.from, addDays(hold.to, 1), 2, 0, priceOverrides, baseRatePeriods);
-      if (!bd || bd.unpriced.length > 0) return;
-      setCart([{
-        key: `ci-${Date.now()}`,
-        roomTypeId: room.roomTypeId,
-        planId: plan.id,
-        adults: 2,
-        children: 0,
-        roomNumber: hold.roomNumber,
-        status: "confirmed",
-      }]);
-      setStep(2);
-      setMaxStep(2);
+        } catch { /* bo qua */ }
+      }
+      if (!holdId) return;
+      try { window.sessionStorage.removeItem("pms-hold-to-booking"); } catch { /* bo qua */ }
+      (async () => {
+        const { data } = await supabase.from("room_holds").select("*").eq("id", holdId).single();
+        if (!data || data.status !== "active") return;
+        const hold: RoomHold = {
+          id: data.id, roomNumber: data.room_number, from: data.from_date, to: data.to_date,
+          guestName: data.guest_name ?? "", guestPhone: data.guest_phone ?? "",
+          reason: data.reason ?? "", expiresAt: data.expires_at, status: data.status,
+        };
+        setConvertHold(hold);
+        setCheckIn(hold.from);
+        setCheckOut(addDays(hold.to, 1));
+        setGuestName(hold.guestName);
+        setGuestPhone(hold.guestPhone);
+        setSearched(true);
+        const room = rooms.find((r) => r.number === hold.roomNumber);
+        if (!room) return;
+        const plan = standardPlanFor("frontdesk", room.roomTypeId);
+        if (!plan) return;
+        const bd = priceBreakdown(plan, ratePlans, hold.from, addDays(hold.to, 1), 2, 0, priceOverrides, baseRatePeriods);
+        if (!bd || bd.unpriced.length > 0) return;
+        setCart([{
+          key: `ci-${Date.now()}`,
+          roomTypeId: room.roomTypeId,
+          planId: plan.id,
+          adults: 2,
+          children: 0,
+          roomNumber: hold.roomNumber,
+          status: dflt,
+        }]);
+        setStep(2);
+        setMaxStep(2);
+      })();
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -352,7 +368,7 @@ export default function NewReservationWizard({
         adults: g.adults,
         children: g.children,
         roomNumber: "",
-        status: "confirmed",
+        status: defaultStatus,
         ...(rateEdits[offer.type.id] ? { nightlyRates: rateEdits[offer.type.id] } : {}),
       },
     ]);
@@ -455,12 +471,16 @@ export default function NewReservationWizard({
   function addAddOn() {
     setAddOns((prev) => [
       ...prev,
-      { id: `ao-${Date.now()}-${prev.length}`, name: ADDON_NAMES[0], basis: "night", qty: 1, unitPrice: 0 },
+      { id: `ao-${Date.now()}-${prev.length}`, name: ADDON_NAMES[0], basis: "night", qty: 1, unitPrice: ADDON_DEFAULT_PRICES[ADDON_NAMES[0]] ?? 0 },
     ]);
   }
 
   async function createBooking() {
     if (cart.length === 0) return setError("Chưa thêm phòng nào — bấm ADD ở bước 1.");
+    // Dich vu them dang de don gia 0₫: hoi lai truoc khi tao — co the
+    // la quen nhap gia, cung co the la dich vu mien phi co chu y.
+    const zeroPrice = addOns.find((a) => a.unitPrice === 0);
+    if (zeroPrice && !(await askConfirm(`Dịch vụ "${zeroPrice.name}" đang có đơn giá 0₫ — vẫn tạo đơn với dịch vụ miễn phí này?`, "Tạo đơn"))) return;
     for (const item of cart) {
       const t = roomTypes.find((x) => x.id === item.roomTypeId);
       const check = validateCreate(createInputFor(item));
@@ -484,7 +504,9 @@ export default function NewReservationWizard({
     for (const [idx, item] of cart.entries()) {
       const t = roomTypes.find((x) => x.id === item.roomTypeId);
       const bd = breakdownFor(item);
-      const total = (bd ? bd.roomTotal + bd.feesTotal : 0) + addOnsTotal;
+      // Tong don chi gom tien phong (+ phu thu cua goi) — dich vu them chi
+      // nam o folio_items, cong vao day thi folio tinh 2 lan (FIX11).
+      const total = bd ? bd.roomTotal + bd.feesTotal : 0;
       const code = isGroup ? (idx === 0 ? mainCode : `${mainCode}-${idx + 1}`) : newCode();
       const { error: dbErr } = await supabase.from("reservations").insert({
         id: code,
@@ -1192,7 +1214,7 @@ export default function NewReservationWizard({
                     Dịch vụ
                     <select
                       value={a.name}
-                      onChange={(e) => setAddOns((prev) => prev.map((x) => (x.id === a.id ? { ...x, name: e.target.value } : x)))}
+                      onChange={(e) => { const n = e.target.value; setAddOns((prev) => prev.map((x) => (x.id === a.id ? { ...x, name: n, unitPrice: x.unitPrice === 0 ? (ADDON_DEFAULT_PRICES[n] ?? 0) : x.unitPrice } : x))); }}
                       className={`${inputCls} mt-1 block`}
                     >
                       {ADDON_NAMES.map((n) => (

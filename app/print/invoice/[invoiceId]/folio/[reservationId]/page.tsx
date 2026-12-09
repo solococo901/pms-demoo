@@ -36,12 +36,16 @@ export default function FolioPrintPage() {
       const co = new Date(data.check_out + "T00:00:00");
       setNights(Math.max(0, Math.round((co.getTime() - ci.getTime()) / 86400000)));
       const [h, rr, fi, ar] = await Promise.all([
-        supabase.from("hotels").select("name, address, phone, email").eq("id", data.hotel_id).single(),
+        supabase.from("hotels").select("name, address, profile").eq("id", data.hotel_id).single(),
         supabase.from("reservation_rooms").select("room_number").eq("reservation_id", resId),
         supabase.from("folio_items").select("id, date, label, amount, method, voided, kind, note, quantity").eq("reservation_id", resId).order("date", { ascending: true }),
         supabase.from("ar_entries").select("amount, status").eq("reservation_id", resId),
       ]);
-      if (h.data) setHotel(h.data as HotelInfo);
+      if (h.data) {
+        // SDT/email nam trong profile (khong phai cot cua bang hotels) — doc tu profile.
+        const p = (h.data.profile ?? {}) as Record<string, any>;
+        setHotel({ name: h.data.name ?? "", address: h.data.address ?? "", phone: p.phone ?? "", email: p.email ?? "" });
+      }
       setRooms((rr.data ?? []).map((x) => x.room_number));
       setItems((fi.data ?? []) as ItemRow[]);
       setTransferred((ar.data ?? []).filter((a) => a.status !== "void").reduce((a, x) => a + Number(x.amount), 0));

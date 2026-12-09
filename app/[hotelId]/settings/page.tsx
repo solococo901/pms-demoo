@@ -1,7 +1,8 @@
 "use client";
 // SETTINGS1 — app/[hotelId]/settings/page.tsx (Cai dat)
 // Bo muc Nguoi dung & vai tro cu + cong tac dong bo dem (ca 2 deu khong con dung).
-// Chi tuy chon toan he thong: ngon ngu, mui gio, tien te, dinh dang ngay.
+// Chi tuy chon toan he thong: ngon ngu, mui gio, dinh dang ngay.
+// Tien te khong sua o day — tien te cua tung khach san sua o trang Cau hinh van hanh (cot hotels.currency).
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
@@ -21,7 +22,6 @@ export default function SettingsPage() {
   const [general, setGeneral] = useState({
     language: "vi",
     timezone: "Asia/Ho_Chi_Minh",
-    currency: "VND",
     dateFormat: "dd/MM/yyyy",
   });
   const [savedMsg, setSavedMsg] = useState("");
@@ -33,7 +33,7 @@ export default function SettingsPage() {
     (async () => {
       const { data, error } = await supabase
         .from("system_settings")
-        .select("language, timezone, currency, date_format")
+        .select("language, timezone, date_format")
         .eq("account_id", ACCOUNT_ID)
         .maybeSingle();
       if (error) {
@@ -44,7 +44,6 @@ export default function SettingsPage() {
       setGeneral({
         language: data.language,
         timezone: data.timezone,
-        currency: data.currency,
         dateFormat: data.date_format,
       });
     })();
@@ -58,7 +57,6 @@ export default function SettingsPage() {
       account_id: ACCOUNT_ID,
       language: nextGeneral.language,
       timezone: nextGeneral.timezone,
-      currency: nextGeneral.currency,
       date_format: nextGeneral.dateFormat,
     });
     if (error) {
@@ -85,7 +83,7 @@ export default function SettingsPage() {
       {/* ===== general system options ===== */}
       <section className="cb-card mt-6 p-5">
         <h2 className="text-base font-bold text-ink">Tuỳ chọn chung</h2>
-        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <label className="text-sm text-ink">
             Ngôn ngữ giao diện
             <select value={general.language} onChange={(e) => setGeneral({ ...general, language: e.target.value })} className={`${inputCls} mt-1 w-full`}>
@@ -99,13 +97,6 @@ export default function SettingsPage() {
               <option value="Asia/Ho_Chi_Minh">Việt Nam (UTC+7)</option>
               <option value="Asia/Bangkok">Bangkok (UTC+7)</option>
               <option value="Asia/Singapore">Singapore (UTC+8)</option>
-            </select>
-          </label>
-          <label className="text-sm text-ink">
-            Tiền tệ mặc định
-            <select value={general.currency} onChange={(e) => setGeneral({ ...general, currency: e.target.value })} className={`${inputCls} mt-1 w-full`}>
-              <option value="VND">VND — Việt Nam đồng</option>
-              <option value="USD">USD — Đô la Mỹ</option>
             </select>
           </label>
           <label className="text-sm text-ink">

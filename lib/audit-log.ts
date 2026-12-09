@@ -34,9 +34,10 @@ export type AuditAction =
   | "folio_date_edited" // sua ngay dich vu cua 1 dong folio (FOLIOTAB1)
   | "ar_transferred" // chuyen no kenh sang so phai thu
   | "ar_payment" // kenh tra tien cho khoan no trong so phai thu
-  | "ar_voided"; // huy khoan no trong so phai thu
+  | "ar_voided" // huy khoan no trong so phai thu
+  | "night_audit_run"; // chay kiem dem (NIGHTAUDIT1)
 
-export type AuditEntityType = "reservation" | "rate_price" | "room_block" | "room" | "inventory_block" | "ar_entry" | "room_hold";
+export type AuditEntityType = "reservation" | "rate_price" | "room_block" | "room" | "inventory_block" | "ar_entry" | "room_hold" | "hotel";
 
 export interface AuditEntry {
   hotelId: string;

@@ -273,6 +273,11 @@ function DashboardPage() {
   const [chartMode, setChartMode] = useState<"booked" | "available">("booked");
   const [availPage, setAvailPage] = useState(0);
   const [refreshKey, setRefreshKey] = useState(0);
+  // Tien kenh dang no (So phai thu) + ngay tra phong that theo nhat ky
+  // (de tinh Khach di cho don tra som) — tai kem trong loader.
+  const [channelOutstanding, setChannelOutstanding] = useState(0);
+  const [arOpenCount, setArOpenCount] = useState(0);
+  const [checkoutDayByRes, setCheckoutDayByRes] = useState<Record<string, string>>({});
 
   const totalRooms = rooms.length;
   const outOfService = rooms.filter(
@@ -328,16 +333,18 @@ function DashboardPage() {
     (async () => {
       setLoading(true);
       void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
-      const [hotelRes, roomsRes, resRes, blocksRes, typesRes, arRes, folioRes, holdsRes] = await Promise.all([
+      const [hotelRes, roomsRes, resRes, blocksRes, typesRes, arRes, folioRes, holdsRes, auditRes] = await Promise.all([
         supabase.from("hotels").select("name").eq("id", HOTEL_ID).single(),
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_types").select("id, name").eq("hotel_id", HOTEL_ID),
         // Bang moi (SQL 28) — chua chay SQL thi coi nhu chua chuyen gi (khong chan load trang).
-        supabase.from("ar_entries").select("reservation_id, amount, status").eq("hotel_id", HOTEL_ID),
+        supabase.from("ar_entries").select("reservation_id, amount, paid_amount, status").eq("hotel_id", HOTEL_ID),
         supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
+        // Nhat ky tra phong 90 ngay gan day — de biet don tra som tra vao ngay nao.
+        supabase.from("audit_logs").select("entity_id, created_at").eq("hotel_id", HOTEL_ID).eq("action", "booking_checked_out").eq("entity_type", "reservation").gte("created_at", new Date(Date.now() - 90 * 86400000).toISOString()),
       ]);
       const err =
         hotelRes.error ?? roomsRes.error ?? resRes.error ?? blocksRes.error ?? typesRes.error;
@@ -384,6 +391,23 @@ function DashboardPage() {
         if (row.status === "void") continue;
         arMap.set(row.reservation_id, (arMap.get(row.reservation_id) ?? 0) + Number(row.amount));
       }
+      // Kênh đang nợ (Sổ phải thu): các khoản còn mở, chưa nhận đủ.
+      let chOut = 0;
+      let chOpen = 0;
+      for (const row of arRes.data ?? []) {
+        if (row.status !== "open") continue;
+        chOut += Number(row.amount) - Number(row.paid_amount ?? 0);
+        chOpen++;
+      }
+      setChannelOutstanding(chOut);
+      setArOpenCount(chOpen);
+      // Ngày trả phòng thật theo nhật ký (đổi sang giờ địa phương, không lấy ngày UTC).
+      const coMap: Record<string, string> = {};
+      for (const row of auditRes.data ?? []) {
+        const d = localISO(new Date(row.created_at));
+        if (!coMap[row.entity_id] || d > coMap[row.entity_id]) coMap[row.entity_id] = d;
+      }
+      setCheckoutDayByRes(coMap);
       const folioByRes = new Map<string, FolioItem[]>();
       for (const f of folioRes.data ?? []) {
         const item: FolioItem = { id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined, voided: f.voided ?? undefined, kind: f.kind ?? undefined };
@@ -403,9 +427,27 @@ function DashboardPage() {
         extrasTotal: folioExtrasTotal(folioByRes.get(row.id) ?? []),
         channelDue: channelDueAmount(row.total_amount, folioByRes.get(row.id) ?? [], arMap.get(row.id) ?? 0),
         status: row.status as Reservation["status"],
-        createdAt: (row.booked_at ?? "").slice(0, 10),
+        // Ngay dat don theo gio dia phuong (truoc day cat ngay UTC nen don
+        // tao sau nua dem gio Viet roi sang ngay hom truoc o tab "Don moi").
+        createdAt: row.booked_at ? localISO(new Date(row.booked_at)) : "",
         note: row.note ?? undefined,
       })));
+      // NIGHTAUDIT1 — tu dong chay kiem dem sau 2h sang khi mo app: chi
+      // goi kiem tra (route tu quyet dinh co chay khong), khong chan
+      // trang, loi thi thoi — admin chay tay o trang Kiem dem.
+      void (async () => {
+        try {
+          const { data: { session } } = await supabase.auth.getSession();
+          if (!session?.access_token) return;
+          await fetch("/api/night-audit/run", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.access_token}` },
+            body: JSON.stringify({ hotelId: HOTEL_ID, auto: true }),
+          });
+        } catch {
+          // Loi mang / chua cai khoa service_role: bo qua, khong bao gi.
+        }
+      })();
       setLoading(false);
     })();
   }, [refreshKey]);
@@ -466,12 +508,22 @@ function DashboardPage() {
       r.status === "confirmed" &&
       (r.checkIn === selectedDate || r.checkIn === addDays(selectedDate, 1))
   );
-  const departures = reservations.filter(
-    (r) =>
-      (r.status === "in_house" || r.status === "confirmed") &&
-      r.checkOut === selectedDate
+  // "Dang o" chi tinh don dang o DUNG ngay dang xem: don cu thang 10 hay
+  // don thang 12 chua toi deu khong duoc hien o ngay hom nay.
+  const inHouse = reservations.filter(
+    (r) => r.status === "in_house" && r.checkIn <= selectedDate && selectedDate <= r.checkOut
   );
-  const inHouse = reservations.filter((r) => r.status === "in_house");
+  // "Khach di": tra dung ngay, tra som trong ngay (lay ngay tra that tu
+  // nhat ky — ngay tra theo don o tuong lai), va don qua han chua tra.
+  const departures = reservations.filter((r) => {
+    if (r.status === "in_house") return r.checkOut <= selectedDate;
+    if (r.status === "confirmed") return r.checkOut === selectedDate;
+    if (r.status === "checked_out") {
+      const day = checkoutDayByRes[r.id];
+      return day ? day === selectedDate : r.checkOut === selectedDate;
+    }
+    return false;
+  });
   const stayovers = inHouse.filter(
     (r) => r.checkIn < selectedDate && r.checkOut > selectedDate
   );
@@ -524,6 +576,7 @@ function DashboardPage() {
     cancelations,
     overbookings,
   };
+  const arrivalsShown = showAllArrivals ? arrivalsPlus : arrivals;
   const rows = listForTab[tab];
 
   const setStatus = async (id: string, status: Reservation["status"]) => {
@@ -558,8 +611,13 @@ function DashboardPage() {
       summary: `${status === "in_house" ? "Nhận phòng" : "Trả phòng"} ${r.guestName} · ${dShort(r.checkIn)} → ${dShort(r.checkOut)}${r.roomNumbers.length > 0 ? ` · phòng ${r.roomNumbers.join(", ")}` : ""}`,
       details: { reservationId: id, guestName: r.guestName, checkIn: r.checkIn, checkOut: r.checkOut, roomNumbers: r.roomNumbers, oldStatus: r.status, newStatus: status, totalAmount: r.totalAmount },
     });
-    // Tra phong xong: phong dang Sach tu chuyen Chua don (helper khong bao gio lam hong viec tra phong).
-    if (status === "checked_out") void markRoomsDirtyAfterCheckout(HOTEL_ID, r.roomNumbers);
+    // Tra phong xong: phong dang Sach tu chuyen Chua don. Doi ket qua va
+    // bao ngay neu khong chuyen duoc (truoc day loi bi nuot lang).
+    if (status === "checked_out") {
+      const hk = await markRoomsDirtyAfterCheckout(HOTEL_ID, r.roomNumbers);
+      if (hk.error) showToast(`Đã trả phòng nhưng chưa chuyển phòng ${r.roomNumbers.join(", ")} sang Chưa dọn: ${hk.error} — chạy file SQL 22 trong Supabase rồi đổi tay ở trang Buồng phòng.`, "error");
+      else if (r.roomNumbers.length > 0 && hk.flipped === 0 && r.roomNumbers.some((n) => roomStatusOf.get(n) === "clean")) showToast(`Đã trả phòng nhưng phòng ${r.roomNumbers.join(", ")} vẫn đang Sạch — kiểm tra lại ở trang Buồng phòng.`, "error");
+    }
   };
 
   // ---------- Forecast (selected range) ----------
@@ -702,7 +760,7 @@ function DashboardPage() {
               </svg>
             </div>
             <div className="mt-4 space-y-2 text-sm">
-              <div className="flex justify-between"><span className="text-muted">Phòng bán được</span><b>{sellableUnits}</b></div>
+              <div className="flex justify-between"><span className="text-muted">Tổng phòng có thể bán</span><b>{sellableUnits}</b></div>
               <div className="flex justify-between"><span className="text-muted">Phòng đã đặt</span><b>{occupiedUnits}</b></div>
               <div className="flex justify-between"><span className="text-muted">Phòng còn trống</span><b>{Math.max(sellableUnits - occupiedUnits, 0)}</b></div>
               <div className="flex justify-between"><span className="text-muted">Ngừng bán</span><b>{outOfService}</b></div>
@@ -712,12 +770,18 @@ function DashboardPage() {
           </div>
 
           <div className="cb-card p-5">
-            <div className="flex items-baseline justify-between">
-              <span className="text-sm text-muted">Tiền chưa thu</span>
-              <Link href={`/${HOTEL_ID}/reservations`} className="text-xs font-medium text-primary hover:underline">Xem đơn →</Link>
+            <span className="text-sm text-muted">Tiền chưa thu</span>
+            <div className="mt-1 text-2xl font-bold text-ink">{fmtMoney(unpaidTotal + channelOutstanding)}</div>
+            <div className="mt-2 space-y-1.5 text-sm">
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-muted">Trong Folio: {fmtMoney(unpaidTotal)} · {unpaidCount} đơn</span>
+                <Link href={`/${HOTEL_ID}/reservations`} className="shrink-0 text-xs font-medium text-primary hover:underline">Xem đơn →</Link>
+              </div>
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-muted">Kênh đang nợ: {fmtMoney(channelOutstanding)} · {arOpenCount} khoản</span>
+                <Link href={`/${HOTEL_ID}/receivables`} className="shrink-0 text-xs font-medium text-primary hover:underline">Sổ phải thu →</Link>
+              </div>
             </div>
-            <div className="mt-1 text-2xl font-bold text-ink">{fmtMoney(unpaidTotal)}</div>
-            <div className="mt-1 text-xs text-muted">{unpaidCount === 0 ? "Không còn đơn nào nợ tiền." : `${unpaidCount} đơn còn nợ tiền.`}</div>
           </div>
         </div>
 
@@ -792,10 +856,15 @@ function DashboardPage() {
                       {tab === "arrivals" && (
                         <button className="cb-btn-primary rounded-full px-4 py-1.5 text-xs" onClick={() => setStatus(r.id, "in_house")}>Check-in</button>
                       )}
-                      {tab === "departures" && (
+                      {/* Nut Check-out chi hien khi don dang o: tab Khach di
+                          con giu ca don da tra trong ngay (de doi chieu) va
+                          don cho xac nhan tra trong ngay — bam vao 2 loai
+                          nay deu bao loi "Chi tra phong duoc don dang o". */}
+                      {tab === "departures" && r.status === "in_house" && (
                         <button className="cb-btn-primary rounded-full px-4 py-1.5 text-xs" onClick={() => setStatus(r.id, "checked_out")}>Check-out</button>
                       )}
-                      {tab !== "arrivals" && tab !== "departures" && (
+                      {((tab !== "arrivals" && tab !== "departures") ||
+                        (tab === "departures" && r.status !== "in_house")) && (
                         <span className="text-xs text-muted">{STATUS_LABELS[r.status] ?? r.status}</span>
                       )}
                     </td>
@@ -818,7 +887,7 @@ function DashboardPage() {
               />
               Xem cả khách đến ngày mai
             </label>
-            <span className="text-sm text-muted">Khách đến trong ngày: <b className="text-ink">{sumGuests(arrivals)}</b></span>
+            <span className="text-sm text-muted">{showAllArrivals ? "Khách đến hôm nay + ngày mai: " : "Khách đến trong ngày: "}<b className="text-ink">{arrivalsShown.length} đơn · {sumGuests(arrivalsShown)} khách</b></span>
           </div>
         </div>
       </div>

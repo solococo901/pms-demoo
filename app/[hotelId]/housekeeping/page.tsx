@@ -3,6 +3,7 @@
 // NATEUI7 — app/[hotelId]/housekeeping/page.tsx (Buong phong)
 // Phong theo trang thai don phong, phong tra hom nay len dau; doi sang token toi gian 2026-11-21.
 // Le tan / Buong phong doi duoc trang thai nho SQL 22; trang Loai phong van chi admin.
+// HKCHAN1 — doi "Ngung ban" thi bao Channex tinh lai ton 365 ngay.
 
 import { useEffect, useMemo, useState } from "react";
 import { useParams } from "next/navigation";
@@ -10,6 +11,7 @@ import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import type { Room } from "@/lib/mock-data";
+import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -101,17 +103,26 @@ export default function HousekeepingPage() {
     (async () => {
       const today = localISO(new Date());
       setTodayStr(today);
-      const [hotelRes, typesRes, roomsRes, resRes] = await Promise.all([
+      const [hotelRes, typesRes, roomsRes, resRes, coRes, auditRes] = await Promise.all([
         supabase.from("hotels").select("name").eq("id", HOTEL_ID).single(),
         supabase.from("room_types").select("id, name").eq("hotel_id", HOTEL_ID),
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID),
-        // Don dang o / sap den / vua tra: ngay tra >= hom nay.
+        // Don dang o / sap den: ngay tra >= hom nay.
         supabase
           .from("reservations")
           .select("id, guest_name, check_in, check_out, status")
           .eq("hotel_id", HOTEL_ID)
-          .in("status", ["confirmed", "in_house", "checked_out"])
+          .in("status", ["confirmed", "in_house"])
           .gte("check_out", today),
+        // Don vua tra: lay 30 ngay gan day de bat ca tra som lan tra muon trong ngay.
+        supabase
+          .from("reservations")
+          .select("id, guest_name, check_in, check_out, status")
+          .eq("hotel_id", HOTEL_ID)
+          .eq("status", "checked_out")
+          .gte("check_out", localISO(new Date(Date.now() - 30 * 86400000))),
+        // Nhat ky tra phong 90 ngay gan day — de biet don tra som/muon tra vao ngay nao.
+        supabase.from("audit_logs").select("entity_id, created_at").eq("hotel_id", HOTEL_ID).eq("action", "booking_checked_out").eq("entity_type", "reservation").gte("created_at", new Date(Date.now() - 90 * 86400000).toISOString()),
       ]);
       if (hotelRes.error || !hotelRes.data) {
         setDbError("Không tìm thấy khách sạn này trong cơ sở dữ liệu.");
@@ -132,7 +143,7 @@ export default function HousekeepingPage() {
             "clean") as Room["housekeepingStatus"],
         }))
       );
-      const stays: StayRow[] = (resRes.data ?? []).map((r) => ({
+      const stays: StayRow[] = [...(resRes.data ?? []), ...(coRes.data ?? [])].map((r) => ({
         id: r.id,
         guestName: r.guest_name ?? "",
         checkIn: r.check_in,
@@ -151,6 +162,14 @@ export default function HousekeepingPage() {
       (rr ?? []).forEach((x: { reservation_id: string; room_number: string }) => {
         roomOfStay[x.reservation_id] = x.room_number;
       });
+      // Ngay tra phong that theo nhat ky (gio dia phuong) — don tra som co
+      // ngay tra theo don o tuong lai, don tra muon co ngay tra da qua, nhung
+      // ca 2 van la "tra hom nay" neu nhat ky ghi tra vao hom nay.
+      const checkoutDayByRes: Record<string, string> = {};
+      for (const row of auditRes.data ?? []) {
+        const d = localISO(new Date(row.created_at));
+        if (!checkoutDayByRes[row.entity_id] || d > checkoutDayByRes[row.entity_id]) checkoutDayByRes[row.entity_id] = d;
+      }
       // Luot o hom nay: don dang o uu tien hon don vua tra phong.
       const mv: Record<string, MoveInfo> = {};
       stays.forEach((s) => {
@@ -160,7 +179,7 @@ export default function HousekeepingPage() {
           (s.status === "confirmed" || s.status === "in_house") &&
           s.checkIn <= today &&
           today < s.checkOut;
-        const checkedOutToday = s.status === "checked_out" && s.checkOut === today;
+        const checkedOutToday = s.status === "checked_out" && (s.checkOut === today || checkoutDayByRes[s.id] === today);
         if (!current && !checkedOutToday) return;
         const prev = mv[roomNumber];
         if (prev && prev.kind !== "checkedout") return;
@@ -190,6 +209,7 @@ export default function HousekeepingPage() {
   async function setHK(roomNumber: string, next: Room["housekeepingStatus"]) {
     setBusy(roomNumber);
     setDbError("");
+    const prevStatus = rooms.find((r) => r.number === roomNumber)?.housekeepingStatus;
     const { error } = await supabase
       .from("rooms")
       .update({ housekeeping_status: next })
@@ -209,6 +229,13 @@ export default function HousekeepingPage() {
         r.number === roomNumber ? { ...r, housekeepingStatus: next } : r
       )
     );
+    // "Ngung ban" tru ton ban duoc nen phai bao Channex tinh lai
+    // (truoc day doi o day khong gui gi sang Channex).
+    if (prevStatus === "out_of_order" || next === "out_of_order") {
+      const from = localISO(new Date());
+      const to = localISO(new Date(Date.now() + 364 * 86400000));
+      queueChannexDates(rangeDates(from, to));
+    }
   }
 
   const counts = useMemo(() => {
