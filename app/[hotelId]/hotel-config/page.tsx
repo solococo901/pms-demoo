@@ -10,7 +10,6 @@ import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import {
-  CHANNELS,
   type Hotel,
   type HotelAlerts,
   type HotelConfig,
@@ -504,36 +503,14 @@ export default function HotelConfigPage() {
           </div>
         )}
 
-        {/* ----- payment methods ----- */}
+        {/* ----- payment methods (FIN1: quan ly o Finance) ----- */}
         {sub === "methods" && (
           <div className="mt-5">
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="Kênh bán áp dụng">
-                <select className={inputCls} value={methods.channelCode} onChange={(e) => setMethods({ ...methods, channelCode: e.target.value })}>
-                  {CHANNELS.map((c) => (<option key={c.code} value={c.code}>{c.name}</option>))}
-                </select>
-              </Field>
+            <div className="cb-card p-5">
+              <div className="font-semibold text-ink">Phương thức thanh toán quản lý ở mục Finance</div>
+              <p className="mt-1 text-sm text-muted">Bật/tắt phương thức, thêm phương thức mới, đổi tiền tố hoá đơn và tiền tệ — tất cả làm ở trang Finance, và tự động áp dụng cho ngăn ghi tiền, sổ phải thu và trang đặt online.</p>
+              <Link href={`/${id}/finance`} className="cb-btn-primary mt-4 inline-block px-4 py-2 text-sm">Mở trang Finance</Link>
             </div>
-            <div className="mt-4 space-y-2.5 text-sm">
-              <label className="flex items-center gap-2.5">
-                <input type="checkbox" className="h-4 w-4 accent-primary" checked={methods.bankTransfer} onChange={(e) => setMethods({ ...methods, bankTransfer: e.target.checked })} />
-                Thanh toán chuyển khoản
-              </label>
-              <label className="flex items-center gap-2.5">
-                <input type="checkbox" className="h-4 w-4 accent-primary" checked={methods.cash} onChange={(e) => setMethods({ ...methods, cash: e.target.checked })} />
-                Thanh toán tiền mặt
-              </label>
-              <label className="flex items-center gap-2.5">
-                <input type="checkbox" className="h-4 w-4 accent-primary" checked={methods.credit} onChange={(e) => setMethods({ ...methods, credit: e.target.checked })} />
-                Thanh toán công nợ (cho công ty / đại lý)
-              </label>
-            </div>
-            <div className="mt-4">
-              <Field label="Nội dung hiển thị cho khách">
-                <textarea className={inputCls} rows={3} value={methods.note} onChange={(e) => setMethods({ ...methods, note: e.target.value })} placeholder="Nhập nội dung hiển thị" />
-              </Field>
-            </div>
-            <SaveRow msg={savedMsg} onSave={save} />
           </div>
         )}
 

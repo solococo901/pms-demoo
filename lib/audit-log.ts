@@ -35,7 +35,8 @@ export type AuditAction =
   | "ar_transferred" // chuyen no kenh sang so phai thu
   | "ar_payment" // kenh tra tien cho khoan no trong so phai thu
   | "ar_voided" // huy khoan no trong so phai thu
-  | "night_audit_run"; // chay kiem dem (NIGHTAUDIT1)
+  | "night_audit_run" // chay kiem dem (NIGHTAUDIT1)
+  | "tax_recalculated"; // tinh lai thue cua don (FIN2) — chi doi dem chua chot
 
 export type AuditEntityType = "reservation" | "rate_price" | "room_block" | "room" | "inventory_block" | "ar_entry" | "room_hold" | "hotel";
 

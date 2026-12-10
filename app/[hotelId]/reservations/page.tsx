@@ -5,12 +5,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CHANNELS,
+  DEFAULT_PAYMENT_METHODS,
   getChannelName,
   guestKey,
+  paymentMethodName,
   resolvePlanPrice,
   type BaseRatePeriod,
   type FolioItem,
   type InventoryBlock,
+  type PaymentMethod,
   type RatePlan,
   type Reservation,
   type ReservationStatus,
@@ -153,6 +156,8 @@ export default function ReservationsPage() {
   }, [statusMenuOpen]);
   const [noteDraft, setNoteDraft] = useState("");
   const [folioItems, setFolioItems] = useState<FolioItem[]>([]);
+  // FIN1 — phuong thuc thanh toan (de hien ten thay cho code trong ngan chi tiet).
+  const [payMethods, setPayMethods] = useState<PaymentMethod[]>([]);
   const [transferring, setTransferring] = useState(false);
 
   // Catalog cua khach san dang chon — nap tu DB cho form tao don
@@ -292,7 +297,7 @@ export default function ReservationsPage() {
   useEffect(() => {
     (async () => {
       void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
-      const [res, rr, folio, typesRes, roomsRes, plansRes, blocksRes, invRes, baseRes, arRes, gpRes, holdsRes] = await Promise.all([
+      const [res, rr, folio, typesRes, roomsRes, plansRes, blocksRes, invRes, baseRes, arRes, gpRes, holdsRes, pmRes] = await Promise.all([
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("booked_at", { ascending: false }),
         supabase.from("reservation_rooms").select("reservation_id, room_number, locked"),
         supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID),
@@ -306,6 +311,8 @@ export default function ReservationsPage() {
         supabase.from("ar_entries").select("reservation_id, amount, status").eq("hotel_id", HOTEL_ID),
         supabase.from("guest_profiles").select("key, tags").eq("hotel_id", HOTEL_ID),
         supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
+        // FIN1 — phuong thuc thanh toan (chua chay SQL thi dung bo mac dinh).
+        supabase.from("payment_methods").select("code, name, kind, active, display_pms, display_booking, is_default, sort_order").eq("hotel_id", HOTEL_ID).order("sort_order"),
       ]);
       if (res.error || rr.error || folio.error) {
         setLoadError((res.error ?? rr.error ?? folio.error)?.message ?? "Không đọc được dữ liệu");
@@ -369,6 +376,13 @@ export default function ReservationsPage() {
       setFolioItems(
         (folio.data ?? []).map((f) => ({ id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: f.amount, method: f.method ?? undefined, voided: f.voided ?? undefined, kind: f.kind ?? undefined }))
       );
+      // FIN1 — chua chay SQL thi dung bo mac dinh de ten phuong thuc van hien dung.
+      const pmRows: PaymentMethod[] = (pmRes.data ?? []).map((r) => ({
+        code: r.code as string, name: r.name as string, kind: r.kind as PaymentMethod["kind"],
+        active: !!r.active, displayPms: !!r.display_pms, displayBooking: !!r.display_booking,
+        isDefault: !!r.is_default, sortOrder: Number(r.sort_order ?? 0),
+      }));
+      setPayMethods(pmRows.length > 0 ? pmRows : DEFAULT_PAYMENT_METHODS);
       // Chan phong + dong ban khong lam hong trang neu doc loi — chi mat kiem tra.
       setRoomBlocks((blocksRes.data ?? []).map((b) => ({
         id: b.id, roomNumber: b.room_number, from: b.from_date, to: b.to_date,
@@ -1543,7 +1557,7 @@ export default function ReservationsPage() {
                   ))}
                   {detailExtras.filter((f) => f.method).map((f) => (
                     <div key={f.id} className={`flex items-center justify-between gap-3 ${f.voided ? "rounded-lg bg-pink-100 px-2 py-1" : ""}`}>
-                      <span className="text-muted">{f.label} — {f.method} — {fmtDate(f.date)}{f.voided ? " · Đã huỷ" : ""}</span>
+                      <span className="text-muted">{f.label} — {paymentMethodName(payMethods, f.method)} — {fmtDate(f.date)}{f.voided ? " · Đã huỷ" : ""}</span>
                       <span className="font-medium text-ink">{fmt(f.amount)}₫</span>
                     </div>
                   ))}

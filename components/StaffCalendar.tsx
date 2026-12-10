@@ -27,6 +27,7 @@ import {
   canCheckOut,
   channelDueAmount,
   folioExtrasTotal,
+  folioServiceVatTotal,
   nightsBetween,
   priceBreakdown,
   applyNightlyRates,
@@ -292,7 +293,7 @@ export default function StaffCalendar() {
       }
       const folioByRes = new Map<string, FolioItem[]>();
       for (const f of folioRes.data ?? []) {
-        const item: FolioItem = { id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined, voided: f.voided ?? undefined, kind: f.kind ?? undefined };
+        const item: FolioItem = { id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined, voided: f.voided ?? undefined, kind: f.kind ?? undefined, taxAmount: f.tax_amount ?? undefined, taxCode: f.tax_code ?? undefined };
         const list = folioByRes.get(f.reservation_id) ?? [];
         list.push(item);
         folioByRes.set(f.reservation_id, list);
@@ -321,7 +322,8 @@ export default function StaffCalendar() {
           isLongStay: r.is_long_stay ?? undefined,
           paidAmount: r.paid_amount,
           transferredAmount: arMap.get(r.id) ?? 0,
-          extrasTotal: folioExtrasTotal(folioByRes.get(r.id) ?? []),
+          // FIN2: so con no (popup + kiem tra tra phong) gom ca VAT10 dich vu.
+          extrasTotal: folioExtrasTotal(folioByRes.get(r.id) ?? []) + folioServiceVatTotal(folioByRes.get(r.id) ?? []),
           channelDue: channelDueAmount(r.total_amount, folioByRes.get(r.id) ?? [], arMap.get(r.id) ?? 0),
           tags: tagsMap.get(guestKey(r.guest_name, r.guest_phone ?? "")) ?? [],
           status: r.status,

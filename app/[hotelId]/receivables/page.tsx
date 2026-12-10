@@ -10,7 +10,8 @@ import { useEffect, useMemo, useState } from "react";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
-import { getChannelName, type ArEntry } from "@/lib/mock-data";
+import { DEFAULT_PAYMENT_METHODS, getChannelName, isChannelPayMethod, paymentMethodName, type ArEntry, type PaymentMethod } from "@/lib/mock-data";
+import { formatMoney } from "@/lib/money";
 import { validatePayment } from "@/lib/booking-rules";
 import { writeAuditLog } from "@/lib/audit-log";
 import { useToast } from "@/components/Toast";
@@ -45,7 +46,11 @@ export default function ReceivablesPage() {
   const [statusFilter, setStatusFilter] = useState("open");
   const [payingId, setPayingId] = useState<string | null>(null);
   const [payAmount, setPayAmount] = useState(0);
-  const [payMethod, setPayMethod] = useState("Chuyển khoản");
+  const [payMethod, setPayMethod] = useState("bank_transfer_custom");
+  // FIN1 — phuong thuc thanh toan (bang payment_methods) + tien te.
+  const [payMethods, setPayMethods] = useState<PaymentMethod[]>([]);
+  const [currency, setCurrency] = useState("VND");
+  const [acceptCards, setAcceptCards] = useState(true);
   const [confirmReq, setConfirmReq] = useState<{ message: string; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
   function askConfirm(message: string, confirmLabel = "Xác nhận") {
     return new Promise<boolean>((resolve) => setConfirmReq({ message, confirmLabel, resolve }));
@@ -54,6 +59,26 @@ export default function ReceivablesPage() {
   useEffect(() => {
     if (!HOTEL_ID) return;
     (async () => {
+      // FIN1 — phuong thuc + tien te (chua chay SQL thi dung bo mac dinh).
+      const [pmRes, hotelRes, finRes] = await Promise.all([
+        supabase.from("payment_methods").select("code, name, kind, active, display_pms, display_booking, is_default, sort_order").eq("hotel_id", HOTEL_ID).order("sort_order"),
+        supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
+        supabase.from("finance_settings").select("accept_credit_cards").eq("hotel_id", HOTEL_ID).maybeSingle(),
+      ]);
+      const pmRows: PaymentMethod[] = (pmRes.data ?? []).map((r) => ({
+        code: r.code as string, name: r.name as string, kind: r.kind as PaymentMethod["kind"],
+        active: !!r.active, displayPms: !!r.display_pms, displayBooking: !!r.display_booking,
+        isDefault: !!r.is_default, sortOrder: Number(r.sort_order ?? 0),
+      }));
+      const list = pmRows.length > 0 ? pmRows : DEFAULT_PAYMENT_METHODS;
+      setPayMethods(list);
+      // Tien kenh tra chi ghi bang the / chuyen khoan — mac dinh la method dau tien trong danh sach do.
+      // Tat "Accept credit cards" o Finance thi an het hang the.
+      const cardsOn = !finRes.error && finRes.data ? (finRes.data.accept_credit_cards ?? true) : true;
+      setAcceptCards(cardsOn);
+      const ch = list.filter((m) => m.active && m.displayPms && (cardsOn || m.kind !== "card_brand") && isChannelPayMethod(m));
+      if (ch.length > 0) setPayMethod(ch[0].code);
+      if (!hotelRes.error && hotelRes.data?.currency) setCurrency(hotelRes.data.currency as string);
       // Supabase chi tra toi da 1000 dong/lan — lay theo trang den khi het.
       let all: ArEntry[] = [];
       let from = 0;
@@ -111,24 +136,24 @@ export default function ReceivablesPage() {
     setPayingId(null);
     setPayAmount(0);
     const info = resMap.get(entry.reservationId);
-    showToast(`Đã ghi tiền kênh trả ${fmt(payAmount)}₫ (${payMethod}) — ${getChannelName(entry.debtorName)}.${settled ? " Khoản nợ đã nhận đủ." : ""}`);
+    showToast(`Đã ghi tiền kênh trả ${formatMoney(payAmount, currency)} (${paymentMethodName(payMethods, payMethod)}) — ${getChannelName(entry.debtorName)}.${settled ? " Khoản nợ đã nhận đủ." : ""}`);
     await writeAuditLog({
       hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "ar_payment", entityType: "ar_entry", entityId: entry.id,
-      summary: `Kênh trả (sổ phải thu) ${fmt(payAmount)}₫ (${payMethod}) — ${getChannelName(entry.debtorName)} · đơn ${entry.reservationId}${info ? ` · ${info.guestName}` : ""}`,
+      summary: `Kênh trả (sổ phải thu) ${formatMoney(payAmount, currency)} (${paymentMethodName(payMethods, payMethod)}) — ${getChannelName(entry.debtorName)} · đơn ${entry.reservationId}${info ? ` · ${info.guestName}` : ""}`,
       details: { reservationId: entry.reservationId, amount: payAmount, method: payMethod, debtorName: entry.debtorName },
     });
   }
 
   async function voidEntry(entry: ArEntry) {
     const remaining = entry.amount - entry.paidAmount;
-    if (!(await askConfirm(`Hủy khoản nợ ${fmt(remaining)}₫ còn lại của ${getChannelName(entry.debtorName)} (đơn ${entry.reservationId})? Phần còn lại coi như không đòi nữa; tiền đã nhận (nếu có) vẫn giữ nguyên.`, "Hủy khoản nợ"))) return;
+    if (!(await askConfirm(`Hủy khoản nợ ${formatMoney(remaining, currency)} còn lại của ${getChannelName(entry.debtorName)} (đơn ${entry.reservationId})? Phần còn lại coi như không đòi nữa; tiền đã nhận (nếu có) vẫn giữ nguyên.`, "Hủy khoản nợ"))) return;
     const { error } = await supabase.from("ar_entries").update({ status: "void" }).eq("id", entry.id);
     if (error) { showToast("Hủy khoản nợ không thành công: " + error.message, "error"); return; }
     setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, status: "void" } : e)));
     showToast("Đã hủy khoản nợ.", "success");
     await writeAuditLog({
       hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "ar_voided", entityType: "ar_entry", entityId: entry.id,
-      summary: `Hủy khoản nợ ${fmt(remaining)}₫ (${getChannelName(entry.debtorName)}) — đơn ${entry.reservationId}`,
+      summary: `Hủy khoản nợ ${formatMoney(remaining, currency)} (${getChannelName(entry.debtorName)}) — đơn ${entry.reservationId}`,
       details: { reservationId: entry.reservationId, amount: remaining, debtorName: entry.debtorName },
     });
   }
@@ -151,12 +176,12 @@ export default function ReceivablesPage() {
           <div className="mt-4 grid grid-cols-3 gap-3">
             <div className="cb-card p-4">
               <div className="text-xs text-muted">Các kênh đang nợ</div>
-              <div className="mt-1 text-lg font-bold text-danger">{fmt(outstanding)}₫</div>
+              <div className="mt-1 text-lg font-bold text-danger">{formatMoney(outstanding, currency)}</div>
               <div className="text-xs text-muted">{openCount} khoản chưa nhận đủ</div>
             </div>
             <div className="cb-card p-4">
               <div className="text-xs text-muted">Đã nhận từ các kênh</div>
-              <div className="mt-1 text-lg font-bold text-ink">{fmt(received)}₫</div>
+              <div className="mt-1 text-lg font-bold text-ink">{formatMoney(received, currency)}</div>
               <div className="text-xs text-muted">tiền kênh đã trả cho các khoản nợ</div>
             </div>
             <div className="cb-card p-4">
@@ -167,7 +192,7 @@ export default function ReceivablesPage() {
                 ) : perChannel.map(([ch, amt]) => (
                   <div key={ch} className="flex justify-between gap-2 text-xs">
                     <span className="text-muted">{getChannelName(ch)}</span>
-                    <span className="font-semibold text-ink">{fmt(amt)}₫</span>
+                    <span className="font-semibold text-ink">{formatMoney(amt, currency)}</span>
                   </div>
                 ))}
               </div>
@@ -221,9 +246,9 @@ export default function ReceivablesPage() {
                           <div className="text-ink">{info?.guestName ?? "—"}</div>
                           {info && <div className="text-xs text-muted">{fmtDate(info.checkIn)} → {fmtDate(info.checkOut)}</div>}
                         </td>
-                        <td className="py-2 pr-3 text-right text-ink">{fmt(e.amount)}₫</td>
-                        <td className="py-2 pr-3 text-right text-ink">{fmt(e.paidAmount)}₫</td>
-                        <td className={`py-2 pr-3 text-right font-bold ${remaining > 0 ? "text-danger" : "text-success"}`}>{remaining > 0 ? `${fmt(remaining)}₫` : "Đã nhận đủ"}</td>
+                        <td className="py-2 pr-3 text-right text-ink">{formatMoney(e.amount, currency)}</td>
+                        <td className="py-2 pr-3 text-right text-ink">{formatMoney(e.paidAmount, currency)}</td>
+                        <td className={`py-2 pr-3 text-right font-bold ${remaining > 0 ? "text-danger" : "text-success"}`}>{remaining > 0 ? `${formatMoney(remaining, currency)}` : "Đã nhận đủ"}</td>
                         <td className="py-2 pr-3 text-muted">{STATUS_LABELS[e.status]}</td>
                         <td className="py-2">
                           {e.status === "open" && (
@@ -232,8 +257,8 @@ export default function ReceivablesPage() {
                                 <>
                                   <input type="text" inputMode="numeric" value={payAmount ? fmt(payAmount) : ""} onChange={(ev) => setPayAmount(Number(ev.target.value.replace(/\D/g, "")) || 0)} placeholder="Số tiền kênh trả" className="w-28 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary" />
                                   <select value={payMethod} onChange={(ev) => setPayMethod(ev.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none">
-                                    {["Thẻ", "Chuyển khoản"].map((m) => (
-                                      <option key={m}>{m}</option>
+                                    {payMethods.filter((m) => m.active && m.displayPms && (acceptCards || m.kind !== "card_brand") && isChannelPayMethod(m)).map((m) => (
+                                      <option key={m.code} value={m.code}>{m.name}</option>
                                     ))}
                                   </select>
                                   <button onClick={() => recordArPayment(e)} className="cb-btn-primary px-3 py-2 text-sm">Ghi tiền</button>

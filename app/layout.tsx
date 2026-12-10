@@ -78,19 +78,10 @@ import { useCurrentRole } from "@/lib/current-role";
 // Left menu items. To add/remove a menu item, edit only this list.
 // adminOnly = chi quan tri vien thay (nhan vien bi an + chan duong dan).
 // group = tieu de nhom hien tren menu; thu tu nhom theo MENU_GROUPS.
-// Nhom "Thiet lap khach san" (chi admin) len dau — trang /property
-// gop thong tin + anh, con lai la loai phong / kenh ban / lich gia /
-// cau hinh van hanh. Tao khach san thi lam o trang Danh sach
-// (nut "+ Them khach san"), khong nam trong menu nay.
+// Nhom "Van hanh" len dau (viec hang ngay cua le tan), roi moi den
+// "Thiet lap khach san" (chi admin) va "Quan li". Tao khach san thi
+// lam o trang Danh sach (nut "+ Them khach san"), khong nam trong menu nay.
 const MENU = [
-  { label: "Thông tin khách sạn", href: "/property", icon: "hotel", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Cấu hình vận hành", href: "/hotel-config", icon: "tune", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Accommodations", href: "/room-types", icon: "bed", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Kênh bán", href: "/channels", icon: "channels", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Lịch giá", href: "/rates", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Giá gốc (Base Rate)", href: "/rates/base", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Giá kênh bán", href: "/rates/ota", icon: "channels", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "7. Chặn phòng & Đóng bán", href: "/inventory", icon: "archive", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "Tổng quan", href: "/dashboard", icon: "dashboard", group: "Vận hành" },
   { label: "Lịch phòng", href: "/calendar", icon: "calendar", group: "Vận hành" },
   { label: "Đặt phòng", href: "/reservations", icon: "reservations", group: "Vận hành" },
@@ -98,12 +89,21 @@ const MENU = [
   { label: "Khách hàng", href: "/guests", icon: "user", group: "Vận hành" },
   { label: "Sổ phải thu", href: "/receivables", icon: "wallet", group: "Vận hành" },
   { label: "Kiểm đêm", href: "/night-audit", icon: "moon", group: "Vận hành" },
+  { label: "Thông tin khách sạn", href: "/property", icon: "hotel", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Accommodations", href: "/room-types", icon: "bed", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Lịch giá", href: "/rates", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Giá gốc (Base Rate)", href: "/rates/base", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Giá kênh bán", href: "/rates/ota", icon: "channels", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Kênh bán", href: "/channels", icon: "channels", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Chặn phòng & Đóng bán", href: "/inventory", icon: "archive", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Cấu hình vận hành", href: "/hotel-config", icon: "tune", group: "Thiết lập khách sạn", adminOnly: true },
+  { label: "Finance", href: "/finance", icon: "wallet", group: "Thiết lập khách sạn", adminOnly: true },
   { label: "Báo cáo", href: "/reports", icon: "reports", group: "Quản lí", adminOnly: true },
   { label: "Nhật ký thao tác", href: "/audit", icon: "reservations", group: "Quản lí", adminOnly: true },
-  { label: "Cài đặt", href: "/settings", icon: "settings", group: "Quản lí", adminOnly: true },
   { label: "Người dùng", href: "/settings/users", icon: "user", group: "Quản lí", adminOnly: true },
+  { label: "Cài đặt", href: "/settings", icon: "settings", group: "Quản lí", adminOnly: true },
 ];
-const MENU_GROUPS = ["Thiết lập khách sạn", "Vận hành", "Quản lí"];
+const MENU_GROUPS = ["Vận hành", "Thiết lập khách sạn", "Quản lí"];
 
 // Icon net don (stroke) cho menu — thay cho ky tu unicode/emoji cu
 // (⌂ 🏨 ▦...) hien khong deu tuy font. Them muc menu: them 1 dong vao
@@ -425,7 +425,7 @@ function Shell({ children }: { children: ReactNode }) {
   const blockedForStaff =
     role === "staff" &&
     (wsSub
-      ? ["rates", "channels", "reports", "settings", "property", "hotel-config", "room-types", "rate-plans", "inventory"].includes(wsSub)
+      ? ["rates", "channels", "reports", "settings", "property", "hotel-config", "room-types", "rate-plans", "inventory", "finance"].includes(wsSub)
       : ADMIN_ROUTES.some((r) => (pathname ?? "").startsWith(r)));
 
   // Dropdown menu: moi nhom tu dong/mo doc lap — an tieu de thi mo,

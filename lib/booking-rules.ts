@@ -19,6 +19,9 @@
 // ============================================================
 
 import {
+  addonProductCode,
+  DEFAULT_TAXES,
+  defaultProductAssignments,
   extraFeesPerNight,
   getChannelName,
   inventoryBlockOn,
@@ -27,11 +30,15 @@ import {
   type BaseRatePeriod,
   type FolioItem,
   type InventoryBlock,
+  type ProductTaxAssignment,
   type RatePlan,
   type Reservation,
   type Room,
   type RoomBlock,
   type RoomHold,
+  type SourceTaxAssignment,
+  type TaxFee,
+  type TaxSnapshot,
 } from "@/lib/mock-data";
 import { stayDates } from "@/lib/channex-outbox";
 import { supabase } from "@/lib/supabase";
@@ -356,6 +363,7 @@ export type CreateInput = {
   channelCode: string;
   roomNumber?: string; // gan phong ngay (neu co)
   isLongStay?: boolean; // don dai han (tab Dai han luc tao) — phong phai trong 1 ngay truoc khi nhan
+  extrasTotal?: number; // tong dich vu them + VAT10 cua chung (FIN2) — tong 0 van chan
   today: string;
 };
 
@@ -394,7 +402,7 @@ export function validateCreate(
       ),
       breakdown,
     };
-  if (breakdown.grandTotal <= 0)
+  if (breakdown.grandTotal + (input.extrasTotal ?? 0) <= 0)
     return { ...fail("Tổng đơn đang là 0₫ — kiểm tra lại giá các đêm ở Lịch giá."), breakdown };
   const stayErr = stayLengthError(input.restrictions, input.plan.id, input.checkIn, nightsBetween(input.checkIn, input.checkOut));
   if (stayErr) return { ...fail(stayErr), breakdown };
@@ -603,8 +611,10 @@ export function canCheckOut(booking: Reservation, balance?: number, channelDue?:
 }
 
 // So hoa don tu tang theo khach san: HD-0001, HD-0002... (INVOICE1)
-export function formatInvoiceNumber(seq: number): string {
-  return `HD-${String(seq).padStart(4, "0")}`;
+// FIN1: tien to + so bat dau doc tu finance_settings (mac dinh HD- / 1).
+// So moi = prefix + (start + so hoa don da co) dem 4 so.
+export function formatInvoiceNumber(seq: number, prefix = "HD-", start = 1): string {
+  return `${prefix}${String(start + seq - 1).padStart(4, "0")}`;
 }
 // Tong hoa don = tong (debit - credit) cac dong.
 export function invoiceLinesTotal(lines: { debit: number; credit: number }[]): number {
@@ -625,6 +635,228 @@ export function folioExtrasTotal(items: FolioItem[]): number {
 export function folioRoomRevenueTotal(items: FolioItem[]): number {
   return liveFolioItems(items).filter((f) => !f.method && f.kind === "room_revenue").reduce((a, f) => a + f.amount, 0);
 }
+// ---------- Thue VAT (FIN2) ----------
+// 2 co che giu tien cu (Cloudbeds): (1) don chup thue tien phong luc tao
+// (reservations.tax_snapshot) — sua/go/xoa thue chi anh huong don moi;
+// (2) dong folio luu san VAT luc ghi dong (folio_items.tax_amount) —
+// dong cu (NULL) khong co VAT10. Ham o day chi DOC 2 gia tri do, khong
+// bao gio doc lai bang thue hien tai de tinh tien don cu.
+
+// Ti le + ma thue goc trong gia trong 1 snapshot (dung cho route may chu
+// chi co ban chup JSONB, khong co doi tuong Reservation day du).
+export function roomVatOfSnapshot(snapshot: TaxSnapshot | null | undefined): { rate: number; code: string } {
+  if (!snapshot) return { rate: 8, code: "VAT8" };
+  const inc = snapshot.find((t) => t.category === "inclusive" && t.amountType === "percent");
+  return inc ? { rate: inc.rate, code: inc.code } : { rate: 0, code: "VAT8" };
+}
+
+// Ti le thue goc trong gia tien phong trong snapshot (don cu: snapshot
+// NULL -> 8% du phong; snapshot co nhung khong co thue goc trong gia -> 0).
+export function roomVatRateOf(booking: Reservation): number {
+  return roomVatOfSnapshot(booking.taxSnapshot).rate;
+}
+
+// Ma thue goc trong gia tien phong trong snapshot (don cu -> VAT8).
+export function roomVatCodeOf(booking: Reservation): string {
+  return roomVatOfSnapshot(booking.taxSnapshot).code;
+}
+
+// Ti le thue cong them tren tien phong trong snapshot (seed khong co — 0).
+export function roomExclusiveVatRateOf(booking: Reservation): number {
+  if (!booking.taxSnapshot) return 0;
+  const exc = booking.taxSnapshot.find((t) => t.category === "exclusive" && t.amountType === "percent");
+  return exc ? exc.rate : 0;
+}
+
+// Ban chup thue tien phong dang ap cho 1 nguon: chi thue % dang bat +
+// da gan (applies_to=reservations). Nguon NULL (kenh khong map duoc) ->
+// ban chup mac dinh VAT8 (luat du phong cho don kenh).
+export function buildRoomTaxSnapshot(
+  taxes: TaxFee[],
+  assignments: SourceTaxAssignment[],
+  sourceId: string | null,
+): TaxSnapshot {
+  if (!sourceId) return defaultRoomTaxSnapshot();
+  const ids = new Set(assignments.filter((a) => a.sourceId === sourceId && a.appliesTo === "reservations").map((a) => a.taxId));
+  return taxes
+    .filter((t) => t.active && t.amountType === "percent" && ids.has(t.id))
+    .map((t) => ({ taxId: t.id, code: t.code, title: t.title, rate: t.amount, category: t.category, amountType: t.amountType }));
+}
+export function defaultRoomTaxSnapshot(): TaxSnapshot {
+  return [{ taxId: "seed-vat8", code: "VAT8", title: "8%", rate: 8, category: "inclusive", amountType: "percent" }];
+}
+
+// VAT cua 1 dong dich vu MOI (tinh luc tao dong, luu vao tax_amount):
+// tong % cac thue san pham dang bat + da gan cho ma san pham nay.
+// Khong co thue nao ap -> { taxAmount: 0 } (da dien, khac NULL cua dong cu).
+export function serviceVatForNewLine(
+  amount: number,
+  productCode: string,
+  taxes: TaxFee[],
+  productAssignments: ProductTaxAssignment[],
+): { taxAmount: number; taxCode: string | null } {
+  const ids = new Set(productAssignments.filter((p) => p.productCode === productCode).map((p) => p.taxId));
+  const applicable = taxes.filter((t) => t.active && t.amountType === "percent" && t.category === "exclusive" && ids.has(t.id));
+  if (applicable.length === 0) return { taxAmount: 0, taxCode: null };
+  const total = applicable.reduce((sum, t) => sum + Math.round((amount * t.amount) / 100), 0);
+  return { taxAmount: total, taxCode: applicable.map((t) => t.code).join("+") };
+}
+
+// VAT dich vu da luu tren dong (FIN2) — chi dong dich vu (khong phai tien
+// phong / doanh thu phong: 2 loai nay chi tach VAT8, khong cong them).
+// Dong cu (taxAmount NULL, truoc FIN2) -> 0. Dong da huy khong tinh.
+export function folioServiceVatTotal(items: FolioItem[]): number {
+  return liveFolioItems(items)
+    .filter((f) => !f.method && f.kind !== "room" && f.kind !== "room_revenue")
+    .reduce((a, f) => a + (f.taxAmount ?? 0), 0);
+}
+
+export type TaxLines = {
+  vatInclusive: number; // thue goc trong gia tien phong (VAT8) — chi tach dong, khong cong vao tong
+  vatInclusiveNet: number; // tien phong chua thue = tong tien phong - vatInclusive
+  vatService: number; // VAT dich vu (VAT10) — cong vao tong
+  roomExclusive: number; // thue cong them tren tien phong (neu co) — cong vao tong
+  roomTotal: number; // tong tien phong cac dem
+};
+
+// Tinh VAT cua 1 don theo snapshot + so VAT da luu (ham chung — moi man
+// hinh dung ham nay). VAT8 tinh TUNG DEM roi cong (Per Row, mac dinh
+// Cloudbeds): dem da chot lay tax_amount da luu luc Kiem dem ghi (hoac
+// tinh lai theo snapshot neu dong ghi truoc FIN2); dem chua chot tinh
+// theo ti le trong snapshot. Doanh thu phong them tay: VAT8 da luu tren
+// dong room_revenue (dong cu -> tinh lai 8/108).
+export function computeTaxLines(opts: {
+  booking: Reservation;
+  items: FolioItem[];
+  nightlyPrices: { date: string; price: number | null }[];
+}): TaxLines {
+  const incRate = roomVatRateOf(opts.booking);
+  const excRate = roomExclusiveVatRateOf(opts.booking);
+  const storedRoom = new Map<string, FolioItem>();
+  for (const f of liveFolioItems(opts.items))
+    if (f.kind === "room" && !storedRoom.has(f.date)) storedRoom.set(f.date, f);
+  let vatInclusive = 0;
+  let roomExclusive = 0;
+  let roomTotal = 0;
+  for (const n of opts.nightlyPrices) {
+    if (n.price == null) continue;
+    roomTotal += n.price;
+    const stored = storedRoom.get(n.date);
+    if (stored) {
+      // Dem da chot: VAT lay tu so da luu — khong tinh lai khi thue doi.
+      vatInclusive += stored.taxAmount ?? Math.round((stored.amount * incRate) / (100 + incRate));
+      roomExclusive += Math.round((stored.amount * excRate) / 100);
+    } else {
+      vatInclusive += Math.round((n.price * incRate) / (100 + incRate));
+      roomExclusive += Math.round((n.price * excRate) / 100);
+    }
+  }
+  // Doanh thu phong them tay: VAT8 tach ra da luu tren dong (dong cu -> 8/108).
+  for (const f of liveFolioItems(opts.items).filter((x) => !x.method && x.kind === "room_revenue"))
+    vatInclusive += f.taxAmount ?? Math.round((f.amount * incRate) / (100 + incRate));
+  const vatService = folioServiceVatTotal(opts.items);
+  return { vatInclusive, vatInclusiveNet: roomTotal - vatInclusive, vatService, roomExclusive, roomTotal };
+}
+
+// Tong phai tra cua don (ham chung): tien phong + dich vu + VAT dich vu
+// + thue cong them tren phong. VAT goc trong gia (VAT8) KHONG cong them.
+export function folioTotalsWithTax(
+  booking: Reservation,
+  items: FolioItem[],
+  nightlyPrices: { date: string; price: number | null }[],
+): { totalDue: number; tax: TaxLines } {
+  const tax = computeTaxLines({ booking, items, nightlyPrices });
+  const totalDue = booking.totalAmount + folioExtrasTotal(items) + tax.vatService + tax.roomExclusive;
+  return { totalDue, tax };
+}
+
+// VAT cho hoa don: chi tinh tren cac dong DUOC CHON (phong: tung dem duoc
+// chon; dich vu: dong duoc chon). VAT8: dem da chot lay so da luu, dem
+// chua chot tinh theo snapshot. VAT10: tong tax_amount da luu tren dong
+// dich vu duoc chon.
+export function computeInvoiceVat(opts: {
+  booking: Reservation;
+  selectedRoomNights: { date: string; price: number | null }[];
+  selectedItems: FolioItem[];
+}): { vat8: number; vat10: number } {
+  const incRate = roomVatRateOf(opts.booking);
+  const storedRoom = new Map<string, FolioItem>();
+  for (const f of liveFolioItems(opts.selectedItems))
+    if (f.kind === "room" && !storedRoom.has(f.date)) storedRoom.set(f.date, f);
+  let vat8 = 0;
+  for (const n of opts.selectedRoomNights) {
+    if (n.price == null) continue;
+    const stored = storedRoom.get(n.date);
+    vat8 += stored
+      ? stored.taxAmount ?? Math.round((stored.amount * incRate) / (100 + incRate))
+      : Math.round((n.price * incRate) / (100 + incRate));
+  }
+  for (const f of liveFolioItems(opts.selectedItems).filter((x) => !x.method && x.kind === "room_revenue"))
+    vat8 += f.taxAmount ?? Math.round((f.amount * incRate) / (100 + incRate));
+  const vat10 = folioServiceVatTotal(opts.selectedItems);
+  return { vat8, vat10 };
+}
+
+// Tai bang thue + bang gan cua khach san (dung chung cho wizard / dat
+// online / keo don kenh). Bang nao chua co (chua chay SQL FIN2) thi
+// loaded = false va dung gia tri mac dinh — khong bao gio nem loi.
+// Neu bang da co nhung trong (admin xoa het thue) thi loaded = true
+// va danh sach trong la that — khong tu phuc hoi thue seed.
+export async function loadTaxTables(hotelId: string): Promise<{
+  taxes: TaxFee[];
+  sourceAssignments: SourceTaxAssignment[];
+  productAssignments: ProductTaxAssignment[];
+  loaded: boolean;
+}> {
+  const fallback = {
+    taxes: DEFAULT_TAXES,
+    sourceAssignments: [] as SourceTaxAssignment[],
+    productAssignments: defaultProductAssignments(),
+    loaded: false,
+  };
+  try {
+    const [tRes, sRes, pRes] = await Promise.all([
+      supabase.from("taxes_fees").select("*").eq("hotel_id", hotelId),
+      supabase.from("reservation_source_taxes").select("*").eq("hotel_id", hotelId),
+      supabase.from("product_taxes").select("*").eq("hotel_id", hotelId),
+    ]);
+    if (tRes.error || sRes.error || pRes.error) return fallback;
+    const taxes: TaxFee[] = ((tRes.data ?? []) as Record<string, unknown>[]).map((r) => ({
+      id: String(r.id),
+      code: String(r.code ?? ""),
+      title: String(r.title ?? ""),
+      type: r.type === "fee" ? "fee" : "tax",
+      category: r.category === "exclusive" ? "exclusive" : "inclusive",
+      availableFor: (r.available_for as string[] | null) ?? [],
+      classification: String(r.classification ?? "VAT"),
+      amount: Number(r.amount ?? 0),
+      amountType: r.amount_type === "fixed" ? "fixed" : "percent",
+      onTopOfFees: r.on_top_of_fees === true,
+      onTopOfTaxes: r.on_top_of_taxes === true,
+      chargeBase: r.charge_base === "gross" ? "gross" : "net",
+      active: r.active !== false,
+    }));
+    const sourceAssignments: SourceTaxAssignment[] = ((sRes.data ?? []) as Record<string, unknown>[]).map((r) => ({
+      id: String(r.id),
+      sourceId: String(r.source_id),
+      taxId: String(r.tax_id),
+      appliesTo: String(r.applies_to ?? "reservations"),
+    }));
+    const productAssignments: ProductTaxAssignment[] = ((pRes.data ?? []) as Record<string, unknown>[]).map((r) => ({
+      id: String(r.id),
+      taxId: String(r.tax_id),
+      productCode: String(r.product_code),
+    }));
+    return { taxes, sourceAssignments, productAssignments, loaded: true };
+  } catch {
+    return fallback;
+  }
+}
+
+// Ma san pham cua 1 dong folio dich vu (de tinh VAT10 luc tao dong).
+// Dong add-on wizard: map theo ten mon; dong ghi tay: manual_service.
+export const folioProductCode = (label: string): string => addonProductCode(label);
+
 // Tien phong kenh con no: tong tien phong (+ doanh thu phong them) tru tien kenh da tra va da chuyen.
 export function channelDueAmount(totalAmount: number, items: FolioItem[], transferred: number): number {
   return Math.max(0, totalAmount + folioRoomRevenueTotal(items) - channelPaidAmount(items) - transferred);

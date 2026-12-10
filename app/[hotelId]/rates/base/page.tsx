@@ -19,6 +19,7 @@ import { resolvePlanPrice, type RatePlan } from "@/lib/mock-data";
 import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
 import { DatePicker } from "@/components/DatePicker";
+import { formatMoney } from "@/lib/money";
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -59,6 +60,8 @@ export default function BaseRatePage() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
   const [types, setTypes] = useState<RoomType[]>([]);
+  // FIN1 — tien te doc tu hotels.currency (khong gan cung "VND").
+  const [currency, setCurrency] = useState("VND");
   const [periods, setPeriods] = useState<Period[]>([]);
   const [saved, setSaved] = useState<Period[]>([]);
   const [deletedIds, setDeletedIds] = useState<string[]>([]);
@@ -100,11 +103,13 @@ export default function BaseRatePage() {
   async function loadAll(silent = false) {
     if (!silent) setLoading(true);
     setErr("");
-    const [tRes, pRes, plRes] = await Promise.all([
+    const [tRes, pRes, plRes, hotelRes] = await Promise.all([
       supabase.from("room_types").select("id, name, code, min_price, max_price").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID).order("name"),
       supabase.from("base_rate_periods").select("id, room_type_id, from_date, to_date, price").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID).order("from_date").order("room_type_id").order("to_date"),
       supabase.from("rate_plans").select("id, channel_code, room_type_id, name, cancellation_policy, public_name, meal_plan, base_occupancy, extra_adult_fee, extra_child_fee, derived_from_id, formula_id").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID),
+      supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
     ]);
+    if (!hotelRes.error && hotelRes.data?.currency) setCurrency(hotelRes.data.currency as string);
     if (tRes.error) { setErr("Không tải được loại phòng: " + tRes.error.message); if (!silent) setLoading(false); return; }
     if (pRes.error) { setErr("Không tải được giai đoạn giá gốc: " + pRes.error.message); if (!silent) setLoading(false); return; }
     if (plRes.error) { setErr("Không tải được gói giá: " + plRes.error.message); if (!silent) setLoading(false); return; }
@@ -303,7 +308,7 @@ export default function BaseRatePage() {
     for (const tid of changedGuardIds) {
       const g = guards[tid];
       if (g.min !== undefined && g.max !== undefined && g.min > g.max) {
-        setErr(`Giá sàn (${fmt(g.min)}₫) đang cao hơn giá trần (${fmt(g.max)}₫) ở loại "${types.find((t) => t.id === tid)?.name ?? tid}" — sửa lại trước khi bấm Xác nhận.`);
+        setErr(`Giá sàn (${formatMoney(g.min, currency)}) đang cao hơn giá trần (${formatMoney(g.max, currency)}) ở loại "${types.find((t) => t.id === tid)?.name ?? tid}" — sửa lại trước khi bấm Xác nhận.`);
         setSaving(false);
         return;
       }
@@ -505,7 +510,7 @@ export default function BaseRatePage() {
               <div className="border-t border-[var(--nui-bg)] px-4 py-3">
                 <div className="text-sm font-bold text-ink">Khoảng giá an toàn</div>
                 <p className="mt-1 text-xs text-[var(--cb-muted)]">
-                  Rào chắn: giá ở các gói giá theo kênh không được thấp hơn giá sàn hoặc cao hơn giá trần — chống gõ nhầm giá 0₫ hoặc thừa một số 0. Để trống 1 ô nghĩa là không giới hạn phía đó.
+                  Rào chắn: giá ở các gói giá theo kênh không được thấp hơn giá sàn hoặc cao hơn giá trần — chống gõ nhầm giá {formatMoney(0, currency)} hoặc thừa một số 0. Để trống 1 ô nghĩa là không giới hạn phía đó.
                 </p>
                 <div className="mt-2 flex flex-wrap items-center gap-3 text-sm text-ink">
                   <label className="flex items-center gap-2 font-medium">
@@ -518,7 +523,7 @@ export default function BaseRatePage() {
                       placeholder="Không giới hạn"
                       className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
                     />
-                    <span className="text-[var(--cb-muted)]">VND</span>
+                    <span className="text-[var(--cb-muted)]">{currency}</span>
                   </label>
                   <label className="flex items-center gap-2 font-medium">
                     Giá trần
@@ -530,7 +535,7 @@ export default function BaseRatePage() {
                       placeholder="Không giới hạn"
                       className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
                     />
-                    <span className="text-[var(--cb-muted)]">VND</span>
+                    <span className="text-[var(--cb-muted)]">{currency}</span>
                   </label>
                 </div>
                 {guard.min !== undefined && guard.max !== undefined && guard.min > guard.max && (
@@ -554,7 +559,7 @@ export default function BaseRatePage() {
                     placeholder="Nhập giá"
                     className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
                   />
-                  <span className="text-[var(--cb-muted)]">VND</span>
+                  <span className="text-[var(--cb-muted)]">{currency}</span>
                   <button onClick={() => submitEdit(activeType.id)} className="cb-btn-primary px-4 py-1.5 text-sm">Lưu</button>
                   <button onClick={() => { setEditId(null); setErr(""); }} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
                   <span className="w-full text-xs text-[var(--cb-muted)]">Lưu vào danh sách tạm — bấm Xác nhận ở trên để lưu vào cơ sở dữ liệu.</span>
@@ -574,7 +579,7 @@ export default function BaseRatePage() {
                     placeholder="Nhập giá"
                     className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
                   />
-                  <span className="text-[var(--cb-muted)]">VND</span>
+                  <span className="text-[var(--cb-muted)]">{currency}</span>
                   <button onClick={() => submitAdd(activeType.id)} className="cb-btn-primary px-4 py-1.5 text-sm">Thêm</button>
                   <button onClick={() => { setAddFor(null); setErr(""); }} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
                 </div>

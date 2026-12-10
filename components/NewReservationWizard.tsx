@@ -42,6 +42,7 @@ import {
 import { DatePicker } from "@/components/DatePicker";
 import { IconBed, IconCalendar, IconCheck, IconSearch } from "@/components/icons";
 import { useToast } from "@/components/Toast";
+import { formatMoney } from "@/lib/money";
 
 type WizardProps = {
   hotelId: string;
@@ -260,10 +261,8 @@ export default function NewReservationWizard({
   }, []);
 
   const nights = nightsBetween(checkIn, checkOut);
-  const money = (n: number) =>
-    currency === "USD"
-      ? `$${Math.round(n).toLocaleString("en-US")}`
-      : `${Math.round(n).toLocaleString("vi-VN")}₫`;
+  // FIN1 — dung ham tien chung (VND lam tron nghin, USD 2 so thap phan).
+  const money = (n: number) => formatMoney(n, currency);
 
   const avail: AvailabilityData = useMemo(
     () => ({ rooms, reservations, blocks: roomBlocks, invBlocks, holds: convertHold ? holds.filter((h) => h.id !== convertHold.id) : holds }),
@@ -480,7 +479,7 @@ export default function NewReservationWizard({
     // Dich vu them dang de don gia 0₫: hoi lai truoc khi tao — co the
     // la quen nhap gia, cung co the la dich vu mien phi co chu y.
     const zeroPrice = addOns.find((a) => a.unitPrice === 0);
-    if (zeroPrice && !(await askConfirm(`Dịch vụ "${zeroPrice.name}" đang có đơn giá 0₫ — vẫn tạo đơn với dịch vụ miễn phí này?`, "Tạo đơn"))) return;
+    if (zeroPrice && !(await askConfirm(`Dịch vụ "${zeroPrice.name}" đang có đơn giá ${formatMoney(0, currency)} — vẫn tạo đơn với dịch vụ miễn phí này?`, "Tạo đơn"))) return;
     for (const item of cart) {
       const t = roomTypes.find((x) => x.id === item.roomTypeId);
       const check = validateCreate(createInputFor(item));
@@ -673,7 +672,7 @@ export default function NewReservationWizard({
             <div className="flex justify-between"><span className="text-muted">Phòng</span><b className="text-ink">{cart.map((i) => `${roomTypes.find((x) => x.id === i.roomTypeId)?.name ?? i.roomTypeId}${i.roomNumber ? ` (${i.roomNumber})` : ""}`).join(", ")}</b></div>
             <div className="flex justify-between"><span className="text-muted">Thời gian</span><b className="text-ink">{fmtDate(checkIn)} → {fmtDate(checkOut)} ({nights} đêm)</b></div>
             <div className="flex justify-between"><span className="text-muted">Tổng tiền</span><b className="text-ink">{money(grandTotal)}</b></div>
-            <div className="flex justify-between"><span className="text-muted">Đã thu</span><b className="text-ink">0₫ — thu tại quầy</b></div>
+            <div className="flex justify-between"><span className="text-muted">Đã thu</span><b className="text-ink">{formatMoney(0, currency)} — thu tại quầy</b></div>
           </div>
           <div className="mt-5 flex flex-wrap justify-center gap-2">
             <Link href={`/${hotelId}/reservations`} className="cb-btn-ghost px-4 py-2.5 text-sm">

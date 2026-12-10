@@ -24,12 +24,14 @@ import {
   canCheckOut,
   channelDueAmount,
   folioExtrasTotal,
+  folioServiceVatTotal,
   isHoldLive,
   releaseExpiredHolds,
   type AvailabilityData,
 } from "@/lib/booking-rules";
 import { useToast } from "@/components/Toast";
 import { writeAuditLog } from "@/lib/audit-log";
+import { formatMoney } from "@/lib/money";
 import ConfirmDialog from "@/components/ConfirmDialog";
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
@@ -242,11 +244,9 @@ function DashboardPage() {
   // Khach san lay tu URL /h/[hotelId] khi co; neu khong thi dung khach san da luu theo tab.
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
-  const IS_USD = HOTEL_ID === "test-property";
-  const fmtMoney = (n: number) =>
-    IS_USD
-      ? `$${Math.round(n).toLocaleString("en-US")}`
-      : `${Math.round(n).toLocaleString("vi-VN")}₫`;
+  // FIN1 — tien te doc tu hotels.currency (khong gan cung theo ten KS).
+  const [currency, setCurrency] = useState("VND");
+  const fmtMoney = (n: number) => formatMoney(n, currency);
   // Bat dau RONG — khong dung du lieu mau lam nen (lo #31: man hinh
   // tung hien so lieu cua khach san mau MARK truoc khi tai xong).
   const [reservations, setReservations] = useState<Reservation[]>([]);
@@ -334,7 +334,7 @@ function DashboardPage() {
       setLoading(true);
       void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
       const [hotelRes, roomsRes, resRes, blocksRes, typesRes, arRes, folioRes, holdsRes, auditRes] = await Promise.all([
-        supabase.from("hotels").select("name").eq("id", HOTEL_ID).single(),
+        supabase.from("hotels").select("name, currency").eq("id", HOTEL_ID).single(),
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
@@ -355,7 +355,10 @@ function DashboardPage() {
       const { data: rrData } = resIds.length > 0
         ? await supabase.from("reservation_rooms").select("reservation_id, room_number").in("reservation_id", resIds)
         : { data: [] as { reservation_id: string; room_number: string }[] };
-      if (hotelRes.data) setHotelName(hotelRes.data.name);
+      if (hotelRes.data) {
+        setHotelName(hotelRes.data.name);
+        if (hotelRes.data.currency) setCurrency(hotelRes.data.currency as string);
+      }
       const tnames: Record<string, string> = {};
       for (const t of typesRes.data ?? []) tnames[t.id] = t.name;
       setTypeNames(tnames);
@@ -410,7 +413,7 @@ function DashboardPage() {
       setCheckoutDayByRes(coMap);
       const folioByRes = new Map<string, FolioItem[]>();
       for (const f of folioRes.data ?? []) {
-        const item: FolioItem = { id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined, voided: f.voided ?? undefined, kind: f.kind ?? undefined };
+        const item: FolioItem = { id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined, voided: f.voided ?? undefined, kind: f.kind ?? undefined, taxAmount: f.tax_amount ?? undefined, taxCode: f.tax_code ?? undefined };
         const list = folioByRes.get(f.reservation_id) ?? [];
         list.push(item);
         folioByRes.set(f.reservation_id, list);
@@ -424,7 +427,8 @@ function DashboardPage() {
         guests: (row.adults ?? 1) + (row.children ?? 0),
         adults: row.adults ?? undefined, children: row.children ?? undefined,
         totalAmount: row.total_amount, paidAmount: row.paid_amount, transferredAmount: arMap.get(row.id) ?? 0,
-        extrasTotal: folioExtrasTotal(folioByRes.get(row.id) ?? []),
+        // FIN2: so con no gom ca VAT10 dich vu (VAT8 chi tach dong, khong cong them).
+        extrasTotal: folioExtrasTotal(folioByRes.get(row.id) ?? []) + folioServiceVatTotal(folioByRes.get(row.id) ?? []),
         channelDue: channelDueAmount(row.total_amount, folioByRes.get(row.id) ?? [], arMap.get(row.id) ?? 0),
         status: row.status as Reservation["status"],
         // Ngay dat don theo gio dia phuong (truoc day cat ngay UTC nen don

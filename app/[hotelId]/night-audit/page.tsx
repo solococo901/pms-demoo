@@ -173,7 +173,7 @@ export default function NightAuditPage() {
       .eq("hotel_id", HOTEL_ID)
       .eq("date", closing)
       .eq("kind", "payment")
-      .eq("method", "Tiền mặt")
+      .eq("method", "cash")
       .eq("voided", false);
     setCashCount((cash ?? []).length);
     setCashTotal((cash ?? []).reduce((a, f) => a + Number(f.amount ?? 0), 0));

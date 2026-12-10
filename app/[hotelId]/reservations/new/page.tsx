@@ -1,5 +1,4 @@
 "use client";
-// DÁN VÀO: app/[hotelId]/reservations/new/page.tsx (bản CTA1)
 // ============================================================
 // app/[hotelId]/reservations/new/page.tsx — Trang tao don moi
 // kieu Cloudbeds (4 buoc; buoc Payment chen sau).
@@ -30,9 +29,8 @@ const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 export default function NewReservationPage() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
-  // Tien te: khach san test dung USD, con lai VND (cung cach
-  // trang Tong quan dang dung).
-  const currency = HOTEL_ID === "test-property" ? "USD" : "VND";
+  // FIN1 — tien te doc tu hotels.currency (khong gan cung theo ten KS).
+  const [currency, setCurrency] = useState("VND");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
@@ -49,7 +47,7 @@ export default function NewReservationPage() {
   useEffect(() => {
     (async () => {
       void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
-      const [res, rr, typesRes, roomsRes, plansRes, blocksRes, invRes, baseRes, holdsRes] = await Promise.all([
+      const [res, rr, typesRes, roomsRes, plansRes, blocksRes, invRes, baseRes, holdsRes, hotelRes] = await Promise.all([
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("booked_at", { ascending: false }),
         supabase.from("reservation_rooms").select("reservation_id, room_number"),
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
@@ -59,7 +57,9 @@ export default function NewReservationPage() {
         supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
+        supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
       ]);
+      if (!hotelRes.error && hotelRes.data?.currency) setCurrency(hotelRes.data.currency as string);
       const firstErr =
         res.error ?? rr.error ?? typesRes.error ?? roomsRes.error ?? plansRes.error ?? blocksRes.error ?? invRes.error ?? baseRes.error;
       if (firstErr) {

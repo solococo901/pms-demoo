@@ -37,7 +37,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { extraFeesPerNight, resolvePlanPrice, type BaseRatePeriod, type InventoryBlock, type RatePlan, type Reservation, type Room, type RoomBlock, type RoomHold, type RoomType } from "@/lib/mock-data";
+import { DEFAULT_PAYMENT_METHODS, extraFeesPerNight, resolvePlanPrice, type BaseRatePeriod, type InventoryBlock, type PaymentMethod, type RatePlan, type Reservation, type Room, type RoomBlock, type RoomHold, type RoomType } from "@/lib/mock-data";
+import { formatMoney } from "@/lib/money";
 import { arrivalError, departureError, isHoldLive, roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
@@ -53,7 +54,6 @@ const DAY_MS = 86_400_000;
 const toTime = (d: string) => new Date(d + "T00:00:00Z").getTime();
 const toISO = (t: number) => new Date(t).toISOString().slice(0, 10);
 const addDays = (d: string, n: number) => toISO(toTime(d) + n * DAY_MS);
-const fmt = (n: number) => n.toLocaleString("vi-VN");
 const fmtDate = (d: string) => d.split("-").reverse().join("/");
 
 const newCode = () =>
@@ -83,6 +83,11 @@ export default function BookingPage() {
   const [error, setError] = useState("");
 
   const [hotelName, setHotelName] = useState("");
+  // FIN1 — phuong thuc hien cho khach dat online + tien te + thong tin tai khoan.
+  const [payMethods, setPayMethods] = useState<PaymentMethod[]>([]);
+  const [currency, setCurrency] = useState("VND");
+  const [bankDetails, setBankDetails] = useState("");
+  const [acceptCards, setAcceptCards] = useState(true);
   // Trang thai mac dinh cho don moi: doc tu profile.defaultDirectStatus cua KS.
   const [defaultStatus, setDefaultStatus] = useState<"confirmed" | "pending">("confirmed");
   const [coverPhoto, setCoverPhoto] = useState<{ url: string; caption?: string } | null>(null);
@@ -102,6 +107,11 @@ export default function BookingPage() {
   const [dbError, setDbError] = useState("");
   const [saving, setSaving] = useState(false);
 
+  // FIN1 — phuong thuc hien cho khach dat online + thong tin chuyen khoan.
+  // Tat "Accept credit cards" o Finance thi an het hang the.
+  const bookingMethods = payMethods.filter((m) => m.active && m.displayBooking && (acceptCards || m.kind !== "card_brand"));
+  const bankTransferOn = payMethods.some((m) => m.kind === "bank_transfer" && m.active && m.displayBooking);
+
   // Ngay hom nay that theo gio dia phuong (tinh o client, sau
   // khi mount). Trang mo dung ngay hom nay thay vi ngay mau.
   useEffect(() => {
@@ -115,7 +125,7 @@ export default function BookingPage() {
   useEffect(() => {
     if (!HOTEL_ID) return;
     (async () => {
-      const [roomsRes, resRes, rrRes, blocksRes, invRes, plansRes, typesRes, hotelRes, baseRes, holdsRes] = await Promise.all([
+      const [roomsRes, resRes, rrRes, blocksRes, invRes, plansRes, typesRes, hotelRes, baseRes, holdsRes, pmRes, finRes] = await Promise.all([
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("reservation_rooms").select("reservation_id, room_number"),
@@ -123,9 +133,12 @@ export default function BookingPage() {
         supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("hotels").select("name, profile").eq("id", HOTEL_ID).maybeSingle(),
+        supabase.from("hotels").select("name, profile, currency").eq("id", HOTEL_ID).maybeSingle(),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
+        // FIN1 — phuong thuc hien cho khach + thong tin tai khoan (chua chay SQL thi dung bo mac dinh / cau chung).
+        supabase.from("payment_methods").select("code, name, kind, active, display_pms, display_booking, is_default, sort_order").eq("hotel_id", HOTEL_ID).order("sort_order"),
+        supabase.from("finance_settings").select("bank_details, accept_credit_cards").eq("hotel_id", HOTEL_ID).maybeSingle(),
       ]);
       const err = roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? plansRes.error ?? typesRes.error ?? hotelRes.error ?? baseRes.error;
       if (err) return setDbError(err.message);
@@ -270,11 +283,21 @@ export default function BookingPage() {
       );
       if (hotelRes.data) {
         setHotelName(hotelRes.data.name ?? "");
+        if (hotelRes.data.currency) setCurrency(hotelRes.data.currency as string);
         const prof = (hotelRes.data.profile ?? {}) as { defaultDirectStatus?: string };
         if (prof.defaultDirectStatus === "pending") setDefaultStatus("pending");
         const photos = (hotelRes.data.profile as { photos?: { url: string; caption?: string }[] } | null)?.photos ?? [];
         setCoverPhoto(photos[0] ?? null);
       }
+      // FIN1 — chua chay SQL thi dung bo mac dinh de trang van hien phuong thuc.
+      const pmRows: PaymentMethod[] = (pmRes.data ?? []).map((r) => ({
+        code: r.code as string, name: r.name as string, kind: r.kind as PaymentMethod["kind"],
+        active: !!r.active, displayPms: !!r.display_pms, displayBooking: !!r.display_booking,
+        isDefault: !!r.is_default, sortOrder: Number(r.sort_order ?? 0),
+      }));
+      setPayMethods(pmRows.length > 0 ? pmRows : DEFAULT_PAYMENT_METHODS);
+      if (!finRes.error && finRes.data?.bank_details) setBankDetails(finRes.data.bank_details as string);
+      if (!finRes.error && finRes.data) setAcceptCards(finRes.data.accept_credit_cards ?? true);
     })();
   }, [HOTEL_ID]);
 
@@ -605,7 +628,7 @@ export default function BookingPage() {
                         </div>
                         <div className="flex items-center gap-3">
                           <div className="text-right">
-                            <div className="font-bold text-[var(--cb-text)]">{unpriced.length > 0 ? "—" : `${fmt(sum)}₫`}</div>
+                            <div className="font-bold text-[var(--cb-text)]">{unpriced.length > 0 ? "—" : `${formatMoney(sum, currency)}`}</div>
                             <div className="text-xs text-[var(--cb-muted)]">{nights} đêm{pFees.total > 0 ? ` · đã gồm phụ thu +${pFees.extraAdults} khách` : ""}</div>
                           </div>
                           <button
@@ -653,8 +676,9 @@ export default function BookingPage() {
           <div className="cb-card p-5">
             <h2 className="font-bold text-[var(--cb-text)]">Thanh toán</h2>
             <div className="mt-3 flex items-start gap-3 rounded-lg border border-[var(--cb-bg)] p-3">
-              <span className="text-sm text-[var(--cb-text)]"><b>Trả tại khách sạn</b><br /><span className="text-[var(--cb-muted)]">Thanh toán khi nhận phòng (tiền mặt hoặc thẻ).</span></span>
+              <span className="text-sm text-[var(--cb-text)]"><b>Trả tại khách sạn</b><br /><span className="text-[var(--cb-muted)]">{bookingMethods.length > 0 ? `Thanh toán khi nhận phòng (${bookingMethods.map((m) => m.name).join(", ")}).` : "Thanh toán khi nhận phòng (tiền mặt hoặc thẻ)."}</span></span>
             </div>
+            {bankTransferOn && bankDetails && <p className="mt-3 rounded-lg border border-[var(--cb-bg)] p-3 text-xs text-[var(--cb-muted)]">Chuyển khoản trước: {bankDetails}</p>}
             <p className="mt-3 text-xs text-[var(--cb-muted)]">Thanh toán online bằng thẻ sẽ mở sau — hiện tại bạn chưa cần trả gì khi đặt phòng.</p>
             {error && <p className="mt-3 text-sm text-[#e5484d]">{error}</p>}
             <div className="mt-5 flex gap-2">
@@ -672,12 +696,12 @@ export default function BookingPage() {
             </div>
             <div className="mt-3 space-y-1 border-t border-[var(--cb-bg)] pt-3 text-sm text-[var(--cb-text)]">
               {perNight.map((n) => (
-                <div key={n.date} className="flex justify-between"><span>{fmtDate(n.date)}</span><span>{fmt(n.price)}₫</span></div>
+                <div key={n.date} className="flex justify-between"><span>{fmtDate(n.date)}</span><span>{formatMoney(n.price, currency)}</span></div>
               ))}
               {feesTotal > 0 && (
-                <div className="flex justify-between"><span>Phụ thu thêm {fees.extraAdults} khách × {nights} đêm</span><span>{fmt(feesTotal)}₫</span></div>
+                <div className="flex justify-between"><span>Phụ thu thêm {fees.extraAdults} khách × {nights} đêm</span><span>{formatMoney(feesTotal, currency)}</span></div>
               )}
-              <div className="flex justify-between border-t border-[var(--cb-bg)] pt-2 text-base font-bold"><span>Tổng</span><span>{fmt(grandTotal)}₫</span></div>
+              <div className="flex justify-between border-t border-[var(--cb-bg)] pt-2 text-base font-bold"><span>Tổng</span><span>{formatMoney(grandTotal, currency)}</span></div>
               <div className="text-xs text-[var(--cb-muted)]">Trả tại khách sạn · {plan.cancellationPolicy === "flexible" ? "Huỷ miễn phí trước ngày đến" : "Không hoàn tiền"}</div>
             </div>
           </div>
@@ -695,7 +719,7 @@ export default function BookingPage() {
             <div className="flex justify-between"><span className="text-[var(--cb-muted)]">Khách</span><b className="text-[var(--cb-text)]">{guestName}</b></div>
             <div className="flex justify-between"><span className="text-[var(--cb-muted)]">Phòng</span><b className="text-[var(--cb-text)]">{planType?.name} — {plan.name.replace("WEB - ", "")}</b></div>
             <div className="flex justify-between"><span className="text-[var(--cb-muted)]">Thời gian</span><b className="text-[var(--cb-text)]">{fmtDate(checkIn)} → {fmtDate(checkOut)} ({nights} đêm)</b></div>
-            <div className="flex justify-between"><span className="text-[var(--cb-muted)]">Tổng tiền</span><b className="text-[var(--cb-text)]">{fmt(grandTotal)}₫</b></div>
+            <div className="flex justify-between"><span className="text-[var(--cb-muted)]">Tổng tiền</span><b className="text-[var(--cb-text)]">{formatMoney(grandTotal, currency)}</b></div>
             <div className="flex justify-between"><span className="text-[var(--cb-muted)]">Thanh toán</span><b className="text-[var(--cb-text)]">Tại khách sạn (chưa thu tiền)</b></div>
           </div>
           <p className="mx-auto mt-4 max-w-md text-xs text-[var(--cb-muted)]">

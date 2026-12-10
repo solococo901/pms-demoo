@@ -4,7 +4,20 @@
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
-import { getChannelName } from "@/lib/mock-data";
+import {
+  applyNightlyRates,
+  computeTaxLines,
+  priceBreakdown,
+} from "@/lib/booking-rules";
+import {
+  getChannelName,
+  resolvePlanPrice,
+  type BaseRatePeriod,
+  type FolioItem,
+  type RatePlan,
+  type Reservation,
+  type TaxSnapshot,
+} from "@/lib/mock-data";
 
 const fmt = (n: number) => new Intl.NumberFormat("vi-VN").format(n);
 const fmtDate = (d: string) => {
@@ -13,8 +26,18 @@ const fmtDate = (d: string) => {
 };
 
 type HotelInfo = { name: string; address: string; phone: string; email: string };
-type ResInfo = { guest_name: string; check_in: string; check_out: string; channel_code?: string | null; total_amount: number; paid_amount: number; status: string };
-type ItemRow = { id: string; date: string; label: string; amount: number; method?: string | null; voided?: boolean; kind?: string | null; note?: string | null; quantity?: number | null };
+type ResInfo = { guest_name: string; check_in: string; check_out: string; channel_code?: string | null; total_amount: number; paid_amount: number; status: string; rate_plan_id?: string | null; nightly_rates?: Record<string, number> | null; adults?: number | null; children?: number | null };
+type ItemRow = { id: string; date: string; label: string; amount: number; method?: string | null; voided?: boolean; kind?: string | null; note?: string | null; quantity?: number | null; tax_amount?: number | null; tax_code?: string | null };
+const addDays = (iso: string, n: number) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(y, m - 1, d + n);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+};
+// Chia deu tong don cho cac dem, phan le don vao dem cuoi (giong trang chi tiet khi khong co goi gia).
+const splitNights = (total: number, n: number, checkIn: string): { date: string; price: number | null }[] => {
+  const base = Math.floor(total / Math.max(1, n));
+  return Array.from({ length: n }, (_, i) => ({ date: addDays(checkIn, i), price: i === n - 1 ? total - base * (n - 1) : base }));
+};
 
 export default function FolioPrintPage() {
   const params = useParams();
@@ -25,20 +48,70 @@ export default function FolioPrintPage() {
   const [items, setItems] = useState<ItemRow[]>([]);
   const [transferred, setTransferred] = useState(0);
   const [nights, setNights] = useState(0);
+  // FIN2 — snapshot thue cua don + gia tung dem (de tinh VAT8).
+  const [snap, setSnap] = useState<TaxSnapshot | null>(null);
+  const [roomNights, setRoomNights] = useState<{ date: string; price: number | null }[]>([]);
   const [error, setError] = useState("");
   useEffect(() => {
     if (!resId) return;
     (async () => {
-      const { data, error } = await supabase.from("reservations").select("hotel_id, guest_name, check_in, check_out, channel_code, total_amount, paid_amount, status").eq("id", resId).single();
+      const { data, error } = await supabase.from("reservations").select("hotel_id, guest_name, check_in, check_out, channel_code, total_amount, paid_amount, status, rate_plan_id, nightly_rates, tax_snapshot, adults, children").eq("id", resId).single();
       if (error || !data) { setError("Không tìm thấy đơn này."); return; }
       setRes(data as ResInfo);
       const ci = new Date(data.check_in + "T00:00:00");
       const co = new Date(data.check_out + "T00:00:00");
-      setNights(Math.max(0, Math.round((co.getTime() - ci.getTime()) / 86400000)));
+      const nightsCount = Math.max(0, Math.round((co.getTime() - ci.getTime()) / 86400000));
+      setNights(nightsCount);
+      setSnap((data.tax_snapshot as TaxSnapshot | null) ?? null);
+      // FIN2 — gia tung dem de tinh VAT8 (giong trang chi tiet): co goi gia
+      // thi dung priceBreakdown, khong co thi chia deu tong don.
+      let nights2: { date: string; price: number | null }[] = [];
+      const planId = data.rate_plan_id as string | null;
+      if (planId) {
+        const [plansRes, baseRes] = await Promise.all([
+          supabase.from("rate_plans").select("*").eq("hotel_id", data.hotel_id),
+          supabase.from("base_rate_periods").select("*").eq("hotel_id", data.hotel_id),
+        ]);
+        const dbPlans: RatePlan[] = (plansRes.data ?? []).map((row) => ({
+          id: row.id, channelCode: row.channel_code, roomTypeId: row.room_type_id, name: row.name,
+          cancellationPolicy: row.cancellation_policy as RatePlan["cancellationPolicy"], prices: {},
+          publicName: row.public_name ?? undefined, mealPlan: row.meal_plan as RatePlan["mealPlan"],
+          baseOccupancy: row.base_occupancy, extraAdultFee: Number(row.extra_adult_fee), extraChildFee: Number(row.extra_child_fee),
+          derivedFromId: row.derived_from_id ?? undefined, formulaId: row.formula_id ?? undefined,
+        }));
+        const basePeriods: BaseRatePeriod[] = (baseRes.data ?? []).map((b) => ({
+          id: b.id, roomTypeId: b.room_type_id, from: b.from_date, to: b.to_date, price: Number(b.price),
+        }));
+        const overrides: Record<string, number> = {};
+        const planIds = new Set(dbPlans.map((p) => p.id));
+        if (planIds.size > 0) {
+          for (let from = 0; ; from += 1000) {
+            const { data: page } = await supabase.from("rate_prices").select("rate_plan_id, date, price").in("rate_plan_id", [...planIds]).range(from, from + 999);
+            for (const row of page ?? []) {
+              if (row.price == null) continue;
+              const plan = dbPlans.find((p) => p.id === row.rate_plan_id);
+              if (!plan) continue;
+              if (!plan.derivedFromId) plan.prices[row.date] = Number(row.price);
+              else if (resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods) !== Number(row.price)) overrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
+            }
+            if (!page || page.length < 1000) break;
+          }
+        }
+        const plan = dbPlans.find((p) => p.id === planId);
+        if (plan) {
+          const bd = applyNightlyRates(
+            priceBreakdown(plan, dbPlans, data.check_in, data.check_out, (data.adults as number | null) ?? 2, (data.children as number | null) ?? 0, overrides, basePeriods),
+            (data.nightly_rates as Record<string, number> | null) ?? undefined,
+          );
+          if (bd.unpriced.length === 0) nights2 = bd.perNight.map((n) => ({ date: n.date, price: n.price }));
+        }
+      }
+      if (nights2.length === 0) nights2 = splitNights(Number(data.total_amount), nightsCount, data.check_in);
+      setRoomNights(nights2);
       const [h, rr, fi, ar] = await Promise.all([
         supabase.from("hotels").select("name, address, profile").eq("id", data.hotel_id).single(),
         supabase.from("reservation_rooms").select("room_number").eq("reservation_id", resId),
-        supabase.from("folio_items").select("id, date, label, amount, method, voided, kind, note, quantity").eq("reservation_id", resId).order("date", { ascending: true }),
+        supabase.from("folio_items").select("id, date, label, amount, method, voided, kind, note, quantity, tax_amount, tax_code").eq("reservation_id", resId).order("date", { ascending: true }),
         supabase.from("ar_entries").select("amount, status").eq("reservation_id", resId),
       ]);
       if (h.data) {
@@ -54,9 +127,20 @@ export default function FolioPrintPage() {
   if (error) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-danger">{error}</main>;
   if (!res) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-muted">Đang tải folio…</main>;
   const live = items.filter((f) => !f.voided);
-  const extras = live.filter((f) => !f.method).reduce((a, f) => a + f.amount, 0);
+  // FIN2 — sua loi dem 2 lan tien phong: dong kind room (Kiem dem da ghi)
+  // khong cong vao extras (tien phong da nam trong total_amount roi) —
+  // truoc day in folio sau Kiem dem bi doi tong tien phong.
+  const extras = live.filter((f) => !f.method && f.kind !== "room").reduce((a, f) => a + f.amount, 0);
   const refundIssued = -live.filter((f) => f.kind === "refund").reduce((a, f) => a + f.amount, 0);
-  const totalDue = res.total_amount + extras;
+  // FIN2 — VAT dung ham chung (VAT8 chi tach dong, VAT10 cong vao tong).
+  const folioForTax: FolioItem[] = live.map((f) => ({
+    id: f.id, reservationId: resId, date: f.date, label: f.label, amount: f.amount,
+    method: f.method ?? undefined, voided: f.voided ?? undefined,
+    kind: (f.kind ?? undefined) as FolioItem["kind"],
+    taxAmount: f.tax_amount ?? undefined, taxCode: f.tax_code ?? undefined,
+  }));
+  const tax = computeTaxLines({ booking: { taxSnapshot: snap, totalAmount: res.total_amount } as Reservation, items: folioForTax, nightlyPrices: roomNights });
+  const totalDue = res.total_amount + extras + tax.vatService + tax.roomExclusive;
   const balance = totalDue - res.paid_amount - transferred;
   return (
     <main className="mx-auto max-w-3xl px-6 py-8 text-sm text-ink">
@@ -103,6 +187,9 @@ export default function FolioPrintPage() {
       </table>
       <div className="ml-auto mt-4 w-72 space-y-1.5">
         <div className="flex justify-between"><span className="text-muted">Tổng tiền (Grand Total)</span><span className="font-semibold">{fmt(totalDue)}₫</span></div>
+        {tax.vatInclusive > 0 && (<div className="flex justify-between"><span className="pl-3 text-muted">Trong đó VAT 8% (đã gồm trong giá phòng)</span><span className="font-semibold">{fmt(tax.vatInclusive)}₫</span></div>)}
+        {tax.vatService > 0 && (<div className="flex justify-between"><span className="text-muted">VAT 10% (dịch vụ)</span><span className="font-semibold">{fmt(tax.vatService)}₫</span></div>)}
+        {tax.roomExclusive > 0 && (<div className="flex justify-between"><span className="text-muted">Thuế cộng thêm (tiền phòng)</span><span className="font-semibold">{fmt(tax.roomExclusive)}₫</span></div>)}
         <div className="flex justify-between"><span className="text-muted">Đã thanh toán</span><span className="font-semibold">{fmt(res.paid_amount)}₫</span></div>
         {refundIssued > 0 && (<div className="flex justify-between"><span className="text-muted">Đã hoàn</span><span className="font-semibold text-danger">{fmt(refundIssued)}₫</span></div>)}
         {transferred > 0 && (<div className="flex justify-between"><span className="text-muted">Đã chuyển sang phải thu</span><span className="font-semibold">{fmt(transferred)}₫</span></div>)}

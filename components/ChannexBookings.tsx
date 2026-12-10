@@ -6,6 +6,8 @@ import { currentHotelId } from "@/lib/current-hotel";
 import { useParams } from "next/navigation";
 import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
+import { DEFAULT_TAXES, type SourceTaxAssignment, type TaxFee } from "@/lib/mock-data";
+import { buildRoomTaxSnapshot, defaultRoomTaxSnapshot, loadTaxTables } from "@/lib/booking-rules";
 
 // CHANPAY40 — components/ChannexBookings.tsx (nhan don tu Channex)
 // Moi lan keo don ve (moi / sua / huy) deu ghi 1 dong vao audit_logs (action booking_pulled),
@@ -111,6 +113,23 @@ function channelFromOta(otaName?: string): string {
   if (n.includes("agoda")) return "agoda";
   return "frontdesk"; // Offline / khong ro -> tinh nhu don tai quay
 }
+
+// FIN2 — ten kenh (OTA) -> ma nguon trong cay Sources (PROP4) de chup
+// snapshot thue luc keo don ve. Airbnb KHONG co nut trong cay Sources
+// nen tra null (don van chup ban mac dinh VAT8). Don Offline (CRS):
+// sourceName luc nay da la meta.source (website / walk-in / telephone / email).
+function sourceCodeFromOta(otaName?: string): string | null {
+  const n = (otaName ?? "").toLowerCase();
+  if (n.includes("booking")) return "booking-com";
+  if (n.includes("expedia")) return "expedia";
+  if (n.includes("agoda")) return "agoda";
+  if (n.includes("airbnb")) return null; // chua co nut Airbnb trong cay Sources
+  if (n.includes("website") || n.includes("direct")) return "website";
+  if (n.includes("walk-in") || n.includes("walk in")) return "walk-in";
+  if (n.includes("telephone") || n.includes("phone")) return "phone";
+  if (n.includes("email")) return "email";
+  return null;
+}
 function newCode(): string {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   const arr = new Uint32Array(10);
@@ -153,6 +172,11 @@ export default function ChannexBookings() {
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lines, setLines] = useState<string[]>([]);
+  // FIN2 — bang thue + map ma nguon -> id (de chup snapshot luc keo don ve).
+  const [taxes, setTaxes] = useState<TaxFee[]>(DEFAULT_TAXES);
+  const [sourceAssigns, setSourceAssigns] = useState<SourceTaxAssignment[]>([]);
+  const [taxTablesLoaded, setTaxTablesLoaded] = useState(false);
+  const [sourceByCode, setSourceByCode] = useState<Map<string, string>>(new Map());
 
   useEffect(() => {
     supabase
@@ -164,6 +188,25 @@ export default function ChannexBookings() {
         if (data?.status === "connected") setPropertyId(data.external_property_id);
       });
   }, []);
+
+  // FIN2 — bang thue + cay nguon (chi lay nut la, bo nut nhom).
+  useEffect(() => {
+    (async () => {
+      const t = await loadTaxTables(HOTEL_ID);
+      setTaxes(t.taxes);
+      setSourceAssigns(t.sourceAssignments);
+      setTaxTablesLoaded(t.loaded);
+      try {
+        const { data } = await supabase.from("reservation_sources").select("id, code, is_group").eq("hotel_id", HOTEL_ID);
+        const map = new Map<string, string>();
+        for (const row of (data ?? []) as Record<string, unknown>[]) {
+          if (row.is_group === true) continue;
+          map.set(String(row.code ?? ""), String(row.id));
+        }
+        setSourceByCode(map);
+      } catch { /* bo qua — snapshot dung ban chup mac dinh */ }
+    })();
+  }, [HOTEL_ID]);
 
   async function createTestBooking(variant: TestVariant = "offline") {
     if (!propertyId) return;
@@ -336,6 +379,14 @@ export default function ChannexBookings() {
           a.ota_name && a.ota_name.toLowerCase() !== "offline"
             ? a.ota_name
             : (a.meta?.source ?? a.ota_name);
+        // FIN2 — nguon OTA cua don nay + anh chup thue tien phong cua nguon
+        // do (chi VAT8, khong VAT10). Keo lai khong chup lai — don giu ban
+        // chup goc (chi insert moi co snapshot; update ben duoi khong doi).
+        const pullSourceCode = sourceCodeFromOta(sourceName);
+        const pullSourceId = pullSourceCode ? sourceByCode.get(pullSourceCode) ?? null : null;
+        const pullSnapshot = taxTablesLoaded
+          ? buildRoomTaxSnapshot(taxes, sourceAssigns, pullSourceId)
+          : defaultRoomTaxSnapshot();
         const guestName =
           [a.customer?.name, a.customer?.surname].filter(Boolean).join(" ").trim() ||
           "Khách OTA";
@@ -403,6 +454,8 @@ export default function ChannexBookings() {
                 hotel_id: HOTEL_ID,
                 account_id: ACCOUNT_ID,
                 group_id: existingId,
+                source_id: pullSourceId,
+                tax_snapshot: pullSnapshot,
                 ...patch,
                 paid_amount: 0,
                 status: a.status === "cancelled" ? "cancelled" : "confirmed",
@@ -427,6 +480,8 @@ export default function ChannexBookings() {
               hotel_id: HOTEL_ID,
               account_id: ACCOUNT_ID,
               group_id: rooms.length > 1 ? reservationId : null,
+              source_id: pullSourceId,
+              tax_snapshot: pullSnapshot,
               guest_name: guestName,
               guest_phone: a.customer?.phone ?? null,
               guest_email: a.customer?.mail ?? null,

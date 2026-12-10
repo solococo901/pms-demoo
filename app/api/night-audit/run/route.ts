@@ -17,11 +17,13 @@ import {
   applyNightlyRates,
   nightsBetween,
   priceBreakdown,
+  roomVatOfSnapshot,
 } from "@/lib/booking-rules";
 import {
   resolvePlanPrice,
   type BaseRatePeriod,
   type RatePlan,
+  type TaxSnapshot,
 } from "@/lib/mock-data";
 
 const URL = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
@@ -210,7 +212,7 @@ export async function POST(req: Request) {
   // ----- 2) Don dang o trong dem can chot -----
   const { data: stays, error: staysErr } = await svc
     .from("reservations")
-    .select("id, guest_name, check_in, check_out, adults, children, total_amount, rate_plan_id, channex_booking_id, nightly_rates")
+    .select("id, guest_name, check_in, check_out, adults, children, total_amount, rate_plan_id, channex_booking_id, nightly_rates, tax_snapshot")
     .eq("hotel_id", hotelId)
     .eq("status", "in_house")
     .lte("check_in", current)
@@ -246,7 +248,7 @@ export async function POST(req: Request) {
   for (const row of posted ?? []) postedSet.add(row.reservation_id as string);
 
   // ----- 4) Tinh gia tung dem (chi don chua ghi) -----
-  type Posting = { resId: string; guestName: string; amount: number; roomCount: number };
+  type Posting = { resId: string; guestName: string; amount: number; roomCount: number; taxSnapshot: TaxSnapshot | null };
   const postings: Posting[] = [];
   const errors: string[] = [];
   const toPrice = stayList.filter((r) => !postedSet.has(r.id as string));
@@ -327,6 +329,7 @@ export async function POST(req: Request) {
         guestName: r.guest_name as string,
         amount: splitEvenly(total, nights, idx),
         roomCount: roomCount.get(resId) ?? 1,
+        taxSnapshot: (r.tax_snapshot as TaxSnapshot | null) ?? null,
       });
       continue;
     }
@@ -356,6 +359,7 @@ export async function POST(req: Request) {
       guestName: r.guest_name as string,
       amount: night?.price ?? splitEvenly(total, nights, idx),
       roomCount: roomCount.get(resId) ?? 1,
+      taxSnapshot: (r.tax_snapshot as TaxSnapshot | null) ?? null,
     });
   }
   // Co don tinh khong duoc gia thi dung lai, chua sang ngay — sua xong
@@ -375,6 +379,11 @@ export async function POST(req: Request) {
     const label =
       `Tiền phòng — đêm ${fmtDate(current)}` +
       (p.roomCount > 1 ? ` (${p.roomCount} phòng)` : "");
+    // FIN2: tach VAT8 cua dem nay theo ti le trong snapshot cua don
+    // (don cu khong snapshot: 8%) roi luu san — dem da chot khong tinh
+    // lai khi thue doi, va dong nay la nguon cho VAT8 o trang chi tiet.
+    const vat = roomVatOfSnapshot(p.taxSnapshot);
+    const taxAmount = Math.round((p.amount * vat.rate) / (100 + vat.rate));
     const { error } = await svc.from("folio_items").insert({
       id: `fi-na-${p.resId}-${current}`,
       reservation_id: p.resId,
@@ -387,6 +396,8 @@ export async function POST(req: Request) {
       kind: "room",
       folio_id: null,
       posted_at: nowIso,
+      tax_amount: taxAmount,
+      tax_code: vat.code,
     });
     if (error) {
       // Trung khoa = 1 lan chay khac vua ghi xong dem nay — bo qua.

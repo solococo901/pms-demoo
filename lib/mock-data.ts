@@ -463,6 +463,8 @@ export type Reservation = {
   createdAt: string; // date the booking was made ("Date Booked" column)
   note?: string;
   channexBookingId?: string; // ma don ben kenh OTA (vd Booking.com ID)
+  sourceId?: string; // nguon dat phong (reservation_sources.id, FIN2) — don cu de trong
+  taxSnapshot?: TaxSnapshot | null; // anh chup thue tien phong luc tao don (FIN2) — don cu null = dung luat du phong VAT8 8%
   groupId?: string; // ma nhom don nhieu phong (loai A) — cac don cung 1 lan dat chung group_id
   isLongStay?: boolean; // don dai han (tab Dai han luc tao) — phong phai trong 1 ngay truoc khi nhan
   lockedRooms?: string[]; // phong dang khoa (khoa chan keo-tha tren Lich phong)
@@ -769,6 +771,55 @@ export type PaymentMethods = {
   channelCode: string;
 };
 
+// FIN1 — phuong thuc thanh toan (bang payment_methods, kieu Cloudbeds).
+// Luu trong folio_items.method la CODE (vd "cash"), khong phai chuoi hien thi.
+export type PaymentMethodKind = "card_brand" | "bank_transfer" | "alternative" | "custom";
+export type PaymentMethod = {
+  code: string;
+  name: string;
+  kind: PaymentMethodKind;
+  active: boolean;
+  displayPms: boolean;
+  displayBooking: boolean;
+  isDefault: boolean;
+  sortOrder: number;
+};
+
+// Bo mac dinh giong seed SQL FIN1 — dung lam du phong khi bang
+// payment_methods chua co (chua chay SQL) de ngan ghi tien van mo duoc.
+export const DEFAULT_PAYMENT_METHODS: PaymentMethod[] = [
+  { code: "cash", name: "Tiền mặt", kind: "custom", active: true, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 10 },
+  { code: "bank_transfer_custom", name: "Bank Transfer", kind: "custom", active: true, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 20 },
+  { code: "debit_card", name: "Thẻ ghi nợ", kind: "custom", active: true, displayPms: true, displayBooking: false, isDefault: true, sortOrder: 30 },
+  { code: "direct_bill", name: "Công nợ", kind: "custom", active: true, displayPms: true, displayBooking: false, isDefault: true, sortOrder: 40 },
+  { code: "onepay", name: "Onepay", kind: "custom", active: true, displayPms: true, displayBooking: false, isDefault: true, sortOrder: 50 },
+  { code: "ota_prepay", name: "OTA Prepay", kind: "custom", active: true, displayPms: true, displayBooking: false, isDefault: true, sortOrder: 60 },
+  { code: "visa", name: "Visa", kind: "card_brand", active: true, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 100 },
+  { code: "mastercard", name: "Mastercard", kind: "card_brand", active: true, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 110 },
+  { code: "amex", name: "American Express", kind: "card_brand", active: false, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 120 },
+  { code: "discover", name: "Discover", kind: "card_brand", active: false, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 130 },
+  { code: "jcb", name: "JCB", kind: "card_brand", active: false, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 140 },
+  { code: "diners", name: "Diners", kind: "card_brand", active: false, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 150 },
+  { code: "unionpay", name: "UnionPay", kind: "card_brand", active: false, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 160 },
+  { code: "maestro", name: "Maestro", kind: "card_brand", active: false, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 170 },
+  { code: "bank_transfer", name: "Chuyển khoản ngân hàng", kind: "bank_transfer", active: false, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 200 },
+  { code: "paypal", name: "PayPal", kind: "alternative", active: true, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 210 },
+  // Chi de hien ten cho giao dich cu ghi "Thẻ" truoc day — khong hien trong ngan ghi tien.
+  { code: "card", name: "Thẻ", kind: "custom", active: false, displayPms: false, displayBooking: false, isDefault: true, sortOrder: 900 },
+];
+
+// Ten hien thi cua 1 method — code la thi hien dung code, khong de trang.
+export function paymentMethodName(methods: PaymentMethod[], code?: string | null): string {
+  if (!code) return "—";
+  return methods.find((m) => m.code === code)?.name ?? code;
+}
+
+// Don kenh thu ho chi ghi bang the / chuyen khoan (nhu danh sach cu
+// ["Thẻ", "Chuyển khoản"]); tien mat / cong no / OTA Prepay chi ghi o don thu tai KS.
+export function isChannelPayMethod(m: PaymentMethod): boolean {
+  return m.kind === "card_brand" || m.kind === "bank_transfer" || m.code === "bank_transfer_custom";
+}
+
 export type HotelAlerts = {
   email: string;
   lowRoomThreshold: number; // warn when rooms left <= this number
@@ -958,7 +1009,95 @@ export type FolioItem = {
   invoiceId?: string | null; // hoa don da xuat dong nay (INVOICE1) — dong da xuat thi khoa, khong huy duoc
   createdAt?: string; // gio tao that (FOLIOTAB1) — cot Ngay gio tao; dong cu de trong
   postedAt?: string; // gio ghi so (NIGHTAUDIT1) — null = cho ghi (pending), co gia tri = posted
+  taxAmount?: number; // VAT da luu luc ghi dong (FIN2): dong dich vu = VAT10 cong them; dong tien phong/doanh thu phong = VAT8 tach ra; NULL = dong cu truoc FIN2 -> khong VAT10
+  taxCode?: string; // ma thue cua taxAmount (vd VAT8, VAT10)
 };
+
+// ---------- Thue / phi (FIN2, kieu Cloudbeds) ----------
+// Thue tao ra chua tinh gi cho toi khi gan vao nguon (tien phong) hoac
+// san pham (dich vu). Sua/go/xoa thue chi anh huong don moi — don cu
+// giu thue cua no nho snapshot (don) + taxAmount (dong folio).
+
+export type TaxFeeType = "tax" | "fee";
+export type TaxCategory = "inclusive" | "exclusive"; // goc trong gia / cong them
+export type TaxAmountType = "percent" | "fixed"; // chi thue % moi tu tinh
+export type TaxFee = {
+  id: string;
+  code: string; // ma duy nhat trong khach san (vd VAT8, VAT10)
+  title: string;
+  type: TaxFeeType;
+  category: TaxCategory;
+  availableFor: string[]; // reservations, products, on_top_of_fee, on_top_of_tax
+  classification: string; // VAT (mac dinh), Phi dich vu, Thue thanh pho, Thue du lich, Khac
+  amount: number;
+  amountType: TaxAmountType;
+  onTopOfFees: boolean;
+  onTopOfTaxes: boolean;
+  chargeBase: "net" | "gross"; // chi cho thue cong them dang % (FIN2 dung Net)
+  active: boolean; // tat = don moi/dong moi khong tinh thue nay nua
+};
+
+// 1 dong thue tien phong trong anh chup cua don (reservations.tax_snapshot).
+export type TaxSnapshotEntry = {
+  taxId: string;
+  code: string;
+  title: string;
+  rate: number; // % (chi thue % moi chup vao day)
+  category: TaxCategory;
+  amountType: TaxAmountType;
+};
+export type TaxSnapshot = TaxSnapshotEntry[];
+
+// Nguon dat phong (bang reservation_sources, PROP4): nut goc trong cay Sources.
+export type ReservationSource = {
+  id: string;
+  code: string;
+  name: string;
+  kind: "primary" | "third_party";
+  parentId?: string | null;
+  isGroup?: boolean;
+  active: boolean;
+  sortOrder: number;
+};
+export type SourceTaxAssignment = { id: string; sourceId: string; taxId: string; appliesTo: string };
+export type ProductTaxAssignment = { id: string; taxId: string; productCode: string };
+
+// Ma san pham cho thue dich vu (product_taxes): VAT10 seed gan ca 5 ma.
+export const PRODUCT_CODES: { code: string; name: string }[] = [
+  { code: "breakfast", name: "Ăn sáng" },
+  { code: "extra_bed", name: "Giường phụ" },
+  { code: "airport_transfer", name: "Đưa đón sân bay" },
+  { code: "late_checkout", name: "Trả phòng muộn" },
+  { code: "manual_service", name: "Dịch vụ ghi tay trong Folio" },
+];
+
+// Thue mac dinh khi chua chay SQL FIN2 (bang thue chua co): VAT8 8% goc trong
+// gia phong, VAT10 10% cong them tren dich vu.
+export const DEFAULT_TAXES: TaxFee[] = [
+  { id: "seed-vat8", code: "VAT8", title: "8%", type: "tax", category: "inclusive", availableFor: ["reservations"], classification: "VAT", amount: 8, amountType: "percent", onTopOfFees: false, onTopOfTaxes: false, chargeBase: "net", active: true },
+  { id: "seed-vat10", code: "VAT10", title: "10%", type: "tax", category: "exclusive", availableFor: ["products", "reservations"], classification: "VAT", amount: 10, amountType: "percent", onTopOfFees: false, onTopOfTaxes: false, chargeBase: "net", active: true },
+];
+export const defaultProductAssignments = (): ProductTaxAssignment[] =>
+  PRODUCT_CODES.map((p) => ({ id: `seed-${p.code}`, taxId: "seed-vat10", productCode: p.code }));
+
+// Ten mon them trong wizard -> ma san pham (de tinh VAT10 luc tao dong).
+export const addonProductCode = (addonName: string): string => {
+  if (addonName === "Ăn sáng") return "breakfast";
+  if (addonName === "Giường phụ") return "extra_bed";
+  if (addonName === "Đưa đón sân bay") return "airport_transfer";
+  if (addonName === "Trả phòng muộn") return "late_checkout";
+  return "manual_service";
+};
+
+// Nguon chinh mac dinh (dung khi bang reservation_sources chua co du lieu):
+// ma that theo seed PROP4 — Le tan = front-desk, Website = website.
+export const FALLBACK_PRIMARY_SOURCES: { code: string; name: string }[] = [
+  { code: "website", name: "Website" },
+  { code: "walk-in", name: "Đi bộ tới" },
+  { code: "phone", name: "Điện thoại" },
+  { code: "email", name: "Email" },
+  { code: "front-desk", name: "Lễ tân" },
+];
 
 // Folio tach (Split Folio, kieu Cloudbeds): moi don mac dinh co 1 folio ("Folio 1").
 export type Folio = {

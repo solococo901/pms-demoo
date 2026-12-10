@@ -60,6 +60,11 @@ export default function InvoicePrintPage() {
   if (error) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-danger">{error}</main>;
   if (!inv) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-muted">Đang tải hoá đơn…</main>;
   const balance = inv.totalAmount - inv.paidAmount;
+  // FIN2 — tong hop VAT tu cac dong VAT da chup luc tao hoa don.
+  // VAT8 chi tach dong (debit = credit) nen lay max; VAT10 cong them nen
+  // lay debit - credit (phieu dieu chinh dao dau thi ra so am, dung).
+  const vat8Total = inv.lines.filter((l) => l.type === "VAT 8%").reduce((a, l) => a + Math.max(l.debit, l.credit), 0);
+  const vat10Total = inv.lines.filter((l) => l.type === "VAT 10%").reduce((a, l) => a + (l.debit - l.credit), 0);
   return (
     <main className="mx-auto max-w-3xl px-6 py-8 text-sm text-ink">
       <style>{`@media print { .no-print { display: none !important; } body { background: #fff; } }`}</style>
@@ -95,7 +100,7 @@ export default function InvoicePrintPage() {
               <td className="py-2 pr-2">{l.name}{l.notes ? ` — ${l.notes}` : ""}</td>
               <td className="py-2 pr-2">{l.room || "—"}</td>
               <td className="py-2 pr-2 text-right">{l.quantity}</td>
-              <td className="py-2 text-right">{fmt(l.debit - l.credit)}₫</td>
+              <td className="py-2 text-right">{l.type === "VAT 8%" ? `${fmt(Math.max(l.debit, l.credit))}₫ (đã gồm)` : `${fmt(l.debit - l.credit)}₫`}</td>
             </tr>
           ))}
         </tbody>
@@ -105,6 +110,13 @@ export default function InvoicePrintPage() {
         <div className="flex justify-between"><span className="text-muted">Đã thanh toán</span><span className="font-semibold">{fmt(inv.paidAmount)}₫</span></div>
         <div className="flex justify-between border-t border-line pt-1.5"><span className="font-semibold">Còn nợ</span><span className="font-bold">{balance > 0 ? `${fmt(balance)}₫` : "Đã thanh toán đủ"}</span></div>
       </div>
+      {(vat8Total > 0 || vat10Total !== 0) && (
+        <div className="ml-auto mt-4 w-72 space-y-1.5 rounded-xl border border-line p-3">
+          <div className="font-semibold">Tổng hợp VAT</div>
+          <div className="flex justify-between"><span className="text-muted">VAT 8% (đã gồm trong giá phòng)</span><span className="font-semibold">{fmt(vat8Total)}₫</span></div>
+          <div className="flex justify-between"><span className="text-muted">VAT 10% (dịch vụ)</span><span className="font-semibold">{fmt(vat10Total)}₫</span></div>
+        </div>
+      )}
       <p className="mt-8 text-xs text-muted">Hoá đơn nội bộ của khách sạn — không phải hoá đơn điện tử GTGT.</p>
     </main>
   );

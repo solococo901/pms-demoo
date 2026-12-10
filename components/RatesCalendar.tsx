@@ -94,6 +94,8 @@ export default function RatesCalendar() {
   const [reservationsDb, setReservationsDb] = useState<Reservation[]>([]);
   const [roomBlocksDb, setRoomBlocksDb] = useState<RoomBlock[]>([]);
   const [loading, setLoading] = useState(true);
+  // FIN1 — tien te doc tu hotels.currency (khong gan cung "VND").
+  const [currency, setCurrency] = useState("VND");
   const [dirtyChannels, setDirtyChannels] = useState<Set<string>>(new Set());
   const [dbError, setDbError] = useState("");
 
@@ -198,7 +200,7 @@ export default function RatesCalendar() {
   useEffect(() => {
     (async () => {
       setLoading(true);
-      const [typesRes, plansRes, pricesRes, roomsRes, resRes, rrRes, blocksRes, invRes, baseRes] = await Promise.all([
+      const [typesRes, plansRes, pricesRes, roomsRes, resRes, rrRes, blocksRes, invRes, baseRes, hotelRes] = await Promise.all([
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("rate_prices").select("*"),
@@ -208,7 +210,9 @@ export default function RatesCalendar() {
         supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
+        supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
       ]);
+      if (!hotelRes.error && hotelRes.data?.currency) setCurrency(hotelRes.data.currency as string);
       const loadErr = plansRes.error ?? pricesRes.error ?? roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? baseRes.error;
       if (loadErr) {
         setDbError(loadErr.message ?? "Không đọc được dữ liệu");
@@ -1524,7 +1528,7 @@ export default function RatesCalendar() {
                     placeholder="Nhập giá mới"
                     className="cb-input-pill w-48 px-2 py-1.5 text-right font-semibold"
                   />
-                  <span className="text-muted">VND</span>
+                  <span className="text-muted">{currency}</span>
                 </div>
               </div>
             )}
