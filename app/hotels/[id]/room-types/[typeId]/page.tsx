@@ -1,14 +1,15 @@
 "use client";
 
-// GENDET2 — app/hotels/[id]/room-types/[typeId]/page.tsx
-// Trang chi tiet 1 loai phong kieu Cloudbeds: 4 tab con
-// General chi co truong Cloudbeds (Tags sua o bang Types, gia san/tran o Gia goc, huong phong o Areas).
+// ACCOM3 — app/hotels/[id]/room-types/[typeId]/page.tsx
+// Trang chi tiet 1 loai phong kieu Cloudbeds: 4 tab con + che do tao moi (typeId "new").
 // General details | Areas | Units | Amenities + ngan Distribution.
 // Included in rate chi luu, khong tinh phi them (gia theo phong/dem).
 
 import { use, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { useToast } from "@/components/Toast";
 import {
   BED_SLEEP_CAPACITY,
   BED_TYPES,
@@ -121,8 +122,51 @@ function placeCaretAtEnd(el: HTMLElement) {
   sel.addRange(range);
 }
 
+// Ma loai phong tu ten tieng Viet: bo dau, noi bang gach ngang ("Phòng Đôi" -> "phong-doi").
+function slugifyTypeName(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || "loai-phong";
+}
+
+// Ma ngan tu dong: chu cai dau moi tu cua slug ("phong-doi" -> "PD"); chi dung khi de trong o Ma.
+function autoCodeFromName(name: string): string {
+  const slug = slugifyTypeName(name);
+  const code = slug
+    .split("-")
+    .filter(Boolean)
+    .map((w) => w.charAt(0))
+    .join("")
+    .toUpperCase()
+    .slice(0, 4);
+  return code || "PHG";
+}
+
+// Trang tao moi: gia tri mac dinh (ten/mã rong, Physical, Max occupancy 1, Adults 1/1, Children 0/0, Infants 0).
+function newTypeForm(): TypeForm {
+  return {
+    id: "", code: undefined, name: "", nameEn: "",
+    maxOccupancy: 1, maxAdults: 1, maxChildren: 0, maxInfants: 0,
+    sizeM2: undefined, bedConfig: "—",
+    descriptionVi: undefined, descriptionEn: undefined,
+    views: [], bedOptions: [], photos: [], amenities: [],
+    label: undefined, adultsIncluded: 1, childrenIncluded: 0,
+    tags: [], areas: { sleeping: [], bathrooms: [] }, active: true,
+  };
+}
+
 export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: string; typeId: string }> }) {
   const { id, typeId } = use(params);
+  const router = useRouter();
+  const { showToast } = useToast();
+  // typeId "new" = mo trang tao loai phong moi (neu DB co loai id "new" thi mo sua nhu thuong).
+  const [createMode, setCreateMode] = useState(false);
 
   const [hotelName, setHotelName] = useState("");
   const [lang, setLang] = useState<LangKey>("vi");
@@ -196,7 +240,19 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
       if (hotelRow) setHotelName(hotelRow.name);
       // Gioi han theo hotel_id (id loai phong co the trung nhau giua cac khach san).
       const { data: t, error } = await supabase.from("room_types").select("*").eq("id", typeId).eq("hotel_id", id).single();
-      if (error || !t) { setLoading(false); return; }
+      if (error || !t) {
+        // typeId "new" ma chua co loai nao id "new" -> che do tao moi (van tai danh sach de kiem tra trung).
+        if (typeId === "new") {
+          const { data: typeRows } = await supabase.from("room_types").select("id, name, code").eq("hotel_id", id);
+          setAllTypes((typeRows ?? []).map((x) => ({ id: x.id, name: x.name })));
+          setAllCodes((typeRows ?? []).map((x) => ({ id: x.id, code: x.code ?? null })));
+          setType(newTypeForm());
+          setCreateMode(true);
+          setLoading(false);
+          return;
+        }
+        setLoading(false); return;
+      }
       const d = (t.details ?? {}) as Record<string, any>;
       setLoadedDetails(d);
       setChannexTypeId((t.channex_id ?? null) as string | null);
@@ -517,6 +573,42 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
     setSavedMsg("✓ Đã lưu vào cơ sở dữ liệu.");
   };
 
+  // ----- che do tao moi: kiem tra nhu form them cu (Types) roi INSERT + chuyen trang -----
+  const createSave = async () => {
+    if (!type.name.trim()) { showToast("Chưa nhập tên loại phòng.", "error"); return; }
+    const newId = slugifyTypeName(type.name);
+    if (allTypes.some((t) => t.id === newId)) { showToast("Loại phòng này đã tồn tại ở khách sạn này.", "error"); return; }
+    const code = (type.code ?? "").trim().toUpperCase() || autoCodeFromName(type.name);
+    if (allCodes.some((c) => (c.code ?? "").toUpperCase() === code)) { showToast(`Mã "${code}" đã có — đổi mã khác.`, "error"); return; }
+    const size = type.sizeM2;
+    if (size !== undefined && (!Number.isFinite(size) || size <= 0)) { showToast("Diện tích phải là số lớn hơn 0.", "error"); return; }
+    const label = type.label ?? inferRoomTypeLabel(type.name);
+    const sleeping = type.areas?.sleeping ?? [];
+    const derived = sleeping.length > 0 ? deriveBeds(sleeping) : null;
+    const { error } = await supabase.from("room_types").insert({
+      id: newId, hotel_id: id, account_id: ACCOUNT_ID,
+      code, name: type.name.trim(),
+      max_adults: type.maxAdults ?? 1, max_children: type.maxChildren ?? 0,
+      max_infants: type.maxInfants ?? 0, max_occupancy: type.maxOccupancy ?? 1,
+      size_sqm: size ?? null, bed_config: derived ? derived.bedConfig : type.bedConfig,
+      min_price: null, max_price: null,
+      description_vi: type.descriptionVi ?? null, description_en: type.descriptionEn ?? null,
+      active: true, sort_order: allTypes.length,
+      // Luu gop details: giong ham save() o che do sua.
+      details: {
+        views: type.views ?? [], bedOptions: derived ? derived.bedOptions : (type.bedOptions ?? []),
+        photos: type.photos ?? [], amenities: type.amenities ?? [],
+        nameEn: type.nameEn || null,
+        label, tags: type.tags ?? [],
+        areas: type.areas ?? { sleeping: [], bathrooms: [] },
+        adultsIncluded: type.adultsIncluded ?? null, childrenIncluded: type.childrenIncluded ?? null,
+      },
+    });
+    if (error) { setDbError(error.message); return; }
+    showToast(`Đã tạo loại phòng "${type.name.trim()}" — thêm phòng vật lý ở tab Units.`, "success");
+    router.push(`/${id}/room-types/${newId}`);
+  };
+
   const typePlans = allPlans.filter((pl) => pl.roomTypeId === typeId);
   const areasCount = areas.sleeping.length + areas.bathrooms.length;
 
@@ -539,19 +631,21 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
 
       {/* header */}
       <div className="mt-2 flex flex-wrap items-center gap-3">
-        <h1 className="text-2xl font-bold text-[var(--cb-text)]">{type.name}</h1>
+        <h1 className="text-2xl font-bold text-[var(--cb-text)]">{createMode ? "New accommodation" : type.name}</h1>
         {type.code && <span className="rounded bg-[var(--cb-bg)] px-2 py-0.5 text-xs font-semibold text-[var(--cb-muted)]">{type.code}</span>}
         <span className="text-sm text-[var(--cb-muted)]">
           {typeRooms.length} phòng vật lý{type.sizeM2 ? ` · ${type.sizeM2} m²` : ""} · tối đa {type.maxOccupancy} khách
         </span>
         <div className="ml-auto flex items-center gap-2">
-          <button
-            onClick={() => setDistributionOpen(true)}
-            className="cb-btn-ghost px-4 py-2 text-sm transition hover:brightness-95 active:scale-95"
-          >
-            Distribution
-          </button>
-          <button onClick={save} className="cb-btn-primary px-5 py-2 text-sm transition hover:brightness-95 active:scale-95">Lưu</button>
+          {!createMode && (
+            <button
+              onClick={() => setDistributionOpen(true)}
+              className="cb-btn-ghost px-4 py-2 text-sm transition hover:brightness-95 active:scale-95"
+            >
+              Distribution
+            </button>
+          )}
+          <button onClick={createMode ? createSave : save} className="cb-btn-primary px-5 py-2 text-sm transition hover:brightness-95 active:scale-95">Lưu</button>
         </div>
       </div>
       {savedMsg && <p className="mt-1 text-sm text-[#0e7a56]">{savedMsg}</p>}
@@ -783,7 +877,13 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
           </>
         )}
 
-        {tab === "areas" && (
+        {createMode && tab !== "general" && (
+          <div className="rounded-xl border border-[var(--cb-border)] bg-[var(--cb-bg)] px-4 py-6 text-center text-sm text-[var(--cb-muted)]">
+            Lưu loại phòng trước đã — thêm khu vực, phòng vật lý và tiện ích sau khi loại phòng đã được tạo.
+          </div>
+        )}
+
+        {tab === "areas" && !createMode && (
           <>
             <div>
               <GroupTitle title="AREAS AND SLEEPING ARRANGEMENTS" />
@@ -901,7 +1001,7 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
           </>
         )}
 
-        {tab === "units" && (
+        {tab === "units" && !createMode && (
           <>
             <div>
               <GroupTitle title="UNITS" />
@@ -1070,7 +1170,7 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
           </>
         )}
 
-        {tab === "amenities" && (
+        {tab === "amenities" && !createMode && (
           <>
             <div className="flex items-center justify-between">
               <GroupTitle title="TIỆN ÍCH PHÒNG" />
@@ -1109,13 +1209,13 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
         {/* bottom row */}
         <div className="flex items-center gap-3 border-t border-[var(--cb-bg)] pt-4">
           <Link href={`/${id}/room-types`} className="cb-btn-ghost px-4 py-2 text-sm transition hover:brightness-95 active:scale-95">← Quay lại</Link>
-          <button onClick={save} className="cb-btn-primary px-5 py-2 text-sm transition hover:brightness-95 active:scale-95">Lưu</button>
+          <button onClick={createMode ? createSave : save} className="cb-btn-primary px-5 py-2 text-sm transition hover:brightness-95 active:scale-95">Lưu</button>
           {savedMsg && <span className="text-sm text-[#0e7a56]">{savedMsg}</span>}
         </div>
       </div>
 
-      {/* ===== ngan Distribution ===== */}
-      {distributionOpen && (
+      {/* ===== ngan Distribution (chi o che do sua) ===== */}
+      {distributionOpen && !createMode && (
         <div className="fixed inset-0 z-50">
           <div className="absolute inset-0 bg-black/40" onClick={() => setDistributionOpen(false)} />
           <div className="absolute right-0 top-0 h-full w-[420px] max-w-[90vw] overflow-y-auto bg-surface p-5 shadow-xl">

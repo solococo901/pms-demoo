@@ -613,8 +613,9 @@ export function canCheckOut(booking: Reservation, balance?: number, channelDue?:
 // So hoa don tu tang theo khach san: HD-0001, HD-0002... (INVOICE1)
 // FIN1: tien to + so bat dau doc tu finance_settings (mac dinh HD- / 1).
 // So moi = prefix + (start + so hoa don da co) dem 4 so.
-export function formatInvoiceNumber(seq: number, prefix = "HD-", start = 1): string {
-  return `${prefix}${String(start + seq - 1).padStart(4, "0")}`;
+// FIN3: suffix them vao cuoi (mac dinh rong -> so hoa don khong doi).
+export function formatInvoiceNumber(seq: number, prefix = "HD-", start = 1, suffix = ""): string {
+  return `${prefix}${String(start + seq - 1).padStart(4, "0")}${suffix}`;
 }
 // Tong hoa don = tong (debit - credit) cac dong.
 export function invoiceLinesTotal(lines: { debit: number; credit: number }[]): number {

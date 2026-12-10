@@ -1,8 +1,9 @@
 "use client";
 
-// ACCOM2 — app/[hotelId]/room-types/page.tsx (Accommodations — tab Types + Amenities)
+// ACCOM3 — app/[hotelId]/room-types/page.tsx (Accommodations — tab Types + Amenities)
 // Tab Types: bang kieu Cloudbeds (thong ke, tim/loc, keo-tha, menu ⋮, Tags sua ngay trong bang).
 // Tab Amenities: tien ich tung loai phong — dropdown moi tien ich chon loai phong ap dung.
+// Nut "+ Accommodation type" mo trang tao moi (/hotels/[id]/room-types/new) — khong con form inline.
 // Suy luan (chua xac nhan tren Cloudbeds that): badge X/Y = so tien ich trong nhom da gan cho >= 1 loai.
 // Phong vat ly xem/sua o tab Units trong trang chi tiet. Gia ban KHONG nam o day — nhap o Lich gia.
 
@@ -12,7 +13,7 @@ import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import type { Room, RoomType } from "@/lib/mock-data";
-import { ROOM_TYPE_LABELS, ROOM_AMENITY_GROUPS, inferRoomTypeLabel } from "@/lib/mock-data";
+import { ROOM_AMENITY_GROUPS } from "@/lib/mock-data";
 import { useToast } from "@/components/Toast";
 
 const inputSm =
@@ -99,7 +100,6 @@ export default function HotelRoomTypesPage() {
   const [typeSearch, setTypeSearch] = useState("");
   const [privacyFilter, setPrivacyFilter] = useState<"all" | "private" | "shared">("all");
   const [physicalFilter, setPhysicalFilter] = useState<"all" | "physical" | "virtual">("all");
-  const [showAddType, setShowAddType] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   // ----- sua Tags ngay trong bang -----
   const [editingTagsId, setEditingTagsId] = useState<string | null>(null);
@@ -118,17 +118,6 @@ export default function HotelRoomTypesPage() {
   const [orderDirty, setOrderDirty] = useState(false);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
-
-  // ----- form tao loai phong -----
-  const [typeName, setTypeName] = useState("");
-  const [typeCode, setTypeCode] = useState("");
-  const [typeLabel, setTypeLabel] = useState("");
-  const [labelTouched, setLabelTouched] = useState(false);
-  const [typeAdults, setTypeAdults] = useState(2);
-  const [typeChildren, setTypeChildren] = useState(0);
-  const [typeBed, setTypeBed] = useState("");
-  const [typeSize, setTypeSize] = useState("");
-  const [typeDesc, setTypeDesc] = useState("");
 
   // ----- LOAD everything of this hotel from Supabase -----
   useEffect(() => {
@@ -245,43 +234,6 @@ export default function HotelRoomTypesPage() {
     }, 600);
     return () => clearTimeout(t);
   }, [roomTypes, rooms, id]);
-
-  function addRoomType() {
-    if (!typeName.trim()) { showToast("Chưa nhập tên loại phòng.", "error"); return; }
-    const newId = slugifyTypeName(typeName);
-    if (roomTypes.some((t) => t.id === newId)) { showToast("Loại phòng này đã tồn tại ở khách sạn này.", "error"); return; }
-    const code = typeCode.trim().toUpperCase() || autoCodeFromName(typeName);
-    if (roomTypes.some((t) => (t.code ?? "").toUpperCase() === code)) { showToast(`Mã "${code}" đã có — đổi mã khác.`, "error"); return; }
-    const size = typeSize.trim() === "" ? undefined : Number(typeSize);
-    if (size !== undefined && (!Number.isFinite(size) || size <= 0)) { showToast("Diện tích phải là số lớn hơn 0.", "error"); return; }
-    const label = labelTouched && typeLabel ? typeLabel : inferRoomTypeLabel(typeName);
-    setRoomTypes((p) => [
-      ...p,
-      {
-        id: newId,
-        code,
-        name: typeName.trim(),
-        maxOccupancy: typeAdults + typeChildren,
-        maxAdults: typeAdults,
-        maxChildren: typeChildren,
-        adultsIncluded: typeAdults,
-        childrenIncluded: typeChildren,
-        bedConfig: typeBed.trim() || "—",
-        sizeM2: size,
-        descriptionVi: typeDesc.trim() || undefined,
-        label,
-        tags: [],
-        sortOrder: p.length,
-        active: true,
-      },
-    ]);
-    setDisplayOrder((p) => [...p, newId]);
-    setTypeName(""); setTypeCode(""); setTypeLabel(""); setLabelTouched(false);
-    setTypeBed(""); setTypeSize(""); setTypeDesc("");
-    setTypeAdults(2); setTypeChildren(0);
-    setShowAddType(false);
-    showToast(`Đã tạo loại phòng "${typeName.trim()}" — bấm tên loại phòng để thêm phòng vật lý ở tab Units.`, "success");
-  }
 
   // Sua Tags ngay trong bang: Enter / bam ra ngoai thi luu (qua luu tu dong),
   // Esc thi huy. Co huy de bo qua lan blur khi input bi go khoi DOM.
@@ -457,9 +409,9 @@ export default function HotelRoomTypesPage() {
           <h2 className="text-base font-bold text-ink">Accommodations</h2>
           {subTab === "types" && (
             <div className="ml-auto">
-              <button onClick={() => setShowAddType((v) => !v)} className="cb-btn-primary px-4 py-2 text-sm transition hover:brightness-95 active:scale-95">
+              <Link href={`/hotels/${id}/room-types/new`} className="cb-btn-primary px-4 py-2 text-sm transition hover:brightness-95 active:scale-95">
                 + Accommodation type
-              </button>
+              </Link>
             </div>
           )}
         </div>
@@ -532,67 +484,6 @@ export default function HotelRoomTypesPage() {
             <span>Đã đổi thứ tự — bấm Lưu thứ tự để ghi lại.</span>
             <button onClick={saveOrder} className="cb-btn-primary px-3 py-1.5 text-xs transition hover:brightness-95 active:scale-95">Lưu thứ tự</button>
             <button onClick={resetOrder} className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-[var(--nui-bg)] active:scale-95">Hoàn tác</button>
-          </div>
-        )}
-
-        {/* form tao loai phong */}
-        {showAddType && (
-          <div className="mt-4 rounded-lg border border-line bg-[var(--nui-bg)] p-4">
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              <label className="text-xs font-medium text-muted">
-                Tên loại phòng *
-                <input className={`${inputSm} mt-1 w-full`} placeholder="VD: Phòng Đôi" value={typeName} onChange={(e) => setTypeName(e.target.value)} />
-              </label>
-              <label className="text-xs font-medium text-muted">
-                Mã ngắn
-                <input className={`${inputSm} mt-1 w-full`} placeholder="VD: DLX — để trống: tự lấy từ tên (Phòng Đôi → PD)" value={typeCode} onChange={(e) => setTypeCode(e.target.value.toUpperCase())} />
-              </label>
-              <label className="text-xs font-medium text-muted">
-                Label (tên chuẩn)
-                <select
-                  className={`${inputSm} mt-1 w-full`}
-                  value={labelTouched ? typeLabel : ""}
-                  onChange={(e) => { setTypeLabel(e.target.value); setLabelTouched(true); }}
-                >
-                  <option value="">Tự động theo tên ({inferRoomTypeLabel(typeName) || "Standard Room"})</option>
-                  {ROOM_TYPE_LABELS.map((l) => (
-                    <option key={l} value={l}>{l}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="text-xs font-medium text-muted">
-                Kiểu giường
-                <input className={`${inputSm} mt-1 w-full`} placeholder="VD: King / 2 giường đơn" value={typeBed} onChange={(e) => setTypeBed(e.target.value)} />
-              </label>
-              <label className="text-xs font-medium text-muted">
-                Người lớn tối đa
-                <input type="number" min={1} className={`${inputSm} mt-1 w-full`} value={typeAdults} onChange={(e) => setTypeAdults(Number(e.target.value))} />
-              </label>
-              <label className="text-xs font-medium text-muted">
-                Trẻ em tối đa
-                <input type="number" min={0} className={`${inputSm} mt-1 w-full`} value={typeChildren} onChange={(e) => setTypeChildren(Number(e.target.value))} />
-              </label>
-              <label className="text-xs font-medium text-muted">
-                Diện tích (m²)
-                <input className={`${inputSm} mt-1 w-full`} placeholder="VD: 28" value={typeSize} onChange={(e) => setTypeSize(e.target.value)} />
-              </label>
-              <label className="text-xs font-medium text-muted md:col-span-2">
-                Mô tả ngắn (hiện cho khách xem)
-                <input className={`${inputSm} mt-1 w-full`} placeholder="VD: Phòng view sông, ban công riêng" value={typeDesc} onChange={(e) => setTypeDesc(e.target.value)} />
-              </label>
-            </div>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <button className="cb-btn-primary px-4 py-2 text-sm transition hover:brightness-95 active:scale-95" onClick={addRoomType}>+ Thêm loại phòng</button>
-              <button
-                className="rounded-lg border border-line bg-surface px-4 py-2 text-sm font-medium text-ink transition hover:bg-[var(--nui-bg)] active:scale-95"
-                onClick={() => setShowAddType(false)}
-              >
-                Huỷ
-              </button>
-              <span className="text-xs text-muted">
-                Giá bán nhập ở <Link href={`/${id}/rates`} className="font-medium text-primary hover:underline">Lịch giá</Link> sau khi tạo loại phòng. Số khách gồm trong giá mặc định bằng sức chứa tối đa — sửa ở trang chi tiết nếu cần.
-              </span>
-            </div>
           </div>
         )}
 

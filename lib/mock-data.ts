@@ -1134,6 +1134,56 @@ export type Invoice = {
   createdAt: string;
 };
 
+// ---------- HOA DON (FIN3): cai dat tab Invoices and documents ----------
+// Luu trong finance_settings.invoice_settings (jsonb, merge khi luu —
+// khong bao gio ghi de toan bo tu danh sach co dinh).
+// Chi luu cai dat: in theo ngon ngu khach / tu sinh / CCCD lam o dot sau.
+export type InvoiceSettings = {
+  defaultLanguage: "vi" | "en";
+  useGuestLanguage: boolean;
+  generateMode: "manual" | "automatic";
+  titleVi: string;
+  titleEn: string;
+  suffix: string;
+  showPropertyDetails: boolean;
+  showCompanyDetails: boolean;
+  showRoomColumn: boolean;
+  showTaxSpecifics: boolean;
+  dateDisplay: "transaction";
+  compactInvoices: boolean;
+  showDueDate: boolean;
+  useGuestDocNumber: boolean;
+  showPackageBreakdown: boolean;
+  allowPending: boolean;
+  footerVi: string;
+  footerEn: string;
+};
+export const DEFAULT_INVOICE_SETTINGS: InvoiceSettings = {
+  defaultLanguage: "vi",
+  useGuestLanguage: true,
+  generateMode: "manual",
+  titleVi: "HOÁ ĐƠN",
+  titleEn: "Invoice",
+  suffix: "",
+  showPropertyDetails: true,
+  showCompanyDetails: false,
+  showRoomColumn: true,
+  showTaxSpecifics: false,
+  dateDisplay: "transaction",
+  compactInvoices: true,
+  showDueDate: false,
+  useGuestDocNumber: false,
+  showPackageBreakdown: false,
+  allowPending: true,
+  footerVi: "",
+  footerEn: "",
+};
+// Gop cai dat doc tu DB vao mac dinh (cot jsonb co the thieu khoa cu).
+export function mergeInvoiceSettings(raw: unknown): InvoiceSettings {
+  const r = (raw ?? {}) as Partial<InvoiceSettings>;
+  return { ...DEFAULT_INVOICE_SETTINGS, ...r };
+}
+
 // ---------- KIEM DEM (Night Audit, kieu Cloudbeds) ----------
 // 1 dong cho moi lan chot ngay lam viec: ngay vua dong, so don da ghi
 // tien phong, tong tien phong, chay tay hay tu dong luc 2h sang.

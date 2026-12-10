@@ -820,12 +820,14 @@ export default function PropertyPage() {
   })).filter((x) => x.items.length > 0);
 
   // Select chi hien gia tri da luu neu no khong nam trong danh sach co san.
+  // Loc trung: luc trang vua mo, gia tri chua tai xong nen "Vietnam" de
+  // bi ghep 2 lan (1 o dau + 1 san trong danh sach) gay loi key trung.
   const countryOptions = COUNTRIES.includes(hotel.country ?? "")
     ? COUNTRIES
-    : [hotel.country ?? "Vietnam", ...COUNTRIES];
+    : [hotel.country ?? "Vietnam", ...COUNTRIES].filter((c, i, a) => a.indexOf(c) === i);
   const stateOptions = PROVINCES63.includes(extra.state)
     ? PROVINCES63
-    : [extra.state, ...PROVINCES63];
+    : [extra.state, ...PROVINCES63].filter((c, i, a) => a.indexOf(c) === i);
 
   // ----- SOURCES: sap xep theo sort_order; con cua nhom lay theo parent_id -----
   const bySort = (a: ReservationSource, b: ReservationSource) =>

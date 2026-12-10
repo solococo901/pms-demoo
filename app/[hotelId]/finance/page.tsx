@@ -5,15 +5,18 @@
 // Chua co cong thanh toan (gateway): moi phuong thuc o day chi GHI LAI
 // tien da thu, khong tru the that — tru that lam o GD5 (OnePay/VietQR).
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { useCurrentRole } from "@/lib/current-role";
 import {
+  DEFAULT_INVOICE_SETTINGS,
   DEFAULT_PAYMENT_METHODS,
   PRODUCT_CODES,
+  mergeInvoiceSettings,
+  type InvoiceSettings,
   type PaymentMethod,
   type ProductTaxAssignment,
   type ReservationSource,
@@ -30,6 +33,7 @@ const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 type MethodRow = PaymentMethod & { id: string };
 type FinTab = "methods" | "invoices" | "currencies" | "taxes";
 type MethodSub = "card" | "bank" | "alternative" | "custom";
+type InvSub = "invoice" | "proforma" | "credit" | "receipt";
 
 const CURRENCIES = ["VND", "USD", "EUR", "GBP", "JPY", "AUD", "SGD", "THB", "KRW", "CNY", "HKD"];
 
@@ -217,6 +221,22 @@ export default function FinancePage() {
   const [saveCards, setSaveCards] = useState(false);
   const [requireCvv, setRequireCvv] = useState(false);
   const [invCount, setInvCount] = useState(0);
+  // ---------- Hoa don (FIN3): cai dat tab Invoices and documents ----------
+  const [invSub, setInvSub] = useState<InvSub>("invoice");
+  const [invSet, setInvSet] = useState<InvoiceSettings>(DEFAULT_INVOICE_SETTINGS);
+  const [invSetLoaded, setInvSetLoaded] = useState(false);
+  const [invSuffix, setInvSuffix] = useState("");
+  const [titleLang, setTitleLang] = useState<"vi" | "en">("vi");
+  const [hotelProfile, setHotelProfile] = useState<Record<string, unknown>>({});
+  const [logoUrl, setLogoUrl] = useState("");
+  // Footer: tai dung mau trinh soan thao o trang chi tiet loai phong.
+  const [footerLang, setFooterLang] = useState<"vi" | "en">("vi");
+  const footerRef = useRef<HTMLDivElement | null>(null);
+  const [footerLen, setFooterLen] = useState(0);
+  const [showFooterLink, setShowFooterLink] = useState(false);
+  const [footerLinkUrl, setFooterLinkUrl] = useState("");
+  const savedFooterRangeRef = useRef<Range | null>(null);
+  const lastFooterHtml = useRef("");
   const [currency, setCurrency] = useState("VND");
   const [newName, setNewName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -239,7 +259,7 @@ export default function FinancePage() {
       const [pmRes, finRes, hotelRes, invRes] = await Promise.all([
         supabase.from("payment_methods").select("*").eq("hotel_id", HOTEL_ID).order("sort_order"),
         supabase.from("finance_settings").select("*").eq("hotel_id", HOTEL_ID).maybeSingle(),
-        supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
+        supabase.from("hotels").select("currency, profile").eq("id", HOTEL_ID).maybeSingle(),
         supabase.from("invoices").select("id", { count: "exact", head: true }).eq("hotel_id", HOTEL_ID),
       ]);
       if (pmRes.error) {
@@ -278,8 +298,20 @@ export default function FinancePage() {
         setAcceptCards(finRes.data.accept_credit_cards ?? true);
         setSaveCards(finRes.data.save_credit_cards ?? false);
         setRequireCvv(finRes.data.require_cvv ?? false);
+        // FIN3: cai dat hoa don (jsonb) — chua chay SQL thi cot chua co,
+        // doc that bai thi giu mac dinh, khong do trang.
+        const merged = mergeInvoiceSettings((finRes.data as Record<string, unknown>).invoice_settings);
+        setInvSet(merged);
+        setInvSuffix(merged.suffix);
+        setInvSetLoaded(true);
       }
       if (!hotelRes.error && hotelRes.data?.currency) setCurrency(hotelRes.data.currency as string);
+      if (!hotelRes.error && hotelRes.data) {
+        // Logo nam trong profile khach san (chung voi trang Thong tin KS).
+        const prof = (hotelRes.data.profile ?? {}) as Record<string, unknown>;
+        setHotelProfile(prof);
+        setLogoUrl(typeof prof.logoUrl === "string" ? prof.logoUrl : "");
+      }
       setInvCount(invRes.count ?? 0);
       setLoading(false);
     })();
@@ -451,6 +483,113 @@ export default function FinancePage() {
     if (error) showToast("Lưu không thành công: " + error.message, "error");
   }
 
+  // ---------- Hoa don (FIN3): luu cai dat + logo + footer ----------
+  // Luu 1 phan cai dat hoa don (merge — khong ghi de toan bo jsonb).
+  async function saveInvSettings(patch: Partial<InvoiceSettings>) {
+    const merged = { ...invSet, ...patch };
+    setInvSet(merged);
+    if (patch.suffix !== undefined) setInvSuffix(merged.suffix);
+    await updateSettings({ invoice_settings: merged });
+  }
+
+  // Logo nam trong profile khach san — luu kieu merge (khong xay lai profile).
+  async function saveLogoUrl(url: string) {
+    const trimmed = url.trim();
+    setLogoUrl(trimmed);
+    const { error } = await supabase.from("hotels").update({ profile: { ...hotelProfile, logoUrl: trimmed } }).eq("id", HOTEL_ID);
+    if (error) { showToast("Lưu logo không thành công: " + error.message, "error"); return; }
+    setHotelProfile((p) => ({ ...p, logoUrl: trimmed }));
+    showToast(trimmed ? "Đã lưu logo hoá đơn." : "Đã gỡ logo hoá đơn.", "success");
+  }
+
+  // Do dai text (bo the HTML) cua footer — khong dung regex.
+  function footerTextLen(html: string): number {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = html;
+    return (tmp.textContent ?? "").length;
+  }
+  function placeCaretAtEnd(el: HTMLElement) {
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+  // Dong bo o soan thao footer vao state (ngon ngu dang chon).
+  const syncFooter = () => {
+    const html = footerRef.current?.innerHTML ?? "";
+    setInvSet((prev) => ({ ...prev, [footerLang === "vi" ? "footerVi" : "footerEn"]: html }));
+    setFooterLen(footerTextLen(html));
+  };
+  const onFooterInput = () => {
+    const el = footerRef.current;
+    if (!el) return;
+    const html = el.innerHTML;
+    // Qua 3000 ky tu text thi tra lai noi dung cu + dat con tro ve cuoi.
+    if (footerTextLen(html) > 3000) {
+      el.innerHTML = lastFooterHtml.current;
+      placeCaretAtEnd(el);
+      return;
+    }
+    lastFooterHtml.current = html;
+    syncFooter();
+  };
+  const footerToolbar = () => {
+    const btn = (label: ReactNode, title: string, onClick: () => void) => (
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => { onClick(); syncFooter(); }}
+        title={title}
+        className="flex h-8 min-w-8 cursor-pointer items-center justify-center rounded px-1.5 text-sm text-ink transition hover:bg-primary-soft active:scale-95"
+      >
+        {label}
+      </button>
+    );
+    return (
+      <div className="flex flex-wrap items-center gap-0.5 rounded-t-lg border border-b-0 border-line bg-[#eef1f5] px-1 py-1">
+        {btn(<b>B</b>, "In đậm", () => document.execCommand("bold", false))}
+        {btn(<i>I</i>, "In nghiêng", () => document.execCommand("italic", false))}
+        {btn(<u>U</u>, "Gạch chân", () => document.execCommand("underline", false))}
+        {btn(<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6" /><line x1="8" y1="12" x2="21" y2="12" /><line x1="8" y1="18" x2="21" y2="18" /><line x1="3" y1="6" x2="3.01" y2="6" /><line x1="3" y1="12" x2="3.01" y2="12" /><line x1="3" y1="18" x2="3.01" y2="18" /></svg>, "Danh sách chấm", () => document.execCommand("insertUnorderedList", false))}
+        {btn(<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><text x="1" y="9" fontSize="8">1</text><text x="1" y="15" fontSize="8">2</text><text x="1" y="21" fontSize="8">3</text><line x1="8" y1="6" x2="21" y2="6" /><line x1="8" y1="12" x2="21" y2="12" /><line x1="8" y1="18" x2="21" y2="18" /></svg>, "Danh sách số", () => document.execCommand("insertOrderedList", false))}
+        {btn(<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></svg>, "Chèn link", () => {
+          const sel = window.getSelection();
+          savedFooterRangeRef.current = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+          setFooterLinkUrl("");
+          setShowFooterLink(true);
+        })}
+      </div>
+    );
+  };
+  const insertFooterLink = () => {
+    const url = footerLinkUrl.trim();
+    if (!url) return;
+    footerRef.current?.focus();
+    const range = savedFooterRangeRef.current;
+    if (range) {
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    }
+    document.execCommand("createLink", false, url);
+    syncFooter();
+    setShowFooterLink(false);
+    setFooterLinkUrl("");
+  };
+  // Nap noi dung footer vao o soan thao khi doi ngon ngu / vua tai xong /
+  // doi tab (o soan thao chi ton tai khi tab Invoices + sub-tab Invoice mo).
+  useEffect(() => {
+    if (footerRef.current && invSetLoaded) {
+      const html = footerLang === "vi" ? invSet.footerVi : invSet.footerEn;
+      footerRef.current.innerHTML = html;
+      lastFooterHtml.current = html;
+      setFooterLen(footerTextLen(html));
+    }
+  }, [footerLang, invSetLoaded, tab, invSub]);
+
   async function addCustom() {
     const name = newName.trim();
     if (!name) { showToast("Nhập tên phương thức trước đã.", "error"); return; }
@@ -501,7 +640,7 @@ export default function FinancePage() {
   const bank = methods.find((m) => m.kind === "bank_transfer");
   const alternatives = methods.filter((m) => m.kind === "alternative");
   const customs = methods.filter((m) => m.kind === "custom" && m.code !== "card");
-  const nextInv = formatInvoiceNumber(invCount + 1, invPrefix, invStart);
+  const nextInv = formatInvoiceNumber(invCount + 1, invPrefix, invStart, invSuffix);
   // Tick "Display in" o hang Accept credit cards = bat/tat cho TAT CA hang the
   // (khong co cot rieng cho muc nay — dung lai ham luu cua tung hang).
   const allCardsPms = cards.length > 0 && cards.every((m) => m.displayPms);
@@ -676,37 +815,265 @@ export default function FinancePage() {
           )}
 
           {tab === "invoices" && (
-            <div className="mt-4 rounded-lg border border-line bg-surface px-4 py-4">
-              <div className="font-semibold text-ink">Đánh số hoá đơn</div>
-              <p className="mt-1 text-sm text-muted">Số hoá đơn tự tăng theo khách sạn: số mới = tiền tố + (số bắt đầu + số hoá đơn đã có), đệm 4 số. Hoá đơn đã tạo giữ nguyên số — đổi tiền tố/số bắt đầu chỉ áp dụng cho hoá đơn mới.</p>
-              <div className="mt-2 divide-y divide-line">
-                <label className="flex items-center justify-between gap-4 py-3">
-                  <span className="font-medium text-ink">Tiền tố hoá đơn (Prefix)</span>
-                  <input
-                    value={invPrefix}
-                    onChange={(e) => setInvPrefix(e.target.value)}
-                    onBlur={() => void updateSettings({ invoice_prefix: invPrefix.trim() || "HD-" })}
-                    className="w-40 rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary"
-                  />
-                </label>
-                <label className="flex items-center justify-between gap-4 py-3">
-                  <span className="font-medium text-ink">Số bắt đầu (Starting index)</span>
-                  <input
-                    type="number"
-                    value={invStart}
-                    disabled={invCount > 0}
-                    onChange={(e) => setInvStart(Math.max(1, Number(e.target.value) || 1))}
-                    onBlur={() => void updateSettings({ invoice_start: invStart })}
-                    className="w-40 rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary disabled:opacity-50"
-                  />
-                </label>
-                <div className="flex items-center justify-between gap-4 py-3">
-                  <span className="font-medium text-ink">Hoá đơn mới tiếp theo</span>
-                  <b className="text-ink">{nextInv}</b>
-                </div>
+            <div className="mt-4">
+              <div className="flex gap-6 border-b border-line">
+                <button onClick={() => setInvSub("invoice")} className={subBtn(invSub === "invoice")}>Invoice</button>
+                <button onClick={() => setInvSub("proforma")} className={subBtn(invSub === "proforma")}>Pro Forma</button>
+                <button onClick={() => setInvSub("credit")} className={subBtn(invSub === "credit")}>Credit Note</button>
+                <button onClick={() => setInvSub("receipt")} className={subBtn(invSub === "receipt")}>Receipt</button>
               </div>
-              {invCount > 0 && <p className="mt-2 text-xs text-muted">Khách sạn đã có {invCount} hoá đơn nên số bắt đầu bị khoá — đổi số bắt đầu lúc này không làm đổi số hoá đơn cũ.</p>}
-              <p className="mt-1 text-xs text-muted">Phiếu điều chỉnh (credit note) khi huỷ hoá đơn dùng chung dãy số này.</p>
+
+              {invSub === "invoice" && (
+                <div className="mt-4 space-y-4">
+                  {/* Header logo */}
+                  <div className="rounded-lg border border-line bg-surface px-4 py-4">
+                    <div className="font-semibold text-ink">Header logo</div>
+                    <div className="mt-3 flex items-start gap-4">
+                      {logoUrl ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={logoUrl} alt="Logo khách sạn" className="h-20 w-20 shrink-0 rounded-lg border border-line object-contain" />
+                      ) : (
+                        <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded-lg border border-dashed border-line text-center text-xs text-muted">Chưa có logo</div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <label className="block">
+                          <span className="font-medium text-ink">Link ảnh logo</span>
+                          <input
+                            value={logoUrl}
+                            onChange={(e) => setLogoUrl(e.target.value)}
+                            onBlur={() => void saveLogoUrl(logoUrl)}
+                            placeholder="Dán link ảnh (https://...)"
+                            className="mt-1 w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary"
+                          />
+                        </label>
+                        <p className="mt-1 text-xs text-muted">Logo hiện trên đầu hoá đơn in. Tải ảnh thật lên / cắt ảnh làm ở Vòng B — ở đây chỉ nhập link ảnh.</p>
+                        {logoUrl && <button onClick={() => void saveLogoUrl("")} className="mt-2 text-sm font-medium text-danger transition hover:brightness-95 active:scale-95">Gỡ logo</button>}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Invoice settings */}
+                  <div className="rounded-lg border border-line bg-surface px-4 py-4">
+                    <div className="font-semibold text-ink">Invoice settings</div>
+                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                      <label className="block">
+                        <span className="font-medium text-ink">Default language</span>
+                        <select value={invSet.defaultLanguage} onChange={(e) => void saveInvSettings({ defaultLanguage: e.target.value as "vi" | "en" })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
+                          <option value="vi">Tiếng Việt</option>
+                          <option value="en">English</option>
+                        </select>
+                      </label>
+                      <label className="flex cursor-pointer items-end gap-2 pb-2 text-sm text-ink">
+                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.useGuestLanguage} onChange={(e) => void saveInvSettings({ useGuestLanguage: e.target.checked })} />
+                        Use guest language if available
+                      </label>
+                    </div>
+                    <p className="mt-1 text-xs text-muted">Ngôn ngữ hoá đơn theo khách chỉ lưu ở đây — in hoá đơn theo ngôn ngữ khách làm ở đợt sau, hiện tại hoá đơn in bằng tiếng Việt.</p>
+                    <div className="mt-3">
+                      <span className="font-medium text-ink">Generate invoice</span>
+                      <div className="mt-1 flex gap-4">
+                        <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                          <input type="radio" name="genMode" className="h-4 w-4 accent-primary" checked={invSet.generateMode === "automatic"} onChange={() => void saveInvSettings({ generateMode: "automatic" })} />
+                          Automatically
+                        </label>
+                        <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                          <input type="radio" name="genMode" className="h-4 w-4 accent-primary" checked={invSet.generateMode === "manual"} onChange={() => void saveInvSettings({ generateMode: "manual" })} />
+                          Manually
+                        </label>
+                      </div>
+                      {invSet.generateMode === "automatic" && <p className="mt-1 text-xs text-muted">Chưa tự sinh hoá đơn — vẫn tạo hoá đơn tay như trước (tự sinh làm ở GĐ4).</p>}
+                    </div>
+                  </div>
+
+                  {/* Invoice title and sequence */}
+                  <div className="rounded-lg border border-line bg-surface px-4 py-4">
+                    <div className="font-semibold text-ink">Invoice title and sequence</div>
+                    <p className="mt-1 text-sm text-muted">Số hoá đơn tự tăng theo khách sạn: số mới = tiền tố + (số bắt đầu + số hoá đơn đã có), đệm 4 số, thêm hậu tố vào cuối. Hoá đơn đã tạo giữ nguyên số — đổi cài đặt chỉ áp dụng cho hoá đơn mới.</p>
+                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                      <label className="block">
+                        <span className="font-medium text-ink">Title *</span>
+                        <input
+                          value={titleLang === "vi" ? invSet.titleVi : invSet.titleEn}
+                          onChange={(e) => { const v = e.target.value; setInvSet((p) => ({ ...p, [titleLang === "vi" ? "titleVi" : "titleEn"]: v })); }}
+                          onBlur={() => void saveInvSettings({})}
+                          className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="font-medium text-ink">Language</span>
+                        <select value={titleLang} onChange={(e) => setTitleLang(e.target.value as "vi" | "en")} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
+                          <option value="vi">Tiếng Việt</option>
+                          <option value="en">English</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div className="mt-3 grid gap-3 sm:grid-cols-3">
+                      <label className="block">
+                        <span className="font-medium text-ink">Prefix</span>
+                        <input
+                          value={invPrefix}
+                          onChange={(e) => setInvPrefix(e.target.value)}
+                          onBlur={() => void updateSettings({ invoice_prefix: invPrefix.trim() || "HD-" })}
+                          className="mt-1 w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="font-medium text-ink">Starting index number</span>
+                        <input
+                          type="number"
+                          value={invStart}
+                          disabled={invCount > 0}
+                          onChange={(e) => setInvStart(Math.max(1, Number(e.target.value) || 1))}
+                          onBlur={() => void updateSettings({ invoice_start: invStart })}
+                          className="mt-1 w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary disabled:opacity-50"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="font-medium text-ink">Suffix</span>
+                        <input
+                          value={invSuffix}
+                          onChange={(e) => setInvSuffix(e.target.value)}
+                          onBlur={() => void saveInvSettings({ suffix: invSuffix.trim() })}
+                          placeholder="vd: -POST (để trống = không có)"
+                          className="mt-1 w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary"
+                        />
+                      </label>
+                    </div>
+                    <div className="mt-3 flex items-center justify-between gap-4 border-t border-line pt-3">
+                      <span className="font-medium text-ink">Hoá đơn mới tiếp theo</span>
+                      <b className="text-ink">{nextInv}</b>
+                    </div>
+                    {invCount > 0 && <p className="mt-2 text-xs text-muted">Khách sạn đã có {invCount} hoá đơn nên số bắt đầu bị khoá — đổi số bắt đầu lúc này không làm đổi số hoá đơn cũ.</p>}
+                    <p className="mt-1 text-xs text-muted">Phiếu điều chỉnh (credit note) khi huỷ hoá đơn dùng chung dãy số này.</p>
+                  </div>
+
+                  {/* Invoice details */}
+                  <div className="rounded-lg border border-line bg-surface px-4 py-4">
+                    <div className="font-semibold text-ink">Invoice details</div>
+                    <div className="mt-3 space-y-2">
+                      <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showPropertyDetails} onChange={(e) => void saveInvSettings({ showPropertyDetails: e.target.checked })} />
+                        Show property details
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showCompanyDetails} onChange={(e) => void saveInvSettings({ showCompanyDetails: e.target.checked })} />
+                        Show company details
+                      </label>
+                      <p className="-mt-1 pl-6 text-xs text-muted">Chưa có thông tin công ty riêng trong PMS nên ô này hiện chỉ lưu — chưa hiện thêm gì trên hoá đơn.</p>
+                      <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showRoomColumn} onChange={(e) => void saveInvSettings({ showRoomColumn: e.target.checked })} />
+                        Show room number column
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showTaxSpecifics} onChange={(e) => void saveInvSettings({ showTaxSpecifics: e.target.checked })} />
+                        Show tax/fee specifics
+                      </label>
+                      <p className="-mt-1 pl-6 text-xs text-muted">Tắt thì hoá đơn chỉ hiện bảng Tổng hợp VAT, không hiện từng dòng VAT trong bảng kê.</p>
+                    </div>
+                  </div>
+
+                  {/* Date display + cac o tick */}
+                  <div className="rounded-lg border border-line bg-surface px-4 py-4">
+                    <div className="font-semibold text-ink">Date display</div>
+                    <label className="mt-3 block max-w-xs">
+                      <select value={invSet.dateDisplay} onChange={(e) => void saveInvSettings({ dateDisplay: e.target.value as "transaction" })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
+                        <option value="transaction">Transaction date</option>
+                      </select>
+                    </label>
+                    <p className="mt-1 text-xs text-muted">Hoá đơn hiện ngày giao dịch (ngày tạo hoá đơn).</p>
+                    <div className="mt-4 space-y-2">
+                      <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.compactInvoices} onChange={(e) => void saveInvSettings({ compactInvoices: e.target.checked })} />
+                        Use compact invoices
+                      </label>
+                      <p className="-mt-1 pl-6 text-xs text-muted">Chỉ lưu trong đợt này — trang in chưa gộp các đêm tiền phòng thành 1 dòng.</p>
+                      <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showDueDate} onChange={(e) => void saveInvSettings({ showDueDate: e.target.checked })} />
+                        Show invoice due date
+                      </label>
+                      <p className="-mt-1 pl-6 text-xs text-muted">Chỉ lưu — chưa hiện hạn thanh toán trên hoá đơn.</p>
+                      <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.useGuestDocNumber} onChange={(e) => void saveInvSettings({ useGuestDocNumber: e.target.checked })} />
+                        Use guest&apos;s Document Number
+                      </label>
+                      <p className="-mt-1 pl-6 text-xs text-muted">Chỉ lưu — PMS chưa nhập CCCD/số giấy tờ khách.</p>
+                      <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showPackageBreakdown} onChange={(e) => void saveInvSettings({ showPackageBreakdown: e.target.checked })} />
+                        Show package breakdown option
+                      </label>
+                      <p className="-mt-1 pl-6 text-xs text-muted">Chỉ lưu — PMS chưa có gói dịch vụ.</p>
+                      <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.allowPending} onChange={(e) => void saveInvSettings({ allowPending: e.target.checked })} />
+                        Allow invoicing pending transactions
+                      </label>
+                      <p className="-mt-1 pl-6 text-xs text-muted">Tắt thì ngăn tạo hoá đơn không cho chọn dòng chờ ghi (đêm chưa tới / dịch vụ chưa chốt).</p>
+                    </div>
+                  </div>
+
+                  {/* Invoice Footer */}
+                  <div className="rounded-lg border border-line bg-surface px-4 py-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="font-semibold text-ink">Invoice Footer</div>
+                      <select value={footerLang} onChange={(e) => setFooterLang(e.target.value as "vi" | "en")} className="rounded-lg border border-line bg-surface px-2 py-1.5 text-xs outline-none focus:border-primary">
+                        <option value="vi">Tiếng Việt</option>
+                        <option value="en">English</option>
+                      </select>
+                    </div>
+                    <div className="mt-3">
+                      {footerToolbar()}
+                      <div
+                        ref={footerRef}
+                        contentEditable
+                        suppressContentEditableWarning
+                        onInput={onFooterInput}
+                        onBlur={() => { const html = footerRef.current?.innerHTML ?? ""; void saveInvSettings({ [footerLang === "vi" ? "footerVi" : "footerEn"]: html } as Partial<InvoiceSettings>); }}
+                        className="min-h-36 rounded-b-lg border border-line bg-white px-3 py-2 text-sm text-ink outline-none focus:border-primary"
+                      />
+                      {showFooterLink && (
+                        <div className="mt-2 flex gap-2">
+                          <input className="min-w-0 flex-1 rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary" value={footerLinkUrl} onChange={(e) => setFooterLinkUrl(e.target.value)} placeholder="Dán link (https://...)" onKeyDown={(e) => { if (e.key === "Enter") insertFooterLink(); }} />
+                          <button onClick={insertFooterLink} className="cb-btn-primary shrink-0 px-3 py-1.5 text-xs transition hover:brightness-95 active:scale-95">Chèn link</button>
+                          <button onClick={() => setShowFooterLink(false)} className="cb-btn-ghost shrink-0 px-3 py-1.5 text-xs transition hover:brightness-95 active:scale-95">Huỷ</button>
+                        </div>
+                      )}
+                      <div className="mt-0.5 flex justify-between gap-2 text-[11px] text-muted">
+                        <span>Hiện cuối trang in hoá đơn.</span>
+                        <span className="shrink-0">{footerLen} / 3000</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {invSub === "proforma" && (
+                <div className="mt-4 rounded-lg border border-line bg-surface px-4 py-4">
+                  <div className="font-semibold text-ink">Pro Forma</div>
+                  <p className="mt-1 text-sm text-muted">Dùng chung cài đặt ở tab Invoice (tiêu đề, dãy số, logo, footer).</p>
+                  <p className="mt-1 text-sm text-muted">PMS chưa tạo được pro forma — hoá đơn tạm tính chưa làm trong đợt này.</p>
+                </div>
+              )}
+
+              {invSub === "credit" && (
+                <div className="mt-4 rounded-lg border border-line bg-surface px-4 py-4">
+                  <div className="font-semibold text-ink">Credit Note</div>
+                  <p className="mt-1 text-sm text-muted">Phiếu điều chỉnh dùng chung tiêu đề + dãy số với hoá đơn — khi huỷ 1 hoá đơn, phiếu điều chỉnh lấy số tiếp theo trong dãy.</p>
+                  <div className="mt-3 space-y-1 text-sm">
+                    <div className="flex justify-between gap-4"><span className="text-muted">Tiêu đề hoá đơn</span><span className="font-medium text-ink">{invSet.titleVi || "HOÁ ĐƠN"}</span></div>
+                    <div className="flex justify-between gap-4"><span className="text-muted">Tiền tố</span><span className="font-medium text-ink">{invPrefix || "—"}</span></div>
+                    <div className="flex justify-between gap-4"><span className="text-muted">Hậu tố</span><span className="font-medium text-ink">{invSuffix || "—"}</span></div>
+                    <div className="flex justify-between gap-4"><span className="text-muted">Hoá đơn mới tiếp theo</span><b className="text-ink">{nextInv}</b></div>
+                  </div>
+                  <p className="mt-2 text-xs text-muted">Trên bản in, phiếu điều chỉnh vẫn ghi “PHIẾU ĐIỀU CHỈNH” và số của hoá đơn bị huỷ.</p>
+                </div>
+              )}
+
+              {invSub === "receipt" && (
+                <div className="mt-4 rounded-lg border border-line bg-surface px-4 py-4">
+                  <div className="font-semibold text-ink">Receipt</div>
+                  <p className="mt-1 text-sm text-muted">Dùng chung cài đặt ở tab Invoice (tiêu đề, dãy số, logo, footer).</p>
+                  <p className="mt-1 text-sm text-muted">PMS chưa tạo được phiếu thu — phiếu thu là mục bắt buộc trước khi chạy thật, làm ở đợt sau.</p>
+                </div>
+              )}
             </div>
           )}
 
