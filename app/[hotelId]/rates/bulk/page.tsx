@@ -1,4 +1,5 @@
 "use client";
+// SPLITFIX1 — loader phan trang ORDER BY on dinh.
 // BULK12 — app/[hotelId]/rates/bulk/page.tsx (Trang rieng Cap nhat gia hang loat, toi gian kieu ezCloud + chon nhanh khoang ngay)
 // BULK12 (2026-11-25): them tab "Han che" (ngay o toi thieu + dong ban) ben canh tab "Gia"; mo thang tab Han che bang ?tab=restrictions&mode=stop_sell|min_stay.
 // BULK15 — gop BULKGRID1 (chi hien cot thu co that) + BULK14 (ghi nhat ky tab Han che); dong/mo ban ghi dung action stop_sell_set/removed.
@@ -157,28 +158,28 @@ export default function BulkRatesPage() {
       // Bang reservation_rooms khong co hotel_id nen tai het roi loc theo don cua khach san nay.
       let allResRows: { id: string; guest_name: string; guest_phone: string; channel_code: string; payment_collector: string; room_type_id: string; rate_plan_id: string; check_in: string; check_out: string; adults: number; children: number; total_amount: number; paid_amount: number; status: string; booked_at: string; note: string }[] = [];
       for (let from = 0; ; from += 1000) {
-        const { data, error } = await supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).range(from, from + 999);
+        const { data, error } = await supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("id", { ascending: true }).range(from, from + 999);
         if (error) { setDbError(error.message ?? "Không đọc được đơn đặt phòng"); return; }
         allResRows = [...allResRows, ...(data ?? [])];
         if (!data || data.length < 1000) break;
       }
       let allRrRows: { reservation_id: string; room_number: string }[] = [];
       for (let from = 0; ; from += 1000) {
-        const { data, error } = await supabase.from("reservation_rooms").select("reservation_id, room_number").range(from, from + 999);
+        const { data, error } = await supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id", { ascending: true }).order("room_number", { ascending: true }).range(from, from + 999);
         if (error) { setDbError(error.message ?? "Không đọc được phòng đã gán"); return; }
         allRrRows = [...allRrRows, ...(data ?? [])];
         if (!data || data.length < 1000) break;
       }
       let allBlockRows: { id: string; room_number: string; from_date: string; to_date: string; kind: string; reason: string }[] = [];
       for (let from = 0; ; from += 1000) {
-        const { data, error } = await supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID).range(from, from + 999);
+        const { data, error } = await supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id", { ascending: true }).range(from, from + 999);
         if (error) { setDbError(error.message ?? "Không đọc được lần chặn phòng"); return; }
         allBlockRows = [...allBlockRows, ...(data ?? [])];
         if (!data || data.length < 1000) break;
       }
       let allHoldRows: { id: string; room_number: string; from_date: string; to_date: string; guest_name: string | null; guest_phone: string | null; reason: string | null; expires_at: string; status: string }[] = [];
       for (let from = 0; ; from += 1000) {
-        const { data, error } = await supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID).range(from, from + 999);
+        const { data, error } = await supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID).order("id", { ascending: true }).range(from, from + 999);
         if (error) { setDbError(error.message ?? "Không đọc được lần giữ phòng"); return; }
         allHoldRows = [...allHoldRows, ...(data ?? [])];
         if (!data || data.length < 1000) break;
@@ -227,6 +228,7 @@ export default function BulkRatesPage() {
             .from("rate_prices")
             .select("rate_plan_id, date, price, min_stay, max_stay, stop_sell, cta, ctd")
             .in("rate_plan_id", [...planIds])
+            .order("rate_plan_id").order("date")
             .range(from, from + 999);
           if (priceErr) {
             setDbError(priceErr.message ?? "Không đọc được giá");

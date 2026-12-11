@@ -1,4 +1,5 @@
 "use client";
+// SPLITFIX1 — loader phan trang ORDER BY on dinh.
 // ============================================================
 // app/[hotelId]/reservations/new/page.tsx — Trang tao don moi
 // kieu Cloudbeds (4 buoc; buoc Payment chen sau).
@@ -9,6 +10,7 @@
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
 import NewReservationWizard from "@/components/NewReservationWizard";
 import { isHoldLive, releaseExpiredHolds, type StayRestrictions } from "@/lib/booking-rules";
@@ -48,22 +50,22 @@ export default function NewReservationPage() {
     (async () => {
       void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
       const [res, rr, typesRes, roomsRes, plansRes, blocksRes, invRes, baseRes, holdsRes, hotelRes] = await Promise.all([
-        supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("booked_at", { ascending: false }),
-        supabase.from("reservation_rooms").select("reservation_id, room_number"),
+        fetchAllPages((from, to) => supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("booked_at", { ascending: false }).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
+        fetchAllPages((from, to) => supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
+        fetchAllPages((from, to) => supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
       ]);
       if (!hotelRes.error && hotelRes.data?.currency) setCurrency(hotelRes.data.currency as string);
       const firstErr =
         res.error ?? rr.error ?? typesRes.error ?? roomsRes.error ?? plansRes.error ?? blocksRes.error ?? invRes.error ?? baseRes.error;
       if (firstErr) {
-        setLoadError(firstErr.message);
+        setLoadError((firstErr as { message: string }).message);
         setLoading(false);
         return;
       }
@@ -89,6 +91,12 @@ export default function NewReservationPage() {
           adults: r.adults,
           children: r.children,
           totalAmount: r.total_amount,
+          nightlyRates: (r.nightly_rates as Record<string, number> | null) ?? undefined,
+          groupId: r.group_id ?? undefined,
+          isLongStay: r.is_long_stay ?? undefined,
+          splitStayId: r.split_stay_id ?? undefined,
+          splitIndex: r.split_index ?? undefined,
+          channexBookingId: r.channex_booking_id ?? undefined,
           paidAmount: r.paid_amount,
           status: r.status,
           createdAt: String(r.booked_at).slice(0, 10),
@@ -130,18 +138,16 @@ export default function NewReservationPage() {
         })),
       );
       // Bang gia theo ngay (Supabase tra toi da 1000 dong/lan).
-      let priceRows: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[] = [];
-      if ((plansRes.data ?? []).length > 0) {
-        for (let from = 0; ; from += 1000) {
-          const { data: page } = await supabase
+      const priceRes = (plansRes.data ?? []).length > 0
+        ? await fetchAllPages((from, to) => supabase
             .from("rate_prices")
             .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
             .in("rate_plan_id", (plansRes.data ?? []).map((p) => p.id))
-            .range(from, from + 999);
-          priceRows = [...priceRows, ...(page ?? [])];
-          if (!page || page.length < 1000) break;
-        }
-      }
+            .order("rate_plan_id").order("date")
+            .range(from, to))
+        : { data: [], error: null };
+      if (priceRes.error) { setLoadError((priceRes.error as { message: string }).message); setLoading(false); return; }
+      const priceRows = (priceRes.data ?? []) as { rate_plan_id: string; date: string; price: number | null; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[];
       const dbPlans: RatePlan[] = (plansRes.data ?? []).map((p) => {
         const prices: Record<string, number> = {};
         for (const pr of priceRows) if (pr.rate_plan_id === p.id && pr.price != null) prices[pr.date] = Number(pr.price);

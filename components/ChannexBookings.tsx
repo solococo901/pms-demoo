@@ -1,7 +1,9 @@
 "use client";
+// SPLITFIX1 — loader phan trang; don kenh co split_stay_id thi bo qua revision, khong de len doan.
 
 import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
+import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
 import { useParams } from "next/navigation";
 import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
@@ -307,9 +309,9 @@ export default function ChannexBookings() {
       const [typesRes, plansRes, resvRes, revRes, membersRes] = await Promise.all([
         supabase.from("room_types").select("id, channex_id").eq("hotel_id", HOTEL_ID),
         supabase.from("rate_plans").select("id, channex_id").eq("hotel_id", HOTEL_ID),
-        supabase.from("reservations").select("id, channex_booking_id, check_in, check_out, guest_name, total_amount").eq("hotel_id", HOTEL_ID).not("channex_booking_id", "is", null),
-        supabase.from("channex_revisions").select("revision_id").eq("hotel_id", HOTEL_ID),
-        supabase.from("reservations").select("id, group_id").eq("hotel_id", HOTEL_ID).not("group_id", "is", null),
+        fetchAllPages((from, to) => supabase.from("reservations").select("id, channex_booking_id, check_in, check_out, guest_name, total_amount, split_stay_id, split_index").eq("hotel_id", HOTEL_ID).not("channex_booking_id", "is", null).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("channex_revisions").select("revision_id").eq("hotel_id", HOTEL_ID).order("revision_id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("reservations").select("id, group_id").eq("hotel_id", HOTEL_ID).not("group_id", "is", null).order("id").range(from, to)),
       ]);
       const typeByChannex = new Map(
         (typesRes.data ?? []).filter((t) => t.channex_id).map((t) => [t.channex_id as string, t.id])
@@ -325,6 +327,9 @@ export default function ChannexBookings() {
           r.channex_booking_id as string,
           { checkIn: r.check_in as string, checkOut: r.check_out as string, guestName: r.guest_name as string, total: r.total_amount as number },
         ])
+      );
+      const splitByBooking = new Set(
+        (resvRes.data ?? []).filter((r) => r.split_stay_id).map((r) => r.channex_booking_id as string)
       );
       const processed = new Set((revRes.data ?? []).map((r) => r.revision_id));
       // Thanh vien nhom theo group_id (chi don chinh mang channex_booking_id).
@@ -414,6 +419,12 @@ export default function ChannexBookings() {
             .join(" · ");
 
         const existingId = resByBooking.get(a.booking_id);
+        // Don kenh da tach doan (chi xay ra neu sua tay/SQL): keo de len doan
+        // chinh se pha noi ngay ca ky — bo qua, khong ack, de xu ly tay.
+        if (existingId && splitByBooking.has(a.booking_id)) {
+          out.push(`⚠️ Bỏ qua revision của đơn ${existingId}: đơn kênh đang thuộc kỳ tách đoạn, kéo đè sẽ phá nối ngày — xử lý tay ở trang chi tiết đơn.`);
+          continue;
+        }
         let reservationId = existingId;
         if (existingId) {
           // Cap nhat tung thanh vien theo phong tuong ung (theo thu tu phong).
@@ -425,6 +436,8 @@ export default function ChannexBookings() {
             const cxAddress = [a.customer?.address, a.customer?.city, a.customer?.zip].filter(Boolean).join(", ");
             const patch: Record<string, unknown> = {
               guest_name: guestName,
+              guest_first_name: a.customer?.name ?? null,
+              guest_last_name: a.customer?.surname ?? null,
               guest_phone: a.customer?.phone ?? null,
               ...(a.customer?.mail ? { guest_email: a.customer.mail } : {}),
               ...(a.customer?.country ? { guest_country: a.customer.country } : {}),
@@ -483,6 +496,8 @@ export default function ChannexBookings() {
               source_id: pullSourceId,
               tax_snapshot: pullSnapshot,
               guest_name: guestName,
+              guest_first_name: a.customer?.name ?? null,
+              guest_last_name: a.customer?.surname ?? null,
               guest_phone: a.customer?.phone ?? null,
               guest_email: a.customer?.mail ?? null,
               guest_country: a.customer?.country ?? null,

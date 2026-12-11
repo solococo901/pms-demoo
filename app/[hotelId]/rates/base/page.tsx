@@ -1,4 +1,5 @@
 "use client";
+// SPLITFIX1 — rate_prices ORDER BY on dinh khi phan trang.
 // BASERATE6 — app/[hotelId]/rates/base/page.tsx (Gia goc / Base Rate)
 // Trang rieng quan ly gia goc theo tung loai phong va tung giai doan.
 // Ngay nao khong nam trong giai doan nao thi gia mac dinh la 0.
@@ -241,6 +242,7 @@ export default function BaseRatePage() {
             .eq("rate_plan_id", plan.id)
             .gte("date", minFrom)
             .lte("date", maxTo)
+            .order("rate_plan_id").order("date")
             .range(from, from + 999);
           if (error) { clearError = "Không tải được giá sửa tay: " + error.message; break; }
           rows.push(...((page ?? []) as PriceRow[]));

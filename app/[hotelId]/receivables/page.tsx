@@ -150,10 +150,10 @@ export default function ReceivablesPage() {
     const { error } = await supabase.from("ar_entries").update({ status: "void" }).eq("id", entry.id);
     if (error) { showToast("Hủy khoản nợ không thành công: " + error.message, "error"); return; }
     setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, status: "void" } : e)));
-    showToast("Đã hủy khoản nợ.", "success");
+    showToast("Đã xoá nợ.", "success");
     await writeAuditLog({
       hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "ar_voided", entityType: "ar_entry", entityId: entry.id,
-      summary: `Hủy khoản nợ ${formatMoney(remaining, currency)} (${getChannelName(entry.debtorName)}) — đơn ${entry.reservationId}`,
+      summary: `Xoá nợ ${formatMoney(remaining, currency)} (${getChannelName(entry.debtorName)}) — đơn ${entry.reservationId}`,
       details: { reservationId: entry.reservationId, amount: remaining, debtorName: entry.debtorName },
     });
   }

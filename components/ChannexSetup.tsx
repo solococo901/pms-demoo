@@ -1,4 +1,5 @@
 "use client";
+// SPLITFIX1 — rate_prices ORDER BY rate_plan_id, date khi phan trang.
 
 // SETUP5 — components/ChannexSetup.tsx (thiet lap Channex ro rang hon)
 // Viet lai giao dien thanh 3 buoc co danh so (Khach san -> Loai phong -> Goi gia tung kenh), gom goi theo kenh
@@ -100,7 +101,7 @@ export default function ChannexSetup() {
         const { data: page } = await supabase
           .from("rate_prices").select("rate_plan_id, date, price")
           .in("rate_plan_id", otaPlans.map((p) => p.id))
-          .order("date")
+          .order("rate_plan_id").order("date")
           .range(from, from + 999);
         priceRows = [...priceRows, ...(page ?? [])];
         if (!page || page.length < 1000) break;

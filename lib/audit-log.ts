@@ -1,5 +1,5 @@
-// AUDIT8 — lib/audit-log.ts (nhat ky kiem tra, SQL 24)
-// Them action "booking_pulled" (keo don tu Channex ve) de ghi log moi lan keo don.
+// SPLIT1 — lib/audit-log.ts (nhat ky kiem tra, SQL 24)
+// Them action booking_split / booking_combined / room_moved (tach ky).
 // Viet 1 dong log vao bang audit_logs. Ham nay KHONG BAO GIO nem loi:
 // ghi log that bai chi tra ve { ok: false } — thao tac chinh van xong.
 import { supabase } from "@/lib/supabase";
@@ -36,7 +36,10 @@ export type AuditAction =
   | "ar_payment" // kenh tra tien cho khoan no trong so phai thu
   | "ar_voided" // huy khoan no trong so phai thu
   | "night_audit_run" // chay kiem dem (NIGHTAUDIT1)
-  | "tax_recalculated"; // tinh lai thue cua don (FIN2) — chi doi dem chua chot
+  | "tax_recalculated" // tinh lai thue cua don (FIN2) — chi doi dem chua chot
+  | "booking_split" // tach ky o thanh 2 doan (SPLIT1)
+  | "booking_combined" // gop 2 doan tach ky lai thanh 1 (SPLIT1)
+  | "room_moved"; // khach chuyen phong giua ky tach (SPLIT1)
 
 export type AuditEntityType = "reservation" | "rate_price" | "room_block" | "room" | "inventory_block" | "ar_entry" | "room_hold" | "hotel";
 

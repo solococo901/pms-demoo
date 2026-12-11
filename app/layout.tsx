@@ -1,4 +1,5 @@
 "use client";
+// SPLITFIX1 — chuong thong bao truy van loc + phan trang, dem ky tach 1 lan.
 
 // BELL1 (2026-11-30): chuông thật — bấm chuông hiện khách đến/đi hôm nay,
 // đơn chờ duyệt + phòng chưa dọn; chấm đỏ chỉ hiện khi còn việc chưa làm.
@@ -72,6 +73,7 @@ import { ToastProvider } from "@/components/Toast";
 import { GuestTagChips } from "@/components/GuestTagChips";
 import { IconBed, IconBell, IconCalendar, IconDroplet, IconPlus } from "@/components/icons";
 import { supabase } from "@/lib/supabase";
+import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId, DEFAULT_HOTEL_ID, HOTEL_STORAGE_KEY } from "@/lib/current-hotel";
 import { useCurrentRole } from "@/lib/current-role";
 
@@ -289,6 +291,7 @@ function Shell({ children }: { children: ReactNode }) {
   type BellItem = {
     id: string; guestName: string; checkIn: string; checkOut: string;
     status: string; roomNumbers: string[]; balance: number;
+    splitStayId?: string | null; splitIndex?: number | null;
   };
   const [bellItems, setBellItems] = useState<BellItem[]>([]);
   const [bellOpen, setBellOpen] = useState(false);
@@ -345,15 +348,21 @@ function Shell({ children }: { children: ReactNode }) {
     setBellLoading(true);
     setBellError(false);
     (async () => {
-      const { data, error } = await supabase
+      // Chi lay viec cua chuong (cho duyet + den/di hom nay) roi phan trang:
+      // khong tai toan bo don, cung khong mat viec khi vuot 1000 dong.
+      const today = bellLocalISO(new Date());
+      const { data, error } = await fetchAllPages((from, to) => supabase
         .from("reservations")
-        .select("id, guest_name, check_in, check_out, status, total_amount, paid_amount")
-        .eq("hotel_id", menuHotel);
+        .select("id, guest_name, check_in, check_out, status, total_amount, paid_amount, split_stay_id, split_index")
+        .eq("hotel_id", menuHotel)
+        .or(`status.eq.pending,and(status.eq.confirmed,check_in.eq.${today}),and(status.in.(in_house,confirmed),check_out.eq.${today})`)
+        .order("id")
+        .range(from, to));
       if (error) { setBellError(true); setBellLoading(false); return; }
       const rows = data ?? [];
       const ids = rows.map((r) => r.id);
       const { data: rrData } = ids.length > 0
-        ? await supabase.from("reservation_rooms").select("reservation_id, room_number").in("reservation_id", ids)
+        ? await fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").in("reservation_id", ids).order("reservation_id").order("room_number").range(from, to))
         : { data: [] as { reservation_id: string; room_number: string }[] };
       const roomsByRes = new Map<string, string[]>();
       for (const rr of rrData ?? []) {
@@ -366,6 +375,7 @@ function Shell({ children }: { children: ReactNode }) {
         checkIn: r.check_in, checkOut: r.check_out, status: r.status,
         roomNumbers: roomsByRes.get(r.id) ?? [],
         balance: (r.total_amount ?? 0) - (r.paid_amount ?? 0),
+        splitStayId: r.split_stay_id ?? null, splitIndex: r.split_index ?? null,
       })));
       setBellLoading(false);
     })();
@@ -378,13 +388,17 @@ function Shell({ children }: { children: ReactNode }) {
   }, [menuHotel]);
   // BELL1: việc chưa làm hôm nay = khách đến chưa nhận phòng + khách đi
   // chưa trả phòng + đơn chờ duyệt (mọi ngày đến) + phòng chưa dọn.
+  // Ky tach doan: khach den chi doan dau, khach di chi doan cuoi (doan sau
+  // nhan dung ngay doan truoc tra), cho duyet tinh 1 viec cho ca ky.
   const bellArrivals = todayISO
-    ? bellItems.filter((r) => r.status === "confirmed" && r.checkIn === todayISO)
+    ? bellItems.filter((r) => r.status === "confirmed" && r.checkIn === todayISO && (!r.splitStayId || (r.splitIndex ?? 1) <= 1))
     : [];
   const bellDepartures = todayISO
-    ? bellItems.filter((r) => (r.status === "in_house" || r.status === "confirmed") && r.checkOut === todayISO)
+    ? bellItems.filter((r) => (r.status === "in_house" || r.status === "confirmed") && r.checkOut === todayISO
+        && !(r.splitStayId && bellItems.some((x) => x.id !== r.id && x.splitStayId === r.splitStayId && x.checkIn === r.checkOut)))
     : [];
-  const bellPending = bellItems.filter((r) => r.status === "pending");
+  const bellPending = bellItems.filter((r, i, all) =>
+    r.status === "pending" && (!r.splitStayId || all.findIndex((x) => x.splitStayId === r.splitStayId && x.status === "pending") === i));
   const bellTodoCount = bellArrivals.length + bellDepartures.length + bellPending.length + dirtyCount;
   const bellDetail = (r: BellItem) =>
     menuHotel ? `/${menuHotel}/reservations/${r.id}` : "/";

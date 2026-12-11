@@ -1,5 +1,5 @@
 "use client";
-// PRICE4 — components/NewReservationWizard.tsx (Tao don 5 buoc)
+// FIX33 — components/NewReservationWizard.tsx (Tao don 5 buoc); tong ket tao don: chua thue + VAT = tong.
 // Chon goi chuan nhu luoi gia: goi goc room_only truoc, roi goi suy ra theo cong thuc kenh.
 // Buoc 1 them tung phong vao gio (moi phong = 1 don rieng); buoc 2-4 xac nhan, khach, dich vu them; buoc 5 Payment chua lam.
 // Doi sang token toi gian 2026-11-21; moi buoc kiem tra qua lib/booking-rules.ts truoc khi luu.
@@ -11,20 +11,31 @@ import { writeAuditLog } from "@/lib/audit-log";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
 import {
+  addonProductCode,
   CHANNELS,
   CHANNEL_FORMULA,
+  DEFAULT_TAXES,
+  defaultProductAssignments,
+  FALLBACK_PRIMARY_SOURCES,
   getChannelName,
+  splitGuestName,
   type BaseRatePeriod,
   type InventoryBlock,
+  type ProductTaxAssignment,
   type RatePlan,
   type Reservation,
   type Room,
   type RoomBlock,
   type RoomHold,
   type RoomType,
+  type SourceTaxAssignment,
+  type TaxFee,
 } from "@/lib/mock-data";
 import {
+  buildRoomTaxSnapshot,
+  defaultRoomTaxSnapshot,
   fittingRooms,
+  loadTaxTables,
   nightsBetween,
   priceBreakdown,
   applyNightlyRates,
@@ -32,7 +43,9 @@ import {
   arrivalError,
   departureError,
   roomFits,
+  roomVatOfSnapshot,
   roomsLeftRange,
+  serviceVatForNewLine,
   stayLengthError,
   validateCreate,
   type AvailabilityData,
@@ -131,6 +144,14 @@ export default function NewReservationWizard({
   const [maxStep, setMaxStep] = useState(1);
   const [todayStr, setTodayStr] = useState("");
   const [source, setSource] = useState("frontdesk");
+  // Nguon dat phong (FIN2): o chon rieng, chi nguon chinh; mac dinh Le tan.
+  // Thue tien phong cua don chup theo nguon nay (snapshot) luc tao don.
+  const [bookSourceCode, setBookSourceCode] = useState("front-desk");
+  const [primarySources, setPrimarySources] = useState<{ id: string; code: string; name: string }[]>([]);
+  const [taxes, setTaxes] = useState<TaxFee[]>(DEFAULT_TAXES);
+  const [sourceAssigns, setSourceAssigns] = useState<SourceTaxAssignment[]>([]);
+  const [productAssigns, setProductAssigns] = useState<ProductTaxAssignment[]>(defaultProductAssignments());
+  const [taxTablesLoaded, setTaxTablesLoaded] = useState(false);
   // Tab Dai han (rieng): chi don tao o tab nay moi ap quy tac trong 1 ngay truoc khi nhan.
   const [isLongStayTab, setIsLongStayTab] = useState(false);
   const [checkIn, setCheckIn] = useState("");
@@ -195,6 +216,7 @@ export default function NewReservationWizard({
           if (ext.checkIn && ext.checkOut && ext.checkOut > ext.checkIn) {
             setExtendSource(ext);
             setSource("frontdesk");
+            setBookSourceCode("front-desk");
             setCheckIn(ext.checkIn);
             setCheckOut(ext.checkOut);
             setGuestName(ext.guestName ?? "");
@@ -260,6 +282,46 @@ export default function NewReservationWizard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Tai bang thue + cay nguon chinh (FIN2) — dung de chup snapshot + tinh VAT10 mon them.
+  useEffect(() => {
+    (async () => {
+      const t = await loadTaxTables(hotelId);
+      setTaxes(t.taxes);
+      setSourceAssigns(t.sourceAssignments);
+      setProductAssigns(t.productAssignments);
+      setTaxTablesLoaded(t.loaded);
+      try {
+        const { data } = await supabase
+          .from("reservation_sources")
+          .select("id, code, name, kind, is_group")
+          .eq("hotel_id", hotelId)
+          .eq("kind", "primary")
+          .order("sort_order");
+        const rows = ((data ?? []) as Record<string, unknown>[]).filter((r) => r.is_group !== true);
+        if (rows.length > 0) {
+          const list = rows.map((r) => ({ id: String(r.id), code: String(r.code ?? ""), name: String(r.name ?? "") }));
+          setPrimarySources(list);
+          // Dong bo o chon theo du lieu that (bay select mau): neu ma dang
+          // chon khong co trong danh sach that thi doi sang Le tan / dau tien.
+          setBookSourceCode((cur) => {
+            if (list.some((x) => x.code === cur)) return cur;
+            const frontDesk = list.find((x) => x.code === "front-desk");
+            return frontDesk ? frontDesk.code : list[0].code;
+          });
+        }
+      } catch { /* bo qua — dung danh sach mac dinh */ }
+    })();
+  }, [hotelId]);
+
+  // Nguon chon trong o (mac dinh theo seed PROP4) + id cua no (null neu
+  // bang nguon chua co du lieu — luc do snapshot dung ban chup mac dinh).
+  const sourceOptions = primarySources.length > 0 ? primarySources : FALLBACK_PRIMARY_SOURCES;
+  const bookSourceId = primarySources.find((x) => x.code === bookSourceCode)?.id ?? null;
+  // Anh chup thue tien phong cho don moi: theo nguon da chon; bang thue
+  // chua tai duoc (chua chay SQL) thi dung ban chup mac dinh VAT8.
+  const bookingSnapshot = () =>
+    taxTablesLoaded ? buildRoomTaxSnapshot(taxes, sourceAssigns, bookSourceId) : defaultRoomTaxSnapshot();
+
   const nights = nightsBetween(checkIn, checkOut);
   // FIN1 — dung ham tien chung (VND lam tron nghin, USD 2 so thap phan).
   const money = (n: number) => formatMoney(n, currency);
@@ -315,12 +377,23 @@ export default function NewReservationWizard({
   const addonLabel = (a: AddOn) =>
     `${a.name} — ${a.qty} × ${a.basis === "night" ? `${Math.max(nights, 0)} đêm` : "lượt"}`;
   const addOnsTotal = addOns.reduce((s, a) => s + addonAmount(a), 0);
+  // VAT10 tung mon them (tinh theo thue san pham dang bat luc tao don).
+  const addonVat = (a: AddOn) => serviceVatForNewLine(addonAmount(a), addonProductCode(a.name), taxes, productAssigns).taxAmount;
+  const addOnsVat = addOns.reduce((s, a) => s + addonVat(a), 0);
   const cartRoomSum = cart.reduce((s, item) => {
     const bd = breakdownFor(item);
     return s + (bd ? bd.roomTotal + bd.feesTotal : 0);
   }, 0);
   const addOnsAll = addOnsTotal * cart.length; // dich vu them ap dung cho moi don
-  const subtotal = cartRoomSum + addOnsAll;
+  const addOnsAllVat = addOnsVat * cart.length;
+  // VAT8 tien phong tung dem (nhu computeTaxLines o chi tiet don) — chi de
+  // tach dong chua thue + VAT o man hinh xac nhan, tong khong doi.
+  const roomVatRate = roomVatOfSnapshot(bookingSnapshot()).rate;
+  const roomVat8 = cart.reduce((s, item) => {
+    const bd = breakdownFor(item);
+    return s + (bd ? bd.perNight.reduce((a, n) => a + (n.price == null ? 0 : Math.round((n.price * roomVatRate) / (100 + roomVatRate))), 0) : 0);
+  }, 0);
+  const subtotal = cartRoomSum + addOnsAll + addOnsAllVat;
   const grandTotal = subtotal;
   const balanceDue = grandTotal; // chua thu tien — thu o buoc Payment (sau) hoac tai quay
 
@@ -439,6 +512,7 @@ export default function NewReservationWizard({
       channelCode: source,
       roomNumber: item.roomNumber || undefined,
       isLongStay: isLongStayTab,
+      extrasTotal: addOnsTotal + addOnsVat,
       today: todayStr,
     };
   }
@@ -514,6 +588,8 @@ export default function NewReservationWizard({
         group_id: isGroup ? mainCode : null,
         is_long_stay: isLongStayTab,
         guest_name: guestName.trim(),
+        guest_first_name: splitGuestName(guestName.trim()).firstName,
+        guest_last_name: splitGuestName(guestName.trim()).lastName,
         guest_phone: guestPhone.trim(),
         guest_email: guestEmail.trim() || null,
         guest_dob: guestDob || null,
@@ -522,6 +598,8 @@ export default function NewReservationWizard({
         guest_address: guestAddress.trim() || null,
         guest_tax_id: guestTaxId.trim() || null,
         channel_code: source,
+        source_id: bookSourceId,
+        tax_snapshot: bookingSnapshot(),
         payment_collector: collector,
         room_type_id: item.roomTypeId,
         rate_plan_id: item.planId,
@@ -563,15 +641,22 @@ export default function NewReservationWizard({
       }
       const addonRows = addOns
         .filter((a) => addonAmount(a) > 0)
-        .map((a, i) => ({
-          id: `fi-${Date.now()}-${i}-${code}`,
-          reservation_id: code,
-          hotel_id: hotelId,
-          account_id: accountId,
-          date: checkIn,
-          label: addonLabel(a),
-          amount: addonAmount(a),
-        }));
+        .map((a, i) => {
+          // VAT10 tinh luc tao dong va luu luon — sua thue sau nay khong
+          // doi tien dong nay (dong cu tax_amount NULL thi khong co VAT10).
+          const vat = serviceVatForNewLine(addonAmount(a), addonProductCode(a.name), taxes, productAssigns);
+          return {
+            id: `fi-${Date.now()}-${i}-${code}`,
+            reservation_id: code,
+            hotel_id: hotelId,
+            account_id: accountId,
+            date: checkIn,
+            label: addonLabel(a),
+            amount: addonAmount(a),
+            tax_amount: vat.taxAmount,
+            tax_code: vat.taxCode,
+          };
+        });
       if (addonRows.length > 0) {
         const { error: fiErr } = await supabase.from("folio_items").insert(addonRows);
         if (fiErr) showToast("Đơn đã tạo nhưng lưu dịch vụ thêm không thành công: " + fiErr.message, "error");
@@ -671,7 +756,11 @@ export default function NewReservationWizard({
             <div className="flex justify-between"><span className="text-muted">Khách</span><b className="text-ink">{guestName} · {guestPhone}{guestEmail.trim() ? ` · ${guestEmail.trim()}` : ""}</b></div>
             <div className="flex justify-between"><span className="text-muted">Phòng</span><b className="text-ink">{cart.map((i) => `${roomTypes.find((x) => x.id === i.roomTypeId)?.name ?? i.roomTypeId}${i.roomNumber ? ` (${i.roomNumber})` : ""}`).join(", ")}</b></div>
             <div className="flex justify-between"><span className="text-muted">Thời gian</span><b className="text-ink">{fmtDate(checkIn)} → {fmtDate(checkOut)} ({nights} đêm)</b></div>
-            <div className="flex justify-between"><span className="text-muted">Tổng tiền</span><b className="text-ink">{money(grandTotal)}</b></div>
+            <div className="flex justify-between"><span className="text-muted">Tiền phòng (chưa thuế)</span><b className="text-ink">{money(cartRoomSum - roomVat8)}</b></div>
+            {roomVat8 > 0 && (<div className="flex justify-between"><span className="text-muted">VAT 8% (tiền phòng)</span><b className="text-ink">{money(roomVat8)}</b></div>)}
+            {addOnsAll > 0 && (<div className="flex justify-between"><span className="text-muted">Dịch vụ thêm (chưa thuế)</span><b className="text-ink">{money(addOnsAll)}</b></div>)}
+            {addOnsAllVat > 0 && (<div className="flex justify-between"><span className="text-muted">VAT 10% (dịch vụ)</span><b className="text-ink">{money(addOnsAllVat)}</b></div>)}
+            <div className="flex justify-between border-t border-line pt-1.5"><span className="text-muted">Tổng tiền</span><b className="text-ink">{money(grandTotal)}</b></div>
             <div className="flex justify-between"><span className="text-muted">Đã thu</span><b className="text-ink">{formatMoney(0, currency)} — thu tại quầy</b></div>
           </div>
           <div className="mt-5 flex flex-wrap justify-center gap-2">
@@ -733,7 +822,12 @@ export default function NewReservationWizard({
             <select
               value={source}
               onChange={(e) => {
-                setSource(e.target.value);
+                const v = e.target.value;
+                setSource(v);
+                // Doi kenh truc tiep thi nguon theo: website -> Website,
+                // frontdesk -> Le tan (kenh OTA giu nguyen nguon dang chon).
+                if (v === "website" && sourceOptions.some((o) => o.code === "website")) setBookSourceCode("website");
+                if (v === "frontdesk" && sourceOptions.some((o) => o.code === "front-desk")) setBookSourceCode("front-desk");
                 setSearched(false);
                 clearCartForNewSearch();
               }}
@@ -742,6 +836,20 @@ export default function NewReservationWizard({
               {CHANNELS.map((c) => (
                 <option key={c.code} value={c.code}>
                   {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="text-sm text-ink">
+            Nguồn đặt phòng
+            <select
+              value={bookSourceCode}
+              onChange={(e) => setBookSourceCode(e.target.value)}
+              className={`${inputCls} mt-1 block w-44`}
+            >
+              {sourceOptions.map((o) => (
+                <option key={o.code} value={o.code}>
+                  {o.name}
                 </option>
               ))}
             </select>
@@ -982,7 +1090,7 @@ export default function NewReservationWizard({
                             {shownBd && !unpriced && shownMin !== null && Number.isFinite(shownMin) && (
                               <div className="mt-1 text-sm">
                                 <b className="text-ink">{money(shownBd.grandTotal)}</b>
-                                <span className="text-muted"> / {nights} đêm · từ {money(shownMin)}/đêm</span>
+                                <span className="text-muted"> / {nights} đêm · từ {money(shownMin)}/đêm · Đã gồm VAT 8%</span>
                                 {rateEdits[o.type.id] && <span className="ml-2 rounded-full bg-warning-soft px-2 py-0.5 text-xs text-warning">Đã sửa giá</span>}
                               </div>
                             )}
@@ -1248,7 +1356,10 @@ export default function NewReservationWizard({
                       className={`${inputCls} mt-1 block w-32`}
                     />
                   </label>
-                  <span className="pb-2 font-semibold text-ink">{money(addonAmount(a))}</span>
+                  <span className="pb-2 text-right">
+                    <span className="block font-semibold text-ink">{money(addonAmount(a))}</span>
+                    {addonVat(a) > 0 && <span className="block text-xs text-muted">+ VAT 10%: {money(addonVat(a))}</span>}
+                  </span>
                   <button
                     onClick={() => setAddOns((prev) => prev.filter((x) => x.id !== a.id))}
                     className="pb-2 text-danger"
@@ -1261,7 +1372,9 @@ export default function NewReservationWizard({
               <button onClick={addAddOn} className="cb-btn-ghost px-4 py-2 text-sm">+ Thêm dịch vụ</button>
               <div className="space-y-1 rounded-xl bg-primary-soft px-4 py-3">
                 <div className="flex justify-between"><span>Tiền phòng + phụ thu ({cart.length} phòng)</span><span className="font-medium">{money(cartRoomSum)}</span></div>
+                <div className="text-xs text-muted">Tiền phòng đã gồm VAT 8% (chỉ tách dòng, tổng không đổi).</div>
                 <div className="flex justify-between"><span>Dịch vụ thêm (áp dụng cho mỗi phòng)</span><span className="font-medium">{money(addOnsAll)}</span></div>
+                {addOnsAllVat > 0 && (<div className="flex justify-between"><span>VAT 10% (dịch vụ)</span><span className="font-medium">{money(addOnsAllVat)}</span></div>)}
                 <div className="flex justify-between border-t border-line pt-2 font-bold"><span>Tổng cộng</span><span>{money(grandTotal)}</span></div>
                 <div className="text-xs text-muted">Chưa thu tiền — thu tại quầy hoặc ở bước Payment (sẽ chèn sau).</div>
               </div>

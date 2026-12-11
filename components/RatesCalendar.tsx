@@ -1,4 +1,5 @@
 "use client";
+// SPLITFIX1 — loader phan trang ORDER BY on dinh + map split fields.
 // RATES19 — components/RatesCalendar.tsx (Lich gia kieu ezCloud)
 // RATEWEB1 — kenh mac dinh la Website (truoc la Agoda/Airbnb con sot tu luc test).
 // Bo nut tab 'Lich phong' khoi thanh tab (chi con 2 tab xem gia); Lich phong van vao duoc tu menu + nut tren thanh tren.
@@ -29,6 +30,7 @@ import {
   type RoomType,
 } from "@/lib/mock-data";
 import { supabase } from "@/lib/supabase";
+import { fetchAllPages } from "@/lib/paged-query";
 import { writeAuditLog } from "@/lib/audit-log";
 import { currentHotelId } from "@/lib/current-hotel";
 import { useParams } from "next/navigation";
@@ -203,19 +205,19 @@ export default function RatesCalendar() {
       const [typesRes, plansRes, pricesRes, roomsRes, resRes, rrRes, blocksRes, invRes, baseRes, hotelRes] = await Promise.all([
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("rate_prices").select("*"),
+        fetchAllPages((from, to) => supabase.from("rate_prices").select("*").order("rate_plan_id").order("date").range(from, to)),
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("reservation_rooms").select("reservation_id, room_number"),
-        supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
+        fetchAllPages((from, to) => supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
       ]);
       if (!hotelRes.error && hotelRes.data?.currency) setCurrency(hotelRes.data.currency as string);
       const loadErr = plansRes.error ?? pricesRes.error ?? roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? baseRes.error;
       if (loadErr) {
-        setDbError(loadErr.message ?? "Không đọc được dữ liệu");
+        setDbError((loadErr as { message?: string }).message ?? "Không đọc được dữ liệu");
         setLoading(false);
         return;
       }
@@ -250,16 +252,7 @@ export default function RatesCalendar() {
         formulaId: row.formula_id ?? undefined,
       }));
       const planIds = new Set(dbPlans.map((p) => p.id));
-      // Supabase tra toi da 1000 dong/lan — lay them cac trang sau
-      let allPriceRows = pricesRes.data ?? [];
-      if (allPriceRows.length >= 1000) {
-        for (let from = 1000; ; from += 1000) {
-          const { data: page } = await supabase
-            .from("rate_prices").select("*").range(from, from + 999);
-          allPriceRows = [...allPriceRows, ...(page ?? [])];
-          if (!page || page.length < 1000) break;
-        }
-      }
+      const allPriceRows = pricesRes.data ?? [];
       // Gia goc theo giai doan (Base Rate): nap vao plan.prices cua goi Website
       // truoc, roi cac dong rate_prices (gia sua tay / override) ghi de len tren.
       // Nhu vay moi cho doc plan.prices[date] deu thay gia hieu luc (ghi de thang gia goc).
@@ -332,6 +325,11 @@ export default function RatesCalendar() {
           adults: r.adults,
           children: r.children,
           totalAmount: r.total_amount,
+          groupId: r.group_id ?? undefined,
+          isLongStay: r.is_long_stay ?? undefined,
+          splitStayId: r.split_stay_id ?? undefined,
+          splitIndex: r.split_index ?? undefined,
+          channexBookingId: r.channex_booking_id ?? undefined,
           paidAmount: r.paid_amount,
           status: r.status,
           createdAt: String(r.booked_at).slice(0, 10),

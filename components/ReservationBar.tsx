@@ -1,6 +1,5 @@
-// CALTIDY9 — components/ReservationBar.tsx (thanh don tren Lich phong)
-// Chi biet VE (mau theo trang thai, ten khach, kenh); keo-tha nam o StaffCalendar, component nay chi bao len bang callback.
-// Doi sang token toi gian 2026-11-21.
+// SPLITFIX1 — components/ReservationBar.tsx (thanh don tren Lich phong)
+// Tra su kien keo de lich biet cot cam thanh; hover/an ro theo quy tac chung.
 
 import type { Reservation, ReservationStatus } from "@/lib/mock-data";
 import { getChannelName } from "@/lib/mock-data";
@@ -48,12 +47,14 @@ type Props = {
   dimmed?: boolean;
   /** true = don thuoc nhom nhieu phong (hien dau + truoc ten khach, kieu Cloudbeds) */
   isGroup?: boolean;
-  onDragStart: () => void;
+  /** true = doan cua ky tach (hien co nho truoc ten, kieu Cloudbeds) */
+  isSplit?: boolean;
+  onDragStart: (e: React.DragEvent<HTMLDivElement>) => void;
   onDragEnd?: () => void;
   onClick: (e: { clientX: number; clientY: number }) => void;
 };
 
-export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, onDragStart, onDragEnd, onClick }: Props) {
+export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, isSplit, onDragStart, onDragEnd, onClick }: Props) {
   const balance = reservation.totalAmount - reservation.paidAmount;
   const showRight = balance > 0 || !!hasNotes || locked;
 
@@ -63,8 +64,8 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
       onDragStart={draggable ? onDragStart : undefined}
       onDragEnd={draggable ? onDragEnd : undefined}
       onClick={onClick}
-      title={`${isGroup ? "+ " : ""}${reservation.guestName} — ${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${balance.toLocaleString("vi-VN")}₫` : ""}${locked ? " · Phòng đã khoá" : ""}${isGroup ? " · Đơn nhóm" : ""}`}
-      className={`absolute bottom-1 top-1 z-10 flex items-center overflow-hidden whitespace-nowrap px-2 text-[11px] leading-tight ${draggable ? "cursor-grab active:cursor-grabbing" : ""} ${dimmed ? "opacity-40" : ""} ${STATUS_STYLES[reservation.status]}`}
+      title={`${isGroup ? "+ " : ""}${reservation.guestName} — ${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${balance.toLocaleString("vi-VN")}₫` : ""}${locked ? " · Phòng đã khoá" : ""}${isGroup ? " · Đơn nhóm" : ""}${isSplit ? " · Tách kỳ" : ""}`}
+      className={`absolute bottom-1 top-1 z-10 flex items-center overflow-hidden whitespace-nowrap px-2 text-[11px] leading-tight ${draggable ? "cursor-grab transition hover:brightness-95 active:cursor-grabbing active:brightness-90" : "transition hover:brightness-95"} ${dimmed ? "opacity-40" : ""} ${STATUS_STYLES[reservation.status]}`}
       style={{
         left: startHalf ? "calc(50% + 2px)" : "4px",
         width: `calc(${span * 100}% - ${startHalf ? 6 : 8}px)`,
@@ -72,8 +73,14 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
         clipPath: "polygon(10px 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 10px 100%, 0 50%)",
       }}
     >
-      <div className="min-w-0 flex-1 truncate font-semibold">
-        {isGroup ? "+ " : ""}{reservation.guestName}
+      <div className="flex min-w-0 flex-1 items-center gap-1 font-semibold">
+        {isSplit && (
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-3 w-3 shrink-0" aria-hidden="true">
+            <path d="M5 21V4" />
+            <path d="M5 4h11l-2.5 3.5L16 11H5" />
+          </svg>
+        )}
+        <span className="truncate">{isGroup ? "+ " : ""}{reservation.guestName}</span>
       </div>
       {showRight && (
         <div className="flex shrink-0 items-center gap-1 pl-1">

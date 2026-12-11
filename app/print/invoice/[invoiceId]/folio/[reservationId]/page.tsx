@@ -1,3 +1,4 @@
+// FIX33 — tong ket: gia chua thue + VAT = tong. Nen SPLITFIX1.
 // ACTIONS1 — trang in folio (mo tu menu ACTIONS, khong khung app).
 // Tien phong hien 1 dong tong (N dem) — chi tiet tung dem xem o tab Folio.
 "use client";
@@ -86,7 +87,7 @@ export default function FolioPrintPage() {
         const planIds = new Set(dbPlans.map((p) => p.id));
         if (planIds.size > 0) {
           for (let from = 0; ; from += 1000) {
-            const { data: page } = await supabase.from("rate_prices").select("rate_plan_id, date, price").in("rate_plan_id", [...planIds]).range(from, from + 999);
+            const { data: page } = await supabase.from("rate_prices").select("rate_plan_id, date, price").in("rate_plan_id", [...planIds]).order("rate_plan_id").order("date").range(from, from + 999);
             for (const row of page ?? []) {
               if (row.price == null) continue;
               const plan = dbPlans.find((p) => p.id === row.rate_plan_id);
@@ -131,6 +132,8 @@ export default function FolioPrintPage() {
   // khong cong vao extras (tien phong da nam trong total_amount roi) —
   // truoc day in folio sau Kiem dem bi doi tong tien phong.
   const extras = live.filter((f) => !f.method && f.kind !== "room").reduce((a, f) => a + f.amount, 0);
+  const roomRev = live.filter((f) => !f.method && f.kind === "room_revenue").reduce((a, f) => a + f.amount, 0);
+  const roomAdjust = live.filter((f) => f.kind === "adjustment" && f.label.startsWith("Điều chỉnh giảm — Tiền phòng")).reduce((a, f) => a + f.amount, 0);
   const refundIssued = -live.filter((f) => f.kind === "refund").reduce((a, f) => a + f.amount, 0);
   // FIN2 — VAT dung ham chung (VAT8 chi tach dong, VAT10 cong vao tong).
   const folioForTax: FolioItem[] = live.map((f) => ({
@@ -141,7 +144,8 @@ export default function FolioPrintPage() {
   }));
   const tax = computeTaxLines({ booking: { taxSnapshot: snap, totalAmount: res.total_amount } as Reservation, items: folioForTax, nightlyPrices: roomNights });
   const totalDue = res.total_amount + extras + tax.vatService + tax.roomExclusive;
-  const balance = totalDue - res.paid_amount - transferred;
+  // FOLIOFIX B5: don da huy / khong den khong con no — giong trang chi tiet.
+  const balance = res.status === "cancelled" || res.status === "no_show" ? 0 : totalDue - res.paid_amount - transferred;
   return (
     <main className="mx-auto max-w-3xl px-6 py-8 text-sm text-ink">
       <style>{`@media print { .no-print { display: none !important; } body { background: #fff; } }`}</style>
@@ -175,7 +179,7 @@ export default function FolioPrintPage() {
             <td className="py-2 pr-2 text-right">{fmt(res.total_amount)}₫</td>
             <td className="py-2 text-right"></td>
           </tr>
-          {items.map((f) => (
+          {items.filter((f) => f.kind !== "room").map((f) => (
             <tr key={f.id} className={`border-b border-line ${f.voided ? "opacity-50" : ""}`}>
               <td className="py-2 pr-2">{fmtDate(f.date)}</td>
               <td className="py-2 pr-2">{f.label}{f.note ? ` — ${f.note}` : ""}{f.voided ? " (Đã huỷ)" : ""}</td>
@@ -186,14 +190,18 @@ export default function FolioPrintPage() {
         </tbody>
       </table>
       <div className="ml-auto mt-4 w-72 space-y-1.5">
-        <div className="flex justify-between"><span className="text-muted">Tổng tiền (Grand Total)</span><span className="font-semibold">{fmt(totalDue)}₫</span></div>
-        {tax.vatInclusive > 0 && (<div className="flex justify-between"><span className="pl-3 text-muted">Trong đó VAT 8% (đã gồm trong giá phòng)</span><span className="font-semibold">{fmt(tax.vatInclusive)}₫</span></div>)}
+        <div className="flex justify-between"><span className="text-muted">Tiền phòng (chưa thuế)</span><span className="font-semibold">{fmt(res.total_amount + roomAdjust + roomRev - tax.vatInclusive)}₫</span></div>
+        {roomAdjust !== 0 && (<div className="flex justify-between"><span className="pl-3 text-muted">Trong đó điều chỉnh giảm tiền phòng</span><span className="font-semibold text-danger">{fmt(roomAdjust)}₫</span></div>)}
+        {roomRev > 0 && (<div className="flex justify-between"><span className="pl-3 text-muted">Trong đó doanh thu phòng thêm (đã gồm VAT)</span><span className="font-semibold">{fmt(roomRev)}₫</span></div>)}
+        {tax.vatInclusive > 0 && (<div className="flex justify-between"><span className="text-muted">VAT 8% (tiền phòng)</span><span className="font-semibold">{fmt(tax.vatInclusive)}₫</span></div>)}
+        {extras - roomRev - roomAdjust !== 0 && (<div className="flex justify-between"><span className="text-muted">Dịch vụ & điều chỉnh (chưa thuế)</span><span className="font-semibold">{fmt(extras - roomRev - roomAdjust)}₫</span></div>)}
         {tax.vatService > 0 && (<div className="flex justify-between"><span className="text-muted">VAT 10% (dịch vụ)</span><span className="font-semibold">{fmt(tax.vatService)}₫</span></div>)}
         {tax.roomExclusive > 0 && (<div className="flex justify-between"><span className="text-muted">Thuế cộng thêm (tiền phòng)</span><span className="font-semibold">{fmt(tax.roomExclusive)}₫</span></div>)}
+        <div className="flex justify-between"><span className="text-muted">Tổng tiền (Grand Total)</span><span className="font-semibold">{fmt(totalDue)}₫</span></div>
         <div className="flex justify-between"><span className="text-muted">Đã thanh toán</span><span className="font-semibold">{fmt(res.paid_amount)}₫</span></div>
         {refundIssued > 0 && (<div className="flex justify-between"><span className="text-muted">Đã hoàn</span><span className="font-semibold text-danger">{fmt(refundIssued)}₫</span></div>)}
         {transferred > 0 && (<div className="flex justify-between"><span className="text-muted">Đã chuyển sang phải thu</span><span className="font-semibold">{fmt(transferred)}₫</span></div>)}
-        <div className="flex justify-between border-t border-line pt-1.5"><span className="font-semibold">Còn nợ (Balance Due)</span><span className="font-bold">{balance > 0 ? `${fmt(balance)}₫` : "Đã thanh toán đủ"}</span></div>
+        <div className="flex justify-between border-t border-line pt-1.5"><span className="font-semibold">Còn nợ (Balance Due)</span><span className="font-bold">{balance > 0 ? `${fmt(balance)}₫` : balance < 0 ? `Thừa ${fmt(-balance)}₫` : "Đã thanh toán đủ"}</span></div>
       </div>
       <p className="mt-8 text-xs text-muted">Folio nội bộ của khách sạn.</p>
     </main>

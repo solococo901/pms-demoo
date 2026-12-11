@@ -1,4 +1,5 @@
 "use client";
+// SPLITFIX1 — loader phan trang + doc split fields.
 // REPORTS6 — app/[hotelId]/reports/page.tsx (Bao cao, gon lai)
 // REPORTS6: sua 2 loi gach do STATUS_LABELS[r.status] (status doc tu DB la chuoi thuong, khong phai kieu ReservationStatus) + sua dau xuong dong CSV (truc day ghi chu "\n" vao file).
 // REPORTS5: them Bao cao quan ly (den/di/huy/khong den/con no), danh sach khach den-di trong ngay (in + CSV), xuat CSV doanh thu theo ngay.
@@ -7,6 +8,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { CHANNELS, getChannelName, type ReservationStatus } from "@/lib/mock-data";
 import { supabase } from "@/lib/supabase";
+import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
 import { useParams } from "next/navigation";
 import { DatePicker, DateRangePicker } from "@/components/DatePicker";
@@ -55,6 +57,8 @@ type DbReservation = {
   total_amount: number;
   paid_amount: number;
   status: string;
+  split_stay_id?: string | null;
+  split_index?: number | null;
 };
 
 export default function ReportsPage() {
@@ -73,12 +77,12 @@ export default function ReportsPage() {
   useEffect(() => {
     (async () => {
       const [res, rr, rooms] = await Promise.all([
-        supabase.from("reservations").select("id, guest_name, guest_phone, channel_code, check_in, check_out, total_amount, paid_amount, status").eq("hotel_id", HOTEL_ID),
-        supabase.from("reservation_rooms").select("reservation_id, room_number"),
+        fetchAllPages((from, to) => supabase.from("reservations").select("id, guest_name, guest_phone, channel_code, check_in, check_out, total_amount, paid_amount, status, split_stay_id, split_index").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
         supabase.from("rooms").select("id").eq("hotel_id", HOTEL_ID),
       ]);
       if (res.error || rr.error || rooms.error) {
-        setError((res.error ?? rr.error ?? rooms.error)?.message ?? "Không đọc được dữ liệu");
+        setError(((res.error ?? rr.error ?? rooms.error) as { message?: string } | null)?.message ?? "Không đọc được dữ liệu");
         return;
       }
       const counts: Record<string, number> = {};

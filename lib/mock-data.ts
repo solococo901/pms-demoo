@@ -1,3 +1,4 @@
+// SPLITFIX1 — FolioItem.transferId (ma cap dong chuyen tien tach ky).
 // ============================================================
 // FILE 4 — lib/mock-data.ts (hotel profile + config expansion)
 // All MOCK DATA of the project lives here.
@@ -446,6 +447,15 @@ export type Reservation = {
   guestCountry?: string; // quoc gia (GUESTINFO1)
   guestAddress?: string; // dia chi (GUESTINFO1)
   guestTaxId?: string; // ma so thue, khach cong ty can xuat hoa don (GUESTINFO1)
+  guestFirstName?: string; // ten (GUEST2 — tach tu guest_name, tu cuoi = ten)
+  guestLastName?: string; // ho (GUEST2)
+  guestMobile?: string; // di dong (GUEST2, khac so dien thoai chinh)
+  guestNationality?: string; // quoc tich (GUEST2)
+  guestStreet?: string; // dia chi: duong (GUEST2)
+  guestApt?: string; // dia chi: can ho/tang (GUEST2)
+  guestState?: string; // dia chi: tinh/thanh (GUEST2)
+  guestCity?: string; // dia chi: thanh pho (GUEST2)
+  guestPhotoUrl?: string; // anh khach (GUEST2 — chi luu duong dan, tai len lam o Vong B)
   channelCode: string;
   paymentCollector: "channel_collect" | "hotel_collect";
   roomNumbers: string[];
@@ -457,7 +467,7 @@ export type Reservation = {
   adults?: number;
   children?: number;
   totalAmount: number;
-  nightlyRates?: Record<string, number>; // gia tung dem sua tay luc tao don ({"2026-12-06": 1390000}) — chi ap cho don nay, khong doi gia goi
+  nightlyRates?: Record<string, number> | null; // gia tung dem sua tay luc tao don ({"2026-12-06": 1390000}) — chi ap cho don nay, khong doi gia goi
   paidAmount: number;
   status: ReservationStatus;
   createdAt: string; // date the booking was made ("Date Booked" column)
@@ -467,11 +477,67 @@ export type Reservation = {
   taxSnapshot?: TaxSnapshot | null; // anh chup thue tien phong luc tao don (FIN2) — don cu null = dung luat du phong VAT8 8%
   groupId?: string; // ma nhom don nhieu phong (loai A) — cac don cung 1 lan dat chung group_id
   isLongStay?: boolean; // don dai han (tab Dai han luc tao) — phong phai trong 1 ngay truoc khi nhan
+  splitStayId?: string | null; // tach ky (SPLIT1): cac doan cua 1 ky o chung split_stay_id (khac group_id)
+  splitIndex?: number | null; // thu tu doan trong ky tach (1, 2, 3...)
   lockedRooms?: string[]; // phong dang khoa (khoa chan keo-tha tren Lich phong)
   transferredAmount?: number; // tien kenh chua tra da chuyen sang so phai thu (AR)
+  writtenOffAmount?: number; // FOLIOFIX2 B3: phan no AR da xoa (khong doi nua) — van tru khoi so no folio nhu da chuyen
   extrasTotal?: number; // tong dich vu them trong folio (de tinh dung so con no khi tra phong)
   channelDue?: number; // phan tien phong kenh con no (sau khi tru tien kenh da tra + da chuyen)
   tags?: string[]; // nhan cua khach (VIP, Khach quen...) — tu ho so khach (guest_profiles)
+};
+
+// ---------- KHACH (GUEST2): tach ho/ten + khach di cung ----------
+// Danh sach quoc gia dung chung (trang Thong tin khach san + tab Khach) —
+// them nuoc thi them 1 cho nay. Trang Thong tin khach san loc trung (FIX29)
+// nen dung o dau cung khong bi "Vietnam" 2 lan.
+export const COUNTRIES = [
+  "Vietnam", "Thailand", "Singapore", "Malaysia", "Indonesia", "Philippines",
+  "Cambodia", "Laos", "Myanmar", "China", "Hong Kong", "Taiwan", "Japan",
+  "South Korea", "India", "Australia", "New Zealand", "United States",
+  "Canada", "United Kingdom", "France", "Germany", "Netherlands",
+  "Switzerland", "United Arab Emirates",
+];
+
+// Tach "Nguyen Van An" -> first "An", last "Nguyen Van" (tu cuoi = ten,
+// quy uoc ten Viet Nam). Ten 1 tu -> first = ca ten, last = "".
+export function splitGuestName(fullName: string): { firstName: string; lastName: string } {
+  const parts = fullName.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { firstName: "", lastName: "" };
+  if (parts.length === 1) return { firstName: parts[0], lastName: "" };
+  return { firstName: parts[parts.length - 1], lastName: parts.slice(0, -1).join(" ") };
+}
+
+// Ten hien thi: ho + ten (guest_name LUON = last + " " + first).
+export const guestDisplayName = (firstName: string, lastName: string): string =>
+  [lastName.trim(), firstName.trim()].filter(Boolean).join(" ");
+
+// Ghi chu cua rieng 1 khach di cung (luu trong reservation_guests.notes).
+export type AdditionalGuestNote = { id: string; body: string; archived: boolean; createdAt: string };
+
+// Khach di cung (bang reservation_guests) — khong phai nguoi dat.
+export type AdditionalGuest = {
+  id: string;
+  reservationId: string;
+  firstName: string;
+  lastName: string;
+  email?: string;
+  phone?: string;
+  mobile?: string;
+  dob?: string;
+  gender?: string;
+  nationality?: string;
+  taxId?: string;
+  street?: string;
+  apt?: string;
+  country?: string;
+  state?: string;
+  city?: string;
+  roomNumber?: string;
+  photoUrl?: string;
+  isBooker: boolean; // luon false voi khach di cung (nguoi dat nam o reservations)
+  notes: AdditionalGuestNote[];
+  createdAt?: string;
 };
 
 export const RESERVATIONS: Reservation[] = [
@@ -1009,8 +1075,10 @@ export type FolioItem = {
   invoiceId?: string | null; // hoa don da xuat dong nay (INVOICE1) — dong da xuat thi khoa, khong huy duoc
   createdAt?: string; // gio tao that (FOLIOTAB1) — cot Ngay gio tao; dong cu de trong
   postedAt?: string; // gio ghi so (NIGHTAUDIT1) — null = cho ghi (pending), co gia tri = posted
+  pendingMoves?: number; // FOLIOFIX2 C7: so lan dong CHO GHI da chuyen folio (Cloudbeds: pending chi chuyen 1 lan; posted khong dem)
   taxAmount?: number; // VAT da luu luc ghi dong (FIN2): dong dich vu = VAT10 cong them; dong tien phong/doanh thu phong = VAT8 tach ra; NULL = dong cu truoc FIN2 -> khong VAT10
   taxCode?: string; // ma thue cua taxAmount (vd VAT8, VAT10)
+  transferId?: string | null; // SPLITFIX1: ma cap dong chuyen tien tach ky (folio_items.transfer_id) — dong ra + dong vao cung 1 ma, khong nhan dien bang so doan trong nhan nua
 };
 
 // ---------- Thue / phi (FIN2, kieu Cloudbeds) ----------
@@ -1132,6 +1200,8 @@ export type Invoice = {
   lines: InvoiceLine[];
   voidedInvoiceId?: string | null; // phieu dieu chinh nay huy hoa don nao
   createdAt: string;
+  guestName?: string; // anh chup ten khach luc tao hoa don (GUEST2 — hoa don da tao giu nguyen)
+  guestTaxId?: string; // anh chup ma so thue luc tao hoa don (GUEST2)
 };
 
 // ---------- HOA DON (FIN3): cai dat tab Invoices and documents ----------

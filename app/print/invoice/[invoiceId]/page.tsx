@@ -1,4 +1,4 @@
-// INVOICE1 — trang in hoa don (mo tu tab Folio, khong khung app).
+// FIX33 — trang in hoa don: tong hop VAT theo chua thue + VAT = tong.
 // In bang lenh in cua trinh duyet (Ctrl+P / nut In) roi chon "Save as PDF".
 "use client";
 import { useEffect, useState } from "react";
@@ -21,7 +21,7 @@ const localDateOf = (iso: string) => {
 };
 
 type HotelInfo = { name: string; address: string; phone: string; email: string };
-type ResInfo = { guest_name: string; check_in: string; check_out: string; channel_code?: string | null };
+type ResInfo = { guest_name: string; guest_tax_id?: string | null; check_in: string; check_out: string; channel_code?: string | null };
 
 export default function InvoicePrintPage() {
   const params = useParams();
@@ -41,11 +41,11 @@ export default function InvoicePrintPage() {
       const { data, error } = await supabase.from("invoices").select("*").eq("id", invoiceId).single();
       if (error || !data) { setError("Không tìm thấy hoá đơn."); return; }
       const row = data;
-      const invoice: Invoice = { id: row.id, reservationId: row.reservation_id, number: row.number, kind: row.kind ?? "invoice", status: row.status ?? "open", totalAmount: Number(row.total_amount ?? 0), paidAmount: Number(row.paid_amount ?? 0), lines: (row.lines ?? []) as Invoice["lines"], voidedInvoiceId: row.voided_invoice_id ?? undefined, createdAt: row.created_at ?? "" };
+      const invoice: Invoice = { id: row.id, reservationId: row.reservation_id, number: row.number, kind: row.kind ?? "invoice", status: row.status ?? "open", totalAmount: Number(row.total_amount ?? 0), paidAmount: Number(row.paid_amount ?? 0), lines: (row.lines ?? []) as Invoice["lines"], voidedInvoiceId: row.voided_invoice_id ?? undefined, createdAt: row.created_at ?? "", guestName: row.guest_name ?? undefined, guestTaxId: row.guest_tax_id ?? undefined };
       setInv(invoice);
       const [h, r, rr, f] = await Promise.all([
         supabase.from("hotels").select("name, address, profile").eq("id", row.hotel_id).single(),
-        supabase.from("reservations").select("guest_name, check_in, check_out, channel_code").eq("id", row.reservation_id).single(),
+        supabase.from("reservations").select("guest_name, guest_tax_id, check_in, check_out, channel_code").eq("id", row.reservation_id).single(),
         supabase.from("reservation_rooms").select("room_number").eq("reservation_id", row.reservation_id),
         // FIN3: cai dat hoa don.
         supabase.from("finance_settings").select("invoice_settings").eq("hotel_id", row.hotel_id).maybeSingle(),
@@ -76,6 +76,10 @@ export default function InvoicePrintPage() {
   // FIN3: tat "Show tax/fee specifics" thi an dong VAT trong bang ke —
   // bang "Tong hop VAT" phia duoi van giu (so lieu day du, tong tien khong doi).
   const lines = invSet.showTaxSpecifics ? inv.lines : inv.lines.filter((l) => l.type !== "VAT 8%" && l.type !== "VAT 10%");
+  // GUEST2 — ten + ma so thue lay tu anh chup luc tao hoa don; hoa don cu
+  // (chua co anh chup) thi ve ten/mst hien tai cua don.
+  const displayGuestName = inv.guestName ?? res?.guest_name ?? "—";
+  const displayGuestTaxId = inv.guestTaxId ?? res?.guest_tax_id ?? "";
   return (
     <main className="mx-auto max-w-3xl px-6 py-8 text-sm text-ink">
       <style>{`@media print { .no-print { display: none !important; } body { background: #fff; } }`}</style>
@@ -103,7 +107,7 @@ export default function InvoicePrintPage() {
         <span className="rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold">{inv.status === "paid" ? "Đã thanh toán" : inv.status === "voided" ? "Đã huỷ" : "Chưa thanh toán"}</span>
       </div>
       <div className="mt-4 grid grid-cols-2 gap-4 rounded-xl border border-line p-4">
-        <div><div className="text-xs text-muted">Khách</div><div className="font-semibold">{res?.guest_name ?? "—"}</div></div>
+        <div><div className="text-xs text-muted">Khách</div><div className="font-semibold">{displayGuestName}</div>{displayGuestTaxId !== "" && <div className="mt-0.5 text-xs text-muted">MST: {displayGuestTaxId}</div>}</div>
         <div><div className="text-xs text-muted">Đơn</div><div className="font-semibold">{inv.reservationId}{rooms.length > 0 ? ` · Phòng ${rooms.join(", ")}` : ""}</div></div>
         <div><div className="text-xs text-muted">Nhận phòng</div><div>{res?.check_in ? fmtDate(res.check_in) : "—"}</div></div>
         <div><div className="text-xs text-muted">Trả phòng</div><div>{res?.check_out ? fmtDate(res.check_out) : "—"}</div></div>
@@ -130,8 +134,10 @@ export default function InvoicePrintPage() {
       {(vat8Total > 0 || vat10Total !== 0) && (
         <div className="ml-auto mt-4 w-72 space-y-1.5 rounded-xl border border-line p-3">
           <div className="font-semibold">Tổng hợp VAT</div>
-          <div className="flex justify-between"><span className="text-muted">VAT 8% (đã gồm trong giá phòng)</span><span className="font-semibold">{fmt(vat8Total)}₫</span></div>
-          <div className="flex justify-between"><span className="text-muted">VAT 10% (dịch vụ)</span><span className="font-semibold">{fmt(vat10Total)}₫</span></div>
+          <div className="flex justify-between"><span className="text-muted">Tiền chưa thuế</span><span className="font-semibold">{fmt(inv.totalAmount - vat8Total - vat10Total)}₫</span></div>
+          {vat8Total > 0 && (<div className="flex justify-between"><span className="text-muted">VAT 8% (tiền phòng)</span><span className="font-semibold">{fmt(vat8Total)}₫</span></div>)}
+          {vat10Total !== 0 && (<div className="flex justify-between"><span className="text-muted">VAT 10% (dịch vụ)</span><span className="font-semibold">{fmt(vat10Total)}₫</span></div>)}
+          <div className="flex justify-between border-t border-line pt-1.5"><span className="font-semibold">Tổng tiền</span><span className="font-bold">{fmt(inv.totalAmount)}₫</span></div>
         </div>
       )}
       {/* FIN3: footer hoa don (admin soan o tab Invoices and documents). */}

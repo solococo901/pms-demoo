@@ -1,15 +1,9 @@
-// ============================================================
-// API ROUTE — app/api/night-audit/run/route.ts (NIGHTAUDIT1)
-// Chay Kiem dem (Night Audit, kieu Cloudbeds): chot 1 ngay lam
-// viec — ghi tien phong dem do cho don dang o thanh dong folio
-// luu that, danh dau posted cac giao dich den ngay chot, roi
-// sang ngay lam viec tiep theo. Chi chay 1 lan/ngay, chay lai
-// khong ghi trung (kiem tra dong room da co + id xac dinh).
-// Quyen: chay tay chi admin; tu dong (auto) chi can dang nhap
-// dung tai khoan cua khach san + sau 2h sang (gio khach san).
-// Ghi bang khoa service_role (mau USERS3: .env.local truoc,
-// bang admin_secrets sau) vi route phai ghi nhieu bang 1 luc.
-// ============================================================
+// SPLITFIX1 — rate_prices ORDER BY on dinh khi phan trang.
+// SPLIT1 — app/api/night-audit/run/route.ts (Kiem dem)
+// Chot ngay lam viec: ghi tien phong dem do cho don dang o (tung doan
+// tach ky ghi rieng; doan sau chua chuyen phong ma doan truoc dang o
+// thi van ghi), danh dau posted, sang ngay tiep theo. Chay 1 lan/ngay.
+// Quyen + khoa service_role: xem getCaller / getService ben duoi.
 
 import { NextResponse } from "next/server";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
@@ -219,7 +213,42 @@ export async function POST(req: Request) {
     .gt("check_out", current);
   if (staysErr)
     return NextResponse.json({ ok: false, error: staysErr.message }, { status: 500 });
-  const stayList = stays ?? [];
+  let stayList = stays ?? [];
+  // SPLIT1: le tan quen bam Chuyen phong thi doan sau van "confirmed"
+  // trong khi khach dang o that (doan truoc in_house) — van ghi tien
+  // phong dem nay cho doan sau, khong de mat doanh thu. Truy van rieng
+  // + bo qua loi: chua chay SQL SPLIT1 thi kiem dem van chay nhu cu
+  // (khong them cot split vao truy van chinh o tren).
+  let splitSegmentsIncluded = 0;
+  const { data: splitSegs } = await svc
+    .from("reservations")
+    .select("id, guest_name, check_in, check_out, adults, children, total_amount, rate_plan_id, channex_booking_id, nightly_rates, tax_snapshot, split_stay_id, split_index")
+    .eq("hotel_id", hotelId)
+    .eq("status", "confirmed")
+    .lte("check_in", current)
+    .gt("check_out", current)
+    .not("split_stay_id", "is", null)
+    .gt("split_index", 1);
+  if (splitSegs && splitSegs.length > 0) {
+    const candidateStayIds = [
+      ...new Set(splitSegs.map((r) => r.split_stay_id as string).filter(Boolean)),
+    ];
+    const { data: inHouseSegs } = await svc
+      .from("reservations")
+      .select("id, split_stay_id")
+      .eq("hotel_id", hotelId)
+      .eq("status", "in_house")
+      .in("split_stay_id", candidateStayIds);
+    const activeStayIds = new Set(
+      (inHouseSegs ?? []).map((r) => r.split_stay_id as string),
+    );
+    const knownIds = new Set(stayList.map((r) => r.id as string));
+    const included = splitSegs.filter(
+      (r) => activeStayIds.has(r.split_stay_id as string) && !knownIds.has(r.id as string),
+    );
+    splitSegmentsIncluded = included.length;
+    stayList = [...stayList, ...included];
+  }
   const stayIds = stayList.map((r) => r.id as string);
 
   // So phong moi don (de ghi nhan "2 phong" vao dong tien phong).
@@ -298,6 +327,7 @@ export async function POST(req: Request) {
           .from("rate_prices")
           .select("rate_plan_id, date, price")
           .in("rate_plan_id", [...planIds])
+          .order("rate_plan_id").order("date")
           .range(from, from + 999);
         if (priceErr)
           return NextResponse.json({ ok: false, error: priceErr.message }, { status: 500 });
@@ -460,7 +490,7 @@ export async function POST(req: Request) {
     entity_type: "hotel",
     entity_id: hotelId,
     summary: `Kiểm đêm ${fmtDate(current)}: ghi tiền phòng ${inserted} đơn, ${fmt(roomTotal)}₫${auto ? " (tự động 2 giờ sáng)" : ""}${advanced ? "" : " — ngày làm việc đã được chốt trước đó"}`,
-    details: { businessDate: current, roomsPosted: inserted, roomTotal, auto },
+    details: { businessDate: current, roomsPosted: inserted, roomTotal, auto, splitSegmentsIncluded },
   });
 
   return NextResponse.json({
@@ -471,6 +501,7 @@ export async function POST(req: Request) {
     roomsPosted: inserted,
     alreadyPosted: postedSet.size,
     roomTotal,
+    splitSegmentsIncluded,
     advanced,
   });
 }

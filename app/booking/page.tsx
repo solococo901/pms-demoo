@@ -1,4 +1,5 @@
 "use client";
+// SPLITFIX1 — loader phan trang ORDER BY on dinh (ca kiem tra lai luc xac nhan).
 // ============================================================
 // FILE 12 — app/booking/page.tsx (Cloudbeds style)
 // The GUEST-facing Booking Engine page (what a guest sees on
@@ -37,10 +38,11 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { DEFAULT_PAYMENT_METHODS, extraFeesPerNight, resolvePlanPrice, type BaseRatePeriod, type InventoryBlock, type PaymentMethod, type RatePlan, type Reservation, type Room, type RoomBlock, type RoomHold, type RoomType } from "@/lib/mock-data";
+import { DEFAULT_PAYMENT_METHODS, DEFAULT_TAXES, extraFeesPerNight, resolvePlanPrice, splitGuestName, type BaseRatePeriod, type InventoryBlock, type PaymentMethod, type RatePlan, type Reservation, type Room, type RoomBlock, type RoomHold, type RoomType, type SourceTaxAssignment, type TaxFee } from "@/lib/mock-data";
 import { formatMoney } from "@/lib/money";
-import { arrivalError, departureError, isHoldLive, roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
+import { arrivalError, buildRoomTaxSnapshot, defaultRoomTaxSnapshot, departureError, isHoldLive, loadTaxTables, roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
 import { supabase } from "@/lib/supabase";
+import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
 import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
@@ -91,6 +93,11 @@ export default function BookingPage() {
   // Trang thai mac dinh cho don moi: doc tu profile.defaultDirectStatus cua KS.
   const [defaultStatus, setDefaultStatus] = useState<"confirmed" | "pending">("confirmed");
   const [coverPhoto, setCoverPhoto] = useState<{ url: string; caption?: string } | null>(null);
+  // FIN2 — thue + id nguon Website (de chup snapshot luc tao don).
+  const [taxes, setTaxes] = useState<TaxFee[]>(DEFAULT_TAXES);
+  const [sourceAssigns, setSourceAssigns] = useState<SourceTaxAssignment[]>([]);
+  const [taxTablesLoaded, setTaxTablesLoaded] = useState(false);
+  const [websiteSourceId, setWebsiteSourceId] = useState<string | null>(null);
 
   const nights = Math.max(0, Math.round((toTime(checkOut) - toTime(checkIn)) / DAY_MS));
   // ---------- data from Supabase (starts empty, replaced on load) ----------
@@ -122,26 +129,41 @@ export default function BookingPage() {
     setCheckOut(addDays(s, 2));
   }, []);
 
+  // FIN2 — bang thue + id nguon Website (ma that "website" theo seed PROP4).
+  useEffect(() => {
+    if (!HOTEL_ID) return;
+    (async () => {
+      const t = await loadTaxTables(HOTEL_ID);
+      setTaxes(t.taxes);
+      setSourceAssigns(t.sourceAssignments);
+      setTaxTablesLoaded(t.loaded);
+      try {
+        const { data } = await supabase.from("reservation_sources").select("id, code").eq("hotel_id", HOTEL_ID).eq("code", "website").maybeSingle();
+        if (data?.id) setWebsiteSourceId(data.id as string);
+      } catch { /* bo qua — snapshot dung ban chup mac dinh */ }
+    })();
+  }, [HOTEL_ID]);
+
   useEffect(() => {
     if (!HOTEL_ID) return;
     (async () => {
       const [roomsRes, resRes, rrRes, blocksRes, invRes, plansRes, typesRes, hotelRes, baseRes, holdsRes, pmRes, finRes] = await Promise.all([
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("reservation_rooms").select("reservation_id, room_number"),
-        supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
+        fetchAllPages((from, to) => supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("hotels").select("name, profile, currency").eq("id", HOTEL_ID).maybeSingle(),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
-        supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
+        fetchAllPages((from, to) => supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         // FIN1 — phuong thuc hien cho khach + thong tin tai khoan (chua chay SQL thi dung bo mac dinh / cau chung).
         supabase.from("payment_methods").select("code, name, kind, active, display_pms, display_booking, is_default, sort_order").eq("hotel_id", HOTEL_ID).order("sort_order"),
         supabase.from("finance_settings").select("bank_details, accept_credit_cards").eq("hotel_id", HOTEL_ID).maybeSingle(),
       ]);
       const err = roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? plansRes.error ?? typesRes.error ?? hotelRes.error ?? baseRes.error;
-      if (err) return setDbError(err.message);
+      if (err) return setDbError((err as { message: string }).message);
       setRoomsDb(
         (roomsRes.data ?? []).map((r) => ({ number: r.number, roomTypeId: r.room_type_id, housekeepingStatus: r.housekeeping_status }))
       );
@@ -167,6 +189,11 @@ export default function BookingPage() {
           adults: r.adults,
           children: r.children,
           totalAmount: r.total_amount,
+          groupId: r.group_id ?? undefined,
+          isLongStay: r.is_long_stay ?? undefined,
+          splitStayId: r.split_stay_id ?? undefined,
+          splitIndex: r.split_index ?? undefined,
+          channexBookingId: r.channex_booking_id ?? undefined,
           paidAmount: r.paid_amount,
           status: r.status,
           createdAt: String(r.booked_at).slice(0, 10),
@@ -227,19 +254,16 @@ export default function BookingPage() {
       setBasePeriodsDb(basePeriods);
       // Gia theo ngay: chi lay cua cac goi cua khach san nay, lay
       // theo trang (Supabase tra toi da 1000 dong/lan).
-      let priceRows: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[] = [];
-      if (planIds.size > 0) {
-        for (let from = 0; ; from += 1000) {
-          const { data: page, error: priceErr } = await supabase
+      const priceRes = planIds.size > 0
+        ? await fetchAllPages((from, to) => supabase
             .from("rate_prices")
             .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
             .in("rate_plan_id", [...planIds])
-            .range(from, from + 999);
-          if (priceErr) return setDbError(priceErr.message);
-          priceRows = [...priceRows, ...(page ?? [])];
-          if (!page || page.length < 1000) break;
-        }
-      }
+            .order("rate_plan_id").order("date")
+            .range(from, to))
+        : { data: [], error: null };
+      if (priceRes.error) return setDbError((priceRes.error as { message: string }).message);
+      const priceRows = (priceRes.data ?? []) as { rate_plan_id: string; date: string; price: number | null; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[];
       for (const row of priceRows) {
         const plan = dbPlans.find((p) => p.id === row.rate_plan_id);
         if (plan && !plan.derivedFromId && row.price != null) plan.prices[row.date] = Number(row.price);
@@ -348,17 +372,17 @@ export default function BookingPage() {
     // dat phong cuoi cung 1 luc (Cloudbeds kiem tra lai o buoc cuoi):
     // ton phong + chan phong + gia cua goi trong khoang ngay o.
     const [resRes, rrRes, blocksRes, invRes, baseRes, holdsRes] = await Promise.all([
-      supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID),
-      supabase.from("reservation_rooms").select("reservation_id, room_number"),
-      supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID),
-      supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID),
+      fetchAllPages((from, to) => supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+      fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
+      fetchAllPages((from, to) => supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+      fetchAllPages((from, to) => supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
       supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
-      supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID),
+      fetchAllPages((from, to) => supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
     ]);
     const freshErr = resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? baseRes.error;
     if (freshErr) {
       setSaving(false);
-      return setError("Không kiểm tra lại được tình trạng phòng: " + freshErr.message);
+      return setError("Không kiểm tra lại được tình trạng phòng: " + (freshErr as { message: string }).message);
     }
     const roomsMap = new Map<string, string[]>();
     for (const row of rrRes.data ?? []) {
@@ -381,6 +405,11 @@ export default function BookingPage() {
       adults: r.adults,
       children: r.children,
       totalAmount: r.total_amount,
+      groupId: r.group_id ?? undefined,
+      isLongStay: r.is_long_stay ?? undefined,
+      splitStayId: r.split_stay_id ?? undefined,
+      splitIndex: r.split_index ?? undefined,
+      channexBookingId: r.channex_booking_id ?? undefined,
       paidAmount: r.paid_amount,
       status: r.status,
       createdAt: String(r.booked_at).slice(0, 10),
@@ -405,7 +434,8 @@ export default function BookingPage() {
       .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
       .in("rate_plan_id", priceIds)
       .gte("date", checkIn)
-      .lt("date", checkOut);
+      .lt("date", checkOut)
+      .order("rate_plan_id").order("date");
     if (priceErr) {
       setSaving(false);
       return setError("Không kiểm tra lại được giá phòng: " + priceErr.message);
@@ -479,9 +509,13 @@ export default function BookingPage() {
       hotel_id: HOTEL_ID,
       account_id: ACCOUNT_ID,
       guest_name: guestName.trim(),
+      guest_first_name: splitGuestName(guestName.trim()).firstName,
+      guest_last_name: splitGuestName(guestName.trim()).lastName,
       guest_phone: guestPhone.trim(),
       guest_email: guestEmail.trim() || null,
       channel_code: "website",
+      source_id: websiteSourceId,
+      tax_snapshot: taxTablesLoaded ? buildRoomTaxSnapshot(taxes, sourceAssigns, websiteSourceId) : defaultRoomTaxSnapshot(),
       payment_collector: "hotel_collect",
       room_type_id: plan.roomTypeId,
       rate_plan_id: plan.id,
@@ -629,7 +663,7 @@ export default function BookingPage() {
                         <div className="flex items-center gap-3">
                           <div className="text-right">
                             <div className="font-bold text-[var(--cb-text)]">{unpriced.length > 0 ? "—" : `${formatMoney(sum, currency)}`}</div>
-                            <div className="text-xs text-[var(--cb-muted)]">{nights} đêm{pFees.total > 0 ? ` · đã gồm phụ thu +${pFees.extraAdults} khách` : ""}</div>
+                            <div className="text-xs text-[var(--cb-muted)]">{nights} đêm{pFees.total > 0 ? ` · đã gồm phụ thu +${pFees.extraAdults} khách` : ""} · Đã gồm VAT 8%</div>
                           </div>
                           <button
                             disabled={disabled}
@@ -702,7 +736,7 @@ export default function BookingPage() {
                 <div className="flex justify-between"><span>Phụ thu thêm {fees.extraAdults} khách × {nights} đêm</span><span>{formatMoney(feesTotal, currency)}</span></div>
               )}
               <div className="flex justify-between border-t border-[var(--cb-bg)] pt-2 text-base font-bold"><span>Tổng</span><span>{formatMoney(grandTotal, currency)}</span></div>
-              <div className="text-xs text-[var(--cb-muted)]">Trả tại khách sạn · {plan.cancellationPolicy === "flexible" ? "Huỷ miễn phí trước ngày đến" : "Không hoàn tiền"}</div>
+              <div className="text-xs text-[var(--cb-muted)]">Đã gồm VAT 8% · Trả tại khách sạn · {plan.cancellationPolicy === "flexible" ? "Huỷ miễn phí trước ngày đến" : "Không hoàn tiền"}</div>
             </div>
           </div>
         </div>
@@ -720,6 +754,7 @@ export default function BookingPage() {
             <div className="flex justify-between"><span className="text-[var(--cb-muted)]">Phòng</span><b className="text-[var(--cb-text)]">{planType?.name} — {plan.name.replace("WEB - ", "")}</b></div>
             <div className="flex justify-between"><span className="text-[var(--cb-muted)]">Thời gian</span><b className="text-[var(--cb-text)]">{fmtDate(checkIn)} → {fmtDate(checkOut)} ({nights} đêm)</b></div>
             <div className="flex justify-between"><span className="text-[var(--cb-muted)]">Tổng tiền</span><b className="text-[var(--cb-text)]">{formatMoney(grandTotal, currency)}</b></div>
+            <div className="text-xs text-[var(--cb-muted)]">Giá phòng đã gồm VAT 8%.</div>
             <div className="flex justify-between"><span className="text-[var(--cb-muted)]">Thanh toán</span><b className="text-[var(--cb-text)]">Tại khách sạn (chưa thu tiền)</b></div>
           </div>
           <p className="mx-auto mt-4 max-w-md text-xs text-[var(--cb-muted)]">

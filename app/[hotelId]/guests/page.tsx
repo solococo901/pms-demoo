@@ -1,4 +1,5 @@
 "use client";
+// SPLITFIX1 — loader phan trang + doc split fields.
 // GUESTS1 — app/[hotelId]/guests/page.tsx (Khach hang)
 // Danh sach khach gom tu cac don dat phong (khong co bang khach rieng):
 // cung ten + so dien thoai tinh la 1 khach. Tim theo ten/sdt; bam 1 khach
@@ -8,6 +9,7 @@ import { Fragment, Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
 import { getChannelName, guestKey } from "@/lib/mock-data";
 import { STATUS_LABELS } from "@/components/ReservationBar";
@@ -28,6 +30,7 @@ type DbBooking = {
   id: string;
   guest_name: string;
   guest_phone: string;
+  guest_email?: string;
   channel_code: string;
   check_in: string;
   check_out: string;
@@ -35,12 +38,15 @@ type DbBooking = {
   paid_amount: number;
   status: string;
   room_type_id: string;
+  split_stay_id?: string | null;
+  split_index?: number | null;
 };
 
 type Guest = {
   key: string;
   name: string;
   phone: string;
+  email: string;
   stays: number;
   nights: number;
   spent: number;
@@ -73,13 +79,13 @@ function GuestsPageInner() {
   useEffect(() => {
     (async () => {
       const [res, types, gp, gn] = await Promise.all([
-        supabase.from("reservations").select("id, guest_name, guest_phone, channel_code, check_in, check_out, total_amount, paid_amount, status, room_type_id").eq("hotel_id", HOTEL_ID).order("check_in", { ascending: false }),
+        fetchAllPages((from, to) => supabase.from("reservations").select("id, guest_name, guest_phone, guest_email, channel_code, check_in, check_out, total_amount, paid_amount, status, room_type_id, split_stay_id, split_index").eq("hotel_id", HOTEL_ID).order("check_in", { ascending: false }).order("id").range(from, to)),
         supabase.from("room_types").select("id, name").eq("hotel_id", HOTEL_ID),
-        supabase.from("guest_profiles").select("id, key, tags").eq("hotel_id", HOTEL_ID),
-        supabase.from("guest_notes").select("id, guest_profile_id, note, archived, created_at").eq("hotel_id", HOTEL_ID).order("created_at", { ascending: false }),
+        fetchAllPages((from, to) => supabase.from("guest_profiles").select("id, key, tags").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("guest_notes").select("id, guest_profile_id, note, archived, created_at").eq("hotel_id", HOTEL_ID).order("created_at", { ascending: false }).order("id").range(from, to)),
       ]);
       if (res.error || types.error) {
-        setError((res.error ?? types.error)?.message ?? "Không đọc được dữ liệu");
+        setError(((res.error ?? types.error) as { message?: string } | null)?.message ?? "Không đọc được dữ liệu");
         return;
       }
       setBookings((res.data ?? []) as DbBooking[]);
@@ -110,10 +116,11 @@ function GuestsPageInner() {
       const key = `${name.toLowerCase()}|${normPhone(b.guest_phone)}`;
       let g = map.get(key);
       if (!g) {
-        g = { key, name, phone: b.guest_phone ?? "", stays: 0, nights: 0, spent: 0, lastCheckOut: "", lastChannel: "", bookings: [] };
+        g = { key, name, phone: b.guest_phone ?? "", email: b.guest_email ?? "", stays: 0, nights: 0, spent: 0, lastCheckOut: "", lastChannel: "", bookings: [] };
         map.set(key, g);
       }
       g.bookings.push(b);
+      if (!g.email && b.guest_email) g.email = b.guest_email;
       if (b.status === "cancelled" || b.status === "no_show") continue;
       g.stays += 1;
       g.nights += nightsOf(b.check_in, b.check_out);
@@ -142,6 +149,7 @@ function GuestsPageInner() {
     if (!q) return true;
     if (g.name.toLowerCase().includes(q)) return true;
     if (qDigits && normPhone(g.phone).includes(qDigits)) return true;
+    if (g.email && g.email.toLowerCase().includes(q)) return true;
     if ((tagsMap[g.key] ?? []).some((t) => t.toLowerCase().includes(q))) return true;
     return false;
   });
@@ -251,6 +259,7 @@ function GuestsPageInner() {
                   <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Khách</th>
                   <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Nhãn</th>
                   <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Số điện thoại</th>
+                  <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Email</th>
                   <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Số lần ở</th>
                   <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Tổng đêm</th>
                   <th className="px-3 py-3 text-left text-xs font-semibold text-muted">Tổng tiền</th>
@@ -281,6 +290,7 @@ function GuestsPageInner() {
                         </span>
                       </td>
                       <td className="px-3 py-3">{g.phone || "—"}</td>
+                      <td className="px-3 py-3">{g.email || "—"}</td>
                       <td className="px-3 py-3">{g.stays}</td>
                       <td className="px-3 py-3">{g.nights}</td>
                       <td className="px-3 py-3 font-semibold">{fmt(g.spent)}₫</td>
