@@ -1,7 +1,6 @@
 "use client";
-// FIX34 — app/[hotelId]/reservations/[id]/page.tsx (Chi tiet don)
-// Bam Gia han o doan chua phai doan cuoi: bao ngay, khong mo bang gia han.
-// Nen FIX33 + SPLITFIX1 + FIX32 giu nguyen.
+// EDITRES1 — app/[hotelId]/reservations/[id]/page.tsx (Chi tiet don)
+// Edit Reservation dung chung, bo form sua gop thong tin khach. Nen FIX34.
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
@@ -51,6 +50,7 @@ import ConfirmDialog from "@/components/ConfirmDialog";
 import { useToast } from "@/components/Toast";
 import { DatePicker } from "@/components/DatePicker";
 import { GuestTagChips } from "@/components/GuestTagChips";
+import EditReservation, { type EditReservationDraft } from "@/components/EditReservation";
 import { IconLock, IconLockOpen } from "@/components/icons";
 import {
   blockingReservations,
@@ -322,15 +322,6 @@ export default function ReservationDetailPage() {
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
   }, [statusMenuOpen]);
-  const [editError, setEditError] = useState("");
-  const [eName, setEName] = useState("");
-  const [ePhone, setEPhone] = useState("");
-  const [eEmail, setEEmail] = useState("");
-  const [eDob, setEDob] = useState("");
-  const [eGender, setEGender] = useState("");
-  const [eCountry, setECountry] = useState("");
-  const [eAddress, setEAddress] = useState("");
-  const [eTaxId, setETaxId] = useState("");
   const [guestNotes, setGuestNotes] = useState<GuestNote[]>([]);
   const [guestNotesLoaded, setGuestNotesLoaded] = useState(false);
   const [guestDraft, setGuestDraft] = useState("");
@@ -346,13 +337,6 @@ export default function ReservationDetailPage() {
   const [guestSaving, setGuestSaving] = useState(false);
   const [guestError, setGuestError] = useState("");
   const [guestNoteDrafts, setGuestNoteDrafts] = useState<Record<string, string>>({});
-  const [eCheckIn, setECheckIn] = useState("");
-  const [eCheckOut, setECheckOut] = useState("");
-  const [eType, setEType] = useState("");
-  const [ePlan, setEPlan] = useState("");
-  const [eAdults, setEAdults] = useState(2);
-  const [eChildren, setEChildren] = useState(0);
-  const [eNote, setENote] = useState("");
   const [extending, setExtending] = useState(false);
   const [extCheckOut, setExtCheckOut] = useState("");
   const [extError, setExtError] = useState("");
@@ -830,6 +814,7 @@ export default function ReservationDetailPage() {
       if (src.splitStayId !== undefined) db.split_stay_id = src.splitStayId ?? null;
       if (src.splitIndex !== undefined) db.split_index = src.splitIndex ?? null;
       if (src.note !== undefined) db.note = src.note ?? null;
+      if (src.taxSnapshot !== undefined) db.tax_snapshot = src.taxSnapshot ?? null;
       return db;
     };
     let query = supabase.from("reservations").update(toDb(patch)).eq("id", id);
@@ -2242,128 +2227,78 @@ export default function ReservationDetailPage() {
 
   function openEdit() {
     if (!detail) return;
-    setEName(detail.guestName);
-    setEPhone(detail.guestPhone);
-    setEEmail(detail.guestEmail ?? "");
-    setEDob(detail.guestDob ?? "");
-    setEGender(detail.guestGender ?? "");
-    setECountry(detail.guestCountry ?? "");
-    setEAddress(detail.guestAddress ?? "");
-    setETaxId(detail.guestTaxId ?? "");
-    setECheckIn(detail.checkIn);
-    setECheckOut(detail.checkOut);
-    setEType(detail.roomTypeId);
-    setEPlan(detail.ratePlanId);
-    setEAdults(detail.adults ?? detail.guests);
-    setEChildren(detail.children ?? 0);
-    setENote(detail.note ?? "");
-    setEditError("");
     setEditing(true);
     setTab("stay");
   }
 
-  const editType = catalog.roomTypes.find((t) => t.id === eType);
-  const editPlans = catalog.ratePlans.filter((p) => p.channelCode === detail?.channelCode && p.roomTypeId === eType);
-  // Don tung nang hang giu goi cu: goi hien tai co the khong thuoc loai
-  // phong moi — van giu trong danh sach de khong mat gia cu khi sua.
-  if (detail && !editPlans.some((p) => p.id === detail.ratePlanId)) {
-    const cur = catalog.ratePlans.find((p) => p.id === detail.ratePlanId);
-    if (cur) editPlans.push(cur);
-  }
-  const editPlan = editPlans.find((p) => p.id === ePlan) ?? editPlans[0];
-  const editNights = Math.max(0, Math.round((toTime(eCheckOut) - toTime(eCheckIn)) / DAY_MS));
-  const editBreakdown =
-    editPlan && editNights > 0
-      ? applyNightlyRates(priceBreakdown(editPlan, catalog.ratePlans, eCheckIn, eCheckOut, eAdults, eChildren, priceOverrides, baseRatePeriods), detail?.nightlyRates)
-      : null;
-  const editTotal = editBreakdown ? editBreakdown.grandTotal : 0;
-
-  async function saveEdit() {
-    if (!detail) return;
-    if (!eName.trim()) return setEditError("Chưa nhập tên khách.");
-    if (eEmail.trim() && !eEmail.includes("@")) return setEditError("Email chưa đúng định dạng — cần có @.");
+  async function saveEdit(draft: EditReservationDraft): Promise<string | null> {
+    if (!detail) return "Chưa tải được đơn.";
     const editable = canEdit(detail);
-    if (!editable.ok) return setEditError(editable.error ?? "Không sửa được đơn này.");
-    const segBlock = segEditBlock(detail, eCheckIn, eCheckOut);
-    if (segBlock) return setEditError(segBlock);
-    const plan = catalog.ratePlans.find((p) => p.id === ePlan);
+    if (!editable.ok) return editable.error ?? "Không sửa được đơn này.";
+    const segBlock = segEditBlock(detail, draft.checkIn, draft.checkOut);
+    if (segBlock) return segBlock;
+    const plan = catalog.ratePlans.find((p) => p.id === draft.ratePlanId);
+    const editType = catalog.roomTypes.find((x) => x.id === draft.roomTypeId);
     const check = validateEdit({
       data: availData,
-      checkIn: eCheckIn,
-      checkOut: eCheckOut,
-      adults: eAdults,
-      children: eChildren,
+      checkIn: draft.checkIn,
+      checkOut: draft.checkOut,
+      adults: draft.adults,
+      children: draft.children,
       maxOccupancy: editType?.maxOccupancy ?? 0,
-      roomTypeId: eType,
+      roomTypeId: draft.roomTypeId,
       plan,
       allPlans: catalog.ratePlans,
       overrides: priceOverrides,
+      nightlyRates: detail.nightlyRates ?? undefined,
       baseRatePeriods,
       restrictions,
       channelCode: detail.channelCode,
       isLongStay: detail.isLongStay,
+      currency,
       today: todayStr,
       booking: detail,
     });
-    if (!check.ok) return setEditError(check.error ?? "Không lưu được thay đổi.");
-    if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn lưu thay đổi?`, "Lưu thay đổi"))) return;
-    if (!plan) return setEditError("Kênh này chưa có gói giá cho loại phòng đã chọn.");
-    const typeChanged = eType !== detail.roomTypeId;
-    // SPLIT1 (kieu Cloudbeds): don dang o khong doi loai phong cho ca ky
-    // — cac dem da o giu loai cu, cac dem con lai chuyen bang Tach ky.
+    if (!check.ok) return check.error ?? "Không lưu được thay đổi.";
+    if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn lưu thay đổi?`, "Save Updates"))) return "Chưa lưu — anh/chị đã huỷ ở bước cảnh báo.";
+    if (!plan) return "Kênh này chưa có gói giá cho loại phòng đã chọn.";
+    const typeChanged = draft.roomTypeId !== detail.roomTypeId;
     if (typeChanged && detail.status === "in_house")
-      return setEditError("Đơn đang ở không đổi loại phòng cho cả kỳ được — bấm Tách kỳ để chuyển các đêm còn lại sang loại phòng mới (các đêm đã ở giữ nguyên).");
+      return "Đơn đang ở không đổi loại phòng cho cả kỳ được — bấm Tách kỳ để chuyển các đêm còn lại sang loại phòng mới (các đêm đã ở giữ nguyên).";
     const assigned = detail.roomNumbers.length > 0;
-    if (typeChanged && assigned && !(await askConfirm("Đổi loại phòng sẽ huỷ các phòng đã gán cho đơn này — cần gán lại trên Lịch phòng. Vẫn đổi?", "Đổi loại phòng"))) return;
+    if (typeChanged && assigned && !(await askConfirm("Đổi loại phòng sẽ huỷ các phòng đã gán cho đơn này — cần gán lại trên Lịch phòng. Vẫn đổi?", "Đổi loại phòng"))) return "Chưa lưu — phòng đã gán vẫn giữ nguyên.";
     if (typeChanged && assigned) {
       const { error } = await supabase.from("reservation_rooms").delete().eq("reservation_id", detail.id);
-      if (error) return setEditError("Huỷ phòng đã gán không thành công: " + error.message);
+      if (error) return "Huỷ phòng đã gán không thành công: " + error.message;
     }
-    // SPLITFIX1 (S11): dem da chot giu gia da ghi; khong doi ngay/loai/
-    // goi/khach thi tong giu nguyen (khong tinh lai theo gia hom nay).
     const stayUnchanged =
-      eCheckIn === detail.checkIn && eCheckOut === detail.checkOut &&
-      eType === detail.roomTypeId && plan.id === detail.ratePlanId &&
-      eAdults === (detail.adults ?? detail.guests) && eChildren === (detail.children ?? 0);
-    const finalEditTotal = stayUnchanged ? detail.totalAmount : editTotal;
+      draft.checkIn === detail.checkIn && draft.checkOut === detail.checkOut &&
+      draft.roomTypeId === detail.roomTypeId && plan.id === detail.ratePlanId &&
+      draft.adults === (detail.adults ?? detail.guests) && draft.children === (detail.children ?? 0);
+    const finalEditTotal = stayUnchanged || draft.priceMode === "override" ? detail.totalAmount : draft.computedTotal;
     const ok = await patchReservation(detail.id, {
-      guestName: eName.trim(), guestPhone: ePhone, guestEmail: eEmail.trim() || undefined,
-      guestDob: eDob || undefined, guestGender: eGender || undefined, guestCountry: eCountry.trim() || undefined, guestAddress: eAddress.trim() || undefined, guestTaxId: eTaxId.trim() || undefined,
-      checkIn: eCheckIn, checkOut: eCheckOut,
-      adults: eAdults, children: eChildren, guests: eAdults + eChildren,
-      roomTypeId: eType, ratePlanId: plan.id,
-      totalAmount: finalEditTotal, note: eNote || undefined,
-      ...(stayUnchanged ? {} : { nightlyRates: editBreakdown ? adjustNightly(editBreakdown.perNight, finalEditTotal) : detail.nightlyRates }),
+      checkIn: draft.checkIn, checkOut: draft.checkOut,
+      adults: draft.adults, children: draft.children, guests: draft.adults + draft.children,
+      roomTypeId: draft.roomTypeId, ratePlanId: plan.id,
+      totalAmount: finalEditTotal,
+      ...(stayUnchanged ? {} : { nightlyRates: adjustNightly(draft.breakdown.perNight, finalEditTotal) }),
+      ...(draft.taxMode === "recalculate" && draft.taxSnapshot ? { taxSnapshot: draft.taxSnapshot } : {}),
       ...(typeChanged && assigned ? { roomNumbers: [] as string[], lockedRooms: [] as string[] } : {}),
     }, { status: detail.status, checkIn: detail.checkIn, checkOut: detail.checkOut, totalAmount: detail.totalAmount, paidAmount: detail.paidAmount });
-    if (ok) {
-      const dShort = (d: string) => d.split("-").reverse().join("/");
-      await writeAuditLog({
-        hotelId: HOTEL_ID,
-        accountId: ACCOUNT_ID,
-        action: "booking_updated",
-        entityType: "reservation",
-        entityId: detail.id,
-        summary: `Sửa đơn ${eName.trim()} · ${dShort(eCheckIn)} → ${dShort(eCheckOut)}${typeChanged ? ` · đổi loại phòng ${roomTypeName(detail.roomTypeId)} → ${roomTypeName(eType)}` : ""}`,
-        details: { reservationId: detail.id, guestName: eName.trim(), checkIn: eCheckIn, checkOut: eCheckOut, oldCheckIn: detail.checkIn, oldCheckOut: detail.checkOut, oldRoomTypeId: detail.roomTypeId, roomTypeId: eType, oldTotalAmount: detail.totalAmount, totalAmount: finalEditTotal },
-      });
-      // Thong tin khach lan sang cac doan con lai cua ky tach.
-      const siblingIds = activeSegmentsOf(detail, reservations).filter((x) => x.id !== detail.id).map((x) => x.id);
-      if (siblingIds.length > 0) {
-        const { error: sibErr } = await supabase.from("reservations").update({
-          guest_name: eName.trim(), guest_phone: ePhone, guest_email: eEmail.trim() || null,
-          guest_dob: eDob || null, guest_gender: eGender || null,
-          guest_country: eCountry.trim() || null, guest_address: eAddress.trim() || null,
-          guest_tax_id: eTaxId.trim() || null,
-        }).in("id", siblingIds);
-        if (sibErr) showToast("Đã lưu đoạn này nhưng chưa đồng bộ thông tin khách sang đoạn còn lại: " + sibErr.message, "error");
-        else setReservations((prev) => prev.map((r) => (siblingIds.includes(r.id)
-          ? { ...r, guestName: eName.trim(), guestPhone: ePhone, guestEmail: eEmail.trim() || undefined, guestDob: eDob || undefined, guestGender: eGender || undefined, guestCountry: eCountry.trim() || undefined, guestAddress: eAddress.trim() || undefined, guestTaxId: eTaxId.trim() || undefined }
-          : r)));
-      }
-      setEditing(false);
-      setGuestNotesLoaded(false);
-    }
+    if (!ok) return "Chưa lưu được — xem thông báo lỗi vừa hiện, tải lại trang nếu đơn vừa bị sửa ở tab/máy khác.";
+    const dShort = (d: string) => d.split("-").reverse().join("/");
+    await writeAuditLog({
+      hotelId: HOTEL_ID,
+      accountId: ACCOUNT_ID,
+      action: "booking_updated",
+      entityType: "reservation",
+      entityId: detail.id,
+      summary: `Edit Reservation ${detail.guestName} · ${dShort(draft.checkIn)} → ${dShort(draft.checkOut)}${typeChanged ? ` · đổi loại phòng ${roomTypeName(detail.roomTypeId)} → ${roomTypeName(draft.roomTypeId)}` : ""}${draft.priceMode === "override" ? " · Override giữ giá cũ" : ""}`,
+      details: { reservationId: detail.id, guestName: detail.guestName, checkIn: draft.checkIn, checkOut: draft.checkOut, oldCheckIn: detail.checkIn, oldCheckOut: detail.checkOut, oldRoomTypeId: detail.roomTypeId, roomTypeId: draft.roomTypeId, oldTotalAmount: detail.totalAmount, totalAmount: finalEditTotal, priceMode: draft.priceMode, taxMode: draft.taxMode },
+    });
+    setEditing(false);
+    showToast("Đã lưu Edit Reservation.", "success");
+    return null;
   }
 
   function openExtend() {
@@ -3427,7 +3362,7 @@ export default function ReservationDetailPage() {
               <button onClick={() => changeStatus(detail.id, "checked_out")} className="cb-btn-primary px-4 py-2 text-sm">Trả phòng</button>
             )}
             {!["cancelled", "no_show", "checked_out"].includes(detail.status) && (
-              <button onClick={openEdit} className="cb-btn-ghost px-4 py-2 text-sm">Sửa đơn</button>
+              <button onClick={openEdit} className="cb-btn-ghost px-4 py-2 text-sm">Edit Reservation</button>
             )}
             {["pending", "confirmed", "in_house"].includes(detail.status) && (
               <button onClick={() => openSplit()} className="cb-btn-ghost px-4 py-2 text-sm">Tách kỳ</button>
@@ -3621,121 +3556,26 @@ export default function ReservationDetailPage() {
       {tab === "stay" && (
         <div className="cb-card mt-4 p-5 text-sm">
           {editing ? (
-            <div>
-              <div className="mb-4 flex items-start justify-between">
-                <div>
-                  <div className="text-lg font-bold text-ink">Sửa đơn {detail.id}</div>
-                  <div className="text-sm text-muted">{detail.guestName} · {getChannelName(detail.channelCode)}</div>
-                </div>
-                <button onClick={() => setEditing(false)} className="cb-btn-ghost flex h-8 w-8 items-center justify-center rounded-full text-sm">✕</button>
-              </div>
-              <div className="space-y-3">
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted">Tên khách *</label>
-                  <input className={`${inputCls} w-full`} value={eName} onChange={(e) => setEName(e.target.value)} />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted">Số điện thoại</label>
-                  <input className={`${inputCls} w-full`} value={ePhone} onChange={(e) => setEPhone(e.target.value)} />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted">Email</label>
-                  <input className={`${inputCls} w-full`} value={eEmail} onChange={(e) => setEEmail(e.target.value)} placeholder="vd: khach@email.com" />
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-muted">Ngày sinh</label>
-                    <DatePicker value={eDob} onChange={setEDob} fullWidth />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-muted">Giới tính</label>
-                    <select className={`${inputCls} w-full`} value={eGender} onChange={(e) => setEGender(e.target.value)}>
-                      <option value="">—</option>
-                      <option value="Nam">Nam</option>
-                      <option value="Nữ">Nữ</option>
-                      <option value="Khác">Khác</option>
-                    </select>
-                  </div>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted">Quốc gia</label>
-                  <input className={`${inputCls} w-full`} value={eCountry} onChange={(e) => setECountry(e.target.value)} placeholder="VD: Việt Nam" />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted">Địa chỉ</label>
-                  <input className={`${inputCls} w-full`} value={eAddress} onChange={(e) => setEAddress(e.target.value)} placeholder="VD: 123 Nguyễn Trãi, Quận 1" />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted">Mã số thuế</label>
-                  <input className={`${inputCls} w-full`} value={eTaxId} onChange={(e) => setETaxId(e.target.value)} placeholder="Dành cho khách công ty cần xuất hoá đơn" />
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-muted">Ngày đến</label>
-                    <DatePicker
-                      value={eCheckIn}
-                      onChange={(v) => {
-                        setECheckIn(v);
-                        if (v && eCheckOut && v >= eCheckOut) setECheckOut(addDays(v, 1));
-                      }}
-                      fullWidth
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-muted">Ngày đi</label>
-                    <DatePicker value={eCheckOut} onChange={setECheckOut} min={eCheckIn ? addDays(eCheckIn, 1) : undefined} rangeStart={eCheckIn || undefined} fullWidth />
-                  </div>
-                </div>
-                {detail.channexBookingId && (
-                  <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Đơn này của {getChannelName(detail.channelCode)}: đổi ngày mà giữ nguyên số đêm thì sửa ở đây được (chỉ lưu trong PMS, không đổi trên kênh); đổi số đêm thì phải làm trên {getChannelName(detail.channelCode)} — khách request trên kênh, không được thì lễ tân hỗ trợ request.</p>
-                )}
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted">Loại phòng</label>
-                  <select className={`${inputCls} w-full`} value={eType} onChange={(e) => {
-                    const nt = e.target.value;
-                    setEType(nt);
-                    const first = catalog.ratePlans.find((p) => p.channelCode === detail.channelCode && p.roomTypeId === nt);
-                    setEPlan(first?.id ?? "");
-                  }}>
-                    {catalog.roomTypes.map((t) => (<option key={t.id} value={t.id}>{t.name} (tối đa {t.maxOccupancy} khách)</option>))}
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted">Gói giá (của kênh {getChannelName(detail.channelCode)})</label>
-                  <select className={`${inputCls} w-full`} value={ePlan} onChange={(e) => setEPlan(e.target.value)}>
-                    {editPlans.map((p) => (<option key={p.id} value={p.id}>{p.name}{p.derivedFromId ? " (kế thừa)" : ""}</option>))}
-                    {editPlans.length === 0 && <option value="">— chưa có gói giá —</option>}
-                  </select>
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-muted">Người lớn</label>
-                    <input type="number" min={1} className={`${inputCls} w-full`} value={eAdults} onChange={(e) => setEAdults(Number(e.target.value))} />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-muted">Trẻ em</label>
-                    <input type="number" min={0} className={`${inputCls} w-full`} value={eChildren} onChange={(e) => setEChildren(Number(e.target.value))} />
-                  </div>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted">Ghi chú</label>
-                  <input className={`${inputCls} w-full`} value={eNote} onChange={(e) => setENote(e.target.value)} placeholder="Yêu cầu đặc biệt..." />
-                </div>
-                {eType !== detail.roomTypeId && detail.roomNumbers.length > 0 && (
-                  <p className="rounded-lg bg-danger-soft px-3 py-2 text-xs text-danger">Đổi loại phòng sẽ huỷ các phòng đã gán ({detail.roomNumbers.join(", ")}) — cần gán lại trên Lịch phòng.</p>
-                )}
-                <div className="space-y-1 rounded-xl bg-primary-soft px-4 py-3">
-                  <div className="flex justify-between"><span>Tiền phòng + phụ thu — {editNights} đêm</span><span className="font-semibold">{fmtM(editTotal)}</span></div>
-                  <div className="flex justify-between text-muted"><span>Tổng hiện tại</span><span>{fmtM(detail.totalAmount)}</span></div>
-                </div>
-                {editError && <p className="text-sm text-danger">{editError}</p>}
-                <div className="flex gap-2">
-                  <button onClick={saveEdit} className="cb-btn-primary flex-1 py-2.5 text-sm">Lưu thay đổi</button>
-                  <button onClick={() => setEditing(false)} className="cb-btn-ghost px-5 py-2.5 text-sm">Huỷ</button>
-                </div>
-                <p className="text-xs text-muted">Không sửa được ở đây: nguồn đơn, hình thức thu tiền, trạng thái (dùng nút Nhận/Trả/Huỷ bên trên) và tiền đã thu (sửa trong tab Folio).</p>
-              </div>
-            </div>
+            <EditReservation
+              hotelId={HOTEL_ID}
+              booking={detail}
+              accommodations={groupMembers.length > 1 ? groupMembers : activeSplitSegments.length > 1 ? activeSplitSegments : [detail]}
+              roomTypes={catalog.roomTypes}
+              ratePlans={catalog.ratePlans}
+              availData={availData}
+              priceOverrides={priceOverrides}
+              baseRatePeriods={baseRatePeriods}
+              restrictions={restrictions}
+              folioItems={detailExtras}
+              today={todayStr}
+              role={role}
+              currency={currency}
+              formatMoney={fmtM}
+              askConfirm={askConfirm}
+              onSelectAccommodation={(item) => router.push(`/${HOTEL_ID}/reservations/${item.id}`)}
+              onCancel={() => setEditing(false)}
+              onSave={saveEdit}
+            />
           ) : (
             <div>
               <div className="overflow-x-auto">

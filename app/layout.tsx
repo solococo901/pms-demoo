@@ -1,5 +1,5 @@
 "use client";
-// SPLITFIX1 — chuong thong bao truy van loc + phan trang, dem ky tach 1 lan.
+// BELL2 — mo chuong la danh dau da xem, huy hieu chi dem thong bao chua xem. Nen LOGINHOME1 + SPLITFIX1.
 
 // BELL1 (2026-11-30): chuông thật — bấm chuông hiện khách đến/đi hôm nay,
 // đơn chờ duyệt + phòng chưa dọn; chấm đỏ chỉ hiện khi còn việc chưa làm.
@@ -74,7 +74,7 @@ import { GuestTagChips } from "@/components/GuestTagChips";
 import { IconBed, IconBell, IconCalendar, IconDroplet, IconPlus } from "@/components/icons";
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
-import { currentHotelId, DEFAULT_HOTEL_ID, HOTEL_STORAGE_KEY } from "@/lib/current-hotel";
+import { currentHotelId, DEFAULT_HOTEL_ID, HOTEL_STORAGE_KEY, rememberHotel } from "@/lib/current-hotel";
 import { useCurrentRole } from "@/lib/current-role";
 
 // Left menu items. To add/remove a menu item, edit only this list.
@@ -182,7 +182,7 @@ function HotelSwitcher() {
       value={pageHotel ?? current}
       onChange={(e) => {
         const next = e.target.value;
-        window.sessionStorage.setItem(HOTEL_STORAGE_KEY, next);
+        rememberHotel(next);
         setCurrent(next);
         // Doi khach san thi luon ve trang Tong quan cua khach san moi
         // truoc (nap lai toan bo de moi module doc lai khach san).
@@ -255,7 +255,7 @@ function Shell({ children }: { children: ReactNode }) {
     pageHotel &&
     window.sessionStorage.getItem(HOTEL_STORAGE_KEY) !== pageHotel
   ) {
-    window.sessionStorage.setItem(HOTEL_STORAGE_KEY, pageHotel);
+    rememberHotel(pageHotel);
   }
   const menuHotel = urlHotel ?? detailHotel ?? storedHotel;
 
@@ -295,6 +295,16 @@ function Shell({ children }: { children: ReactNode }) {
   };
   const [bellItems, setBellItems] = useState<BellItem[]>([]);
   const [bellOpen, setBellOpen] = useState(false);
+  const [bellSeen, setBellSeen] = useState<Set<string>>(new Set());
+  const [bellUserId, setBellUserId] = useState("");
+  useEffect(() => {
+    let on = true;
+    supabase.auth.getUser().then(({ data }) => { if (on) setBellUserId(data.user?.id ?? ""); });
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      setBellUserId(session?.user?.id ?? "");
+    });
+    return () => { on = false; subscription.unsubscribe(); };
+  }, []);
 
   // ----- SEARCH8: tim kiem toan cuc tren thanh tren -----
   // Go ten khach / sdt / ma don -> goi y toi da 8 (5 don + 3 khach),
@@ -400,6 +410,42 @@ function Shell({ children }: { children: ReactNode }) {
   const bellPending = bellItems.filter((r, i, all) =>
     r.status === "pending" && (!r.splitStayId || all.findIndex((x) => x.splitStayId === r.splitStayId && x.status === "pending") === i));
   const bellTodoCount = bellArrivals.length + bellDepartures.length + bellPending.length + dirtyCount;
+  // BELL2: huy hieu dem thong bao CHUA XEM, khong dem viec chua lam.
+  // Mo chuong = da xem cac muc dang hien; viec van nam trong bang de
+  // le tan xu ly, chi mat huy hieu do. Muc moi hoac muc doi trang
+  // thai/phong/so no se thanh chua xem lai.
+  const bellKeys = [
+    ...bellArrivals.map((r) => `arrival:${r.id}:${r.status}:${r.roomNumbers.join(",")}`),
+    ...bellDepartures.map((r) => `departure:${r.id}:${r.status}:${r.roomNumbers.join(",")}:${r.balance}`),
+    ...bellPending.map((r) => `pending:${r.id}:${r.checkIn}:${r.checkOut}`),
+    ...(dirtyCount > 0 ? [`dirty:${dirtyCount}`] : []),
+  ];
+  const bellUnseenCount = bellKeys.filter((key) => !bellSeen.has(key)).length;
+  const bellSeenStorageKey = menuHotel && todayISO && bellUserId ? `pms-bell-seen:${bellUserId}:${menuHotel}:${todayISO}` : "";
+  useEffect(() => {
+    if (!bellSeenStorageKey) { setBellSeen(new Set()); return; }
+    try {
+      const raw = window.localStorage.getItem(bellSeenStorageKey);
+      setBellSeen(new Set(raw ? JSON.parse(raw) as string[] : []));
+    } catch {
+      setBellSeen(new Set());
+    }
+  }, [bellSeenStorageKey]);
+  useEffect(() => {
+    if (!bellOpen || !bellSeenStorageKey || bellKeys.length === 0) return;
+    setBellSeen((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const key of bellKeys) {
+        if (!next.has(key)) { next.add(key); changed = true; }
+      }
+      if (!changed) return prev;
+      try { window.localStorage.setItem(bellSeenStorageKey, JSON.stringify([...next])); } catch { /* bo qua */ }
+      return next;
+    });
+    // bellKeys doi moi lan ve; chi can chay khi mo chuong hoac danh sach doi.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bellOpen, bellSeenStorageKey, bellKeys.join("|")]);
   const bellDetail = (r: BellItem) =>
     menuHotel ? `/${menuHotel}/reservations/${r.id}` : "/";
 
@@ -711,12 +757,12 @@ function Shell({ children }: { children: ReactNode }) {
                 aria-expanded={bellOpen}
                 aria-label="Thông báo"
                 className="relative flex h-9 w-9 items-center justify-center rounded-lg text-ink hover:bg-[var(--nui-bg)]"
-                title={bellTodoCount > 0 ? `Thông báo — ${bellTodoCount} việc chưa làm` : "Thông báo — không còn việc nào"}
+                title={bellUnseenCount > 0 ? `Thông báo — ${bellUnseenCount} thông báo chưa xem` : bellTodoCount > 0 ? `Thông báo — đã xem, còn ${bellTodoCount} việc hôm nay` : "Thông báo — không còn việc nào"}
               >
                 <IconBell className="h-5 w-5" />
-                {todayISO !== null && bellTodoCount > 0 && (
+                {todayISO !== null && bellUnseenCount > 0 && (
                   <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-danger px-1 text-[10px] font-bold leading-none text-white">
-                    {bellTodoCount > 99 ? "99+" : bellTodoCount}
+                    {bellUnseenCount > 99 ? "99+" : bellUnseenCount}
                   </span>
                 )}
               </button>
@@ -726,8 +772,11 @@ function Shell({ children }: { children: ReactNode }) {
                   <div className="fixed inset-0 z-40" onClick={() => setBellOpen(false)} aria-hidden="true" />
                   <div className="absolute right-0 z-50 mt-2 w-80 overflow-hidden rounded-xl border border-line bg-surface shadow-lg">
                     <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
-                      <div className="text-sm font-bold text-ink">
-                        Thông báo{todayISO ? ` — ${bellFmtDay(todayISO)}` : ""}
+                      <div>
+                        <div className="text-sm font-bold text-ink">
+                          Thông báo{todayISO ? ` — ${bellFmtDay(todayISO)}` : ""}
+                        </div>
+                        {bellTodoCount > 0 && <div className="text-[11px] text-muted">Đã đánh dấu đã xem · việc vẫn ở đây để xử lý</div>}
                       </div>
                       <Link
                         href={menuHotel ? `/${menuHotel}/dashboard` : "/"}

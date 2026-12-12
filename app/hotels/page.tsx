@@ -1,13 +1,13 @@
 "use client";
 
-// NATEUI26 — app/hotels/page.tsx (trang danh sach khach san)
+// LOGINHOME1 — app/hotels/page.tsx (trang danh sach khach san)
 // Bang STT / Ten / Ma / Dia chi / Trang thai / Thao tac; "Truy cap" chon khach san do roi ve dashboard cua no; them khach san moi + Quan li ho so chi hien voi admin.
 // Doi sang token toi gian 2026-11-21.
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
-import { HOTEL_STORAGE_KEY } from "@/lib/current-hotel";
+import { HOTEL_STORAGE_KEY, rememberHotel } from "@/lib/current-hotel";
 import { useCurrentRole } from "@/lib/current-role";
 import { useToast } from "@/components/Toast";
 
@@ -64,7 +64,7 @@ export default function HotelsPage() {
     setSigningOut(true);
     const { error } = await supabase.auth.signOut();
     if (error) { showToast("Đăng xuất không thành công: " + error.message, "error"); setSigningOut(false); return; }
-    // Xoa luon khach san dang chon theo tab — dang nhap lai se chon lai tu dau.
+    // Xoa khach san cua tab; giu khach san gan nhat de dang nhap lai vao thang Tong quan.
     window.sessionStorage.removeItem(HOTEL_STORAGE_KEY);
     window.location.href = "/login";
   }
@@ -74,7 +74,7 @@ export default function HotelsPage() {
     if (enteringId) return;
     setEnteringId(id);
     showToast(`Đang mở dashboard của ${name}…`, "success");
-    window.sessionStorage.setItem(HOTEL_STORAGE_KEY, id);
+    rememberHotel(id);
     window.location.href = `/${id}/dashboard`;
     // Neu sau 5 giay van con o day la dieu huong that bai — mo lai nut de bam lai.
     window.setTimeout(() => setEnteringId(null), 5000);

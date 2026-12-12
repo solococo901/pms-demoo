@@ -1,5 +1,5 @@
 "use client";
-// SPLITFIX1 — loader phan trang ORDER BY on dinh (ca kiem tra lai luc xac nhan).
+// LOGINHOME2 — link danh sach khach san ve /hotels. Nen SPLITFIX1 — loader phan trang ORDER BY on dinh (ca kiem tra lai luc xac nhan).
 // ============================================================
 // FILE 12 — app/booking/page.tsx (Cloudbeds style)
 // The GUEST-facing Booking Engine page (what a guest sees on
@@ -583,7 +583,7 @@ export default function BookingPage() {
           <p className="mt-2 text-sm text-[var(--cb-muted)]">
             Trang đặt phòng cần biết khách sạn nào đang bán — hãy chọn khách sạn trong danh sách trước.
           </p>
-          <Link href="/" className="cb-btn-primary mt-4 inline-block px-4 py-2 text-sm">
+          <Link href="/hotels" className="cb-btn-primary mt-4 inline-block px-4 py-2 text-sm">
             Về danh sách khách sạn
           </Link>
         </div>

@@ -1,6 +1,6 @@
 "use client";
 
-// PROP5 — app/[hotelId]/property/page.tsx (Thong tin khach san, giong het Cloudbeds)
+// LOGINHOME2 — link Tat ca khach san ve /hotels. Nen PROP5 — app/[hotelId]/property/page.tsx (Thong tin khach san, giong het Cloudbeds)
 // 4 tab Details/Amenities/Sources/Policies; dot 3 lam tab Policies 6 muc con.
 // Chi cac truong Cloudbeds co o nhap; gia tri cu khong co o nhap giu trong state va ghi lai khi luu.
 
@@ -13,6 +13,7 @@ import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import {
   AMENITY_GROUPS,
+  COUNTRIES,
   type Hotel,
   type HotelAlerts,
   type HotelConfig,
@@ -44,14 +45,6 @@ function BoxField({ label, required, children }: { label: string; required?: boo
 function CardTitle({ children }: { children: React.ReactNode }) {
   return <h2 className="text-base font-bold text-ink">{children}</h2>;
 }
-
-const COUNTRIES = [
-  "Vietnam", "Thailand", "Singapore", "Malaysia", "Indonesia", "Philippines",
-  "Cambodia", "Laos", "Myanmar", "China", "Hong Kong", "Taiwan", "Japan",
-  "South Korea", "India", "Australia", "New Zealand", "United States",
-  "Canada", "United Kingdom", "France", "Germany", "Netherlands",
-  "Switzerland", "United Arab Emirates",
-];
 
 // 63 tinh/thanh VN (danh sach truoc khi sap nhap 2025).
 const PROVINCES63 = [
@@ -956,7 +949,7 @@ export default function PropertyPage() {
 
   return (
     <div>
-      <Link href="/" className="text-sm font-medium text-primary hover:underline">
+      <Link href="/hotels" className="text-sm font-medium text-primary hover:underline">
         ← Tất cả khách sạn
       </Link>
       <div className="mt-2 flex flex-wrap items-center gap-3">

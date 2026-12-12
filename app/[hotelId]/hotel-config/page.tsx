@@ -1,6 +1,6 @@
 "use client";
 
-// NATEUI14 — app/[hotelId]/hotel-config/page.tsx (Cau hinh van hanh)
+// LOGINHOME2 — link Tat ca khach san ve /hotels. Nen NATEUI14 — app/[hotelId]/hotel-config/page.tsx (Cau hinh van hanh)
 // Trang rieng 4 tab con: Cau hinh chung | Chinh sach thanh toan | Phuong thuc thanh toan | Phuong thuc canh bao; luu ca profile de khong mat phan chua sua.
 // Doi sang token toi gian 2026-11-21.
 
@@ -260,7 +260,7 @@ export default function HotelConfigPage() {
 
   return (
     <div>
-      <Link href="/" className="text-sm font-medium text-primary hover:underline">
+      <Link href="/hotels" className="text-sm font-medium text-primary hover:underline">
         ← Tất cả khách sạn
       </Link>
       <div className="mt-2 flex flex-wrap items-center gap-3">
