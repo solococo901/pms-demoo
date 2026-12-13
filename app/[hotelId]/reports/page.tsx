@@ -1,4 +1,5 @@
 "use client";
+// CASE24FIX-20261213 — doanh thu phong Folio tinh 1 lan theo ngay ghi dong.
 // SPLITFIX1 — loader phan trang + doc split fields.
 // REPORTS6 — app/[hotelId]/reports/page.tsx (Bao cao, gon lai)
 // REPORTS6: sua 2 loi gach do STATUS_LABELS[r.status] (status doc tu DB la chuoi thuong, khong phai kieu ReservationStatus) + sua dau xuong dong CSV (truc day ghi chu "\n" vao file).
@@ -6,7 +7,8 @@
 // Loc ngay dung DateRangePicker cua app (hien dd/MM/yyyy) + cac nut chon nhanh: Hom nay, Hom qua, 7/30 ngay qua, Thang nay, Tat ca.
 
 import { useEffect, useMemo, useState } from "react";
-import { CHANNELS, getChannelName, type ReservationStatus } from "@/lib/mock-data";
+import { CHANNELS, getChannelName, type FolioItem, type Reservation, type ReservationStatus } from "@/lib/mock-data";
+import { terminalFolioTotals } from "@/lib/booking-rules";
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
@@ -59,6 +61,9 @@ type DbReservation = {
   status: string;
   split_stay_id?: string | null;
   split_index?: number | null;
+  channex_booking_id?: string | null;
+  payment_collector?: string | null;
+  group_id?: string | null;
 };
 
 export default function ReportsPage() {
@@ -66,6 +71,7 @@ export default function ReportsPage() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
   const [reservations, setReservations] = useState<DbReservation[] | null>(null);
+  const [folioItems, setFolioItems] = useState<FolioItem[]>([]); // CASE6FIX-20261213
   const [roomsByReservation, setRoomsByReservation] = useState<Record<string, number>>({});
   const [roomsListByReservation, setRoomsListByReservation] = useState<Record<string, string[]>>({});
   const [opsDate, setOpsDate] = useState(() => localToday());
@@ -76,10 +82,11 @@ export default function ReportsPage() {
 
   useEffect(() => {
     (async () => {
-      const [res, rr, rooms] = await Promise.all([
-        fetchAllPages((from, to) => supabase.from("reservations").select("id, guest_name, guest_phone, channel_code, check_in, check_out, total_amount, paid_amount, status, split_stay_id, split_index").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+      const [res, rr, rooms, folio] = await Promise.all([
+        fetchAllPages((from, to) => supabase.from("reservations").select("id, guest_name, guest_phone, channel_code, check_in, check_out, total_amount, paid_amount, status, split_stay_id, split_index, channex_booking_id, payment_collector, group_id").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
         supabase.from("rooms").select("id").eq("hotel_id", HOTEL_ID),
+        fetchAllPages((from, to) => supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
       ]);
       if (res.error || rr.error || rooms.error) {
         setError(((res.error ?? rr.error ?? rooms.error) as { message?: string } | null)?.message ?? "Không đọc được dữ liệu");
@@ -96,6 +103,7 @@ export default function ReportsPage() {
       setRoomCount(rooms.data?.length ?? 0);
       const list = (res.data ?? []) as DbReservation[];
       setReservations(list);
+      setFolioItems(((folio.data ?? []) as any[]).map((f) => ({ id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined, voided: f.voided ?? undefined, kind: f.kind ?? undefined, postedAt: f.posted_at ?? undefined, taxAmount: f.tax_amount ?? undefined, taxCode: f.tax_code ?? undefined })));
       // Mac dinh: khoang ngay = toan bo du lieu (don hop le dau tien -> don cuoi cung).
       const vv = list.filter((r) => !["cancelled", "no_show"].includes(r.status));
       if (vv.length > 0) {
@@ -109,6 +117,15 @@ export default function ReportsPage() {
     () => (reservations ?? []).filter((r) => !["cancelled", "no_show"].includes(r.status)),
     [reservations]
   );
+  const terminalOf = (r: DbReservation) => terminalFolioTotals({ id: r.id, status: r.status, channelCode: r.channel_code, checkIn: r.check_in, checkOut: r.check_out, totalAmount: r.total_amount, paidAmount: r.paid_amount, channexBookingId: r.channex_booking_id ?? undefined, paymentCollector: (r.payment_collector ?? "hotel_collect") as Reservation["paymentCollector"], groupId: r.group_id ?? undefined } as Reservation, folioItems.filter((f) => f.reservationId === r.id));
+  const terminalRows = (reservations ?? []).filter((r) => ["cancelled", "no_show"].includes(r.status));
+  // CASE24FIX-20261213: don hop le, doanh thu phong nam o Folio (dem chua o
+  // giu tien / ghi tay) khong nam trong total_amount. Don huy/no-show da
+  // tinh qua terminalOf nen loai ra de khong trung.
+  const validIds = new Set(valid.map((r) => r.id));
+  const roomRevenueItems = folioItems.filter((f) => validIds.has(f.reservationId) && f.kind === "room_revenue" && !f.voided && !f.method);
+  const roomRevenueOf = (id: string) => roomRevenueItems.filter((f) => f.reservationId === id).reduce((a, f) => a + f.amount, 0);
+  const roomRevenueInRange = (channel?: string) => roomRevenueItems.filter((f) => f.date >= rangeFrom && f.date < rangeTo && (!channel || valid.find((r) => r.id === f.reservationId)?.channel_code === channel)).reduce((a, f) => a + f.amount, 0);
   const nightsOfRes = (r: DbReservation) => Math.max(1, Math.round((toTime(r.check_out) - toTime(r.check_in)) / DAY_MS));
   const roomsOfRes = (r: DbReservation) => Math.max(1, roomsByReservation[r.id] ?? 0);
 
@@ -155,7 +172,7 @@ export default function ReportsPage() {
   };
 
   const kpi = useMemo(() => {
-    const revenue = rangeValid.reduce((a, r) => a + r.total_amount, 0);
+    const revenue = rangeValid.reduce((a, r) => a + r.total_amount, 0) + roomRevenueInRange() + terminalRows.filter((r) => r.check_in >= rangeFrom && r.check_in < rangeTo).reduce((a, r) => a + terminalOf(r).totalDue, 0);
     const roomNights = rangeValid.reduce((a, r) => a + nightsOfRes(r) * roomsOfRes(r), 0);
     const collected = rangeValid.reduce((a, r) => a + r.paid_amount, 0);
     return {
@@ -166,13 +183,13 @@ export default function ReportsPage() {
       collected,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rangeValid, roomsByReservation]);
+  }, [rangeValid, roomsByReservation, folioItems, reservations, rangeFrom, rangeTo]);
 
   const byChannel = useMemo(
     () =>
       CHANNELS.map((c) => {
         const rows = rangeValid.filter((r) => r.channel_code === c.code);
-        const revenue = rows.reduce((a, r) => a + r.total_amount, 0);
+        const revenue = rows.reduce((a, r) => a + r.total_amount, 0) + roomRevenueInRange(c.code) + terminalRows.filter((r) => r.channel_code === c.code && r.check_in >= rangeFrom && r.check_in < rangeTo).reduce((a, r) => a + terminalOf(r).totalDue, 0);
         const roomNights = rows.reduce((a, r) => a + nightsOfRes(r) * roomsOfRes(r), 0);
         const commission = Math.round((revenue * (COMMISSION[c.code] ?? 0)) / 100);
         return {
@@ -209,6 +226,7 @@ export default function ReportsPage() {
           revenue += r.total_amount / nightsOfRes(r);
         }
       }
+      revenue += roomRevenueItems.filter((f) => f.date === d).reduce((a, f) => a + f.amount, 0);
       days.push({ date: d, roomNights, revenue: Math.round(revenue), occupancy: (roomNights / roomCount) * 100 });
     }
     return days;
@@ -238,7 +256,7 @@ export default function ReportsPage() {
       cancelled: all.filter((r) => r.status === "cancelled" && inRange(r)).length,
       noShow: all.filter((r) => r.status === "no_show" && inRange(r)).length,
       occupancy: dayAvgOcc,
-      outstanding: rangeValid.reduce((a, r) => a + Math.max(r.total_amount - r.paid_amount, 0), 0),
+      outstanding: rangeValid.reduce((a, r) => a + Math.max(r.total_amount + roomRevenueOf(r.id) - r.paid_amount, 0), 0) + terminalRows.filter((r) => inRange(r)).reduce((a, r) => a + Math.max(terminalOf(r).balance, 0), 0),
       net: chTotal.net,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -248,7 +266,7 @@ export default function ReportsPage() {
   const arrivalsToday = valid.filter((r) => r.check_in === opsDate);
   const departuresToday = valid.filter((r) => r.check_out === opsDate);
   const roomsOf = (r: DbReservation) => (roomsListByReservation[r.id] ?? []).join(", ") || "chưa xếp phòng";
-  const balanceOf = (r: DbReservation) => Math.max(r.total_amount - r.paid_amount, 0);
+  const balanceOf = (r: DbReservation) => ["cancelled", "no_show"].includes(r.status) ? Math.max(terminalOf(r).balance, 0) : Math.max(r.total_amount + roomRevenueOf(r.id) - r.paid_amount, 0);
   // Nhan trang thai tieng Viet: status doc tu DB la chuoi thuong nen phai ep
   // ve kieu ReservationStatus truoc khi tra trong bang STATUS_LABELS.
   const statusLabel = (s: string) => STATUS_LABELS[s as ReservationStatus] ?? s;
@@ -271,7 +289,7 @@ export default function ReportsPage() {
   };
   const exportOpsCsv = () => {
     const row = (kind: string, r: DbReservation) =>
-      [kind, `"${r.guest_name}"`, `"${roomsOf(r)}"`, r.check_in, r.check_out, getChannelName(r.channel_code), statusLabel(r.status), r.total_amount, r.paid_amount, balanceOf(r)].join(",");
+      [kind, `"${r.guest_name}"`, `"${roomsOf(r)}"`, r.check_in, r.check_out, getChannelName(r.channel_code), statusLabel(r.status), r.total_amount + roomRevenueOf(r.id), r.paid_amount, balanceOf(r)].join(",");
     downloadCsv(
       `khach-den-di-${opsDate}.csv`,
       "Loại,Khách,Phòng,Nhận phòng,Trả phòng,Kênh,Trạng thái,Tổng tiền,Đã thu,Còn nợ",

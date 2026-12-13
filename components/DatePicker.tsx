@@ -1,6 +1,7 @@
 "use client";
 import { IconCalendar } from "@/components/icons";
 
+// CASE11FIX-20261213 — DatePicker co max + khoang nam (ngay sinh 1926-nay).
 // NATEUI21 — components/DatePicker.tsx (lich chon ngay dung chung cho ca PMS)
 // DatePicker chon 1 ngay (co khoa min/max, hien khoang khi chon theo cap); DateRangePicker chon khoang ngay; popup dat co dinh theo vi tri nut.
 // Doi sang token toi gian 2026-11-21.
@@ -44,10 +45,12 @@ const BTN_INPUT =
 const BTN_CHIP =
   "inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-muted px-3 py-1.5 text-xs font-medium text-ink outline-none hover:border-primary";
 
-function CalendarPopup({ rect, view, setView, dayClass, onDay, onHover, footer }: {
+function CalendarPopup({ rect, view, setView, dayClass, onDay, onHover, footer, yearFrom, yearTo }: {
   rect: { left: number; top: number; bottom: number };
   view: CalView;
   setView: (v: CalView) => void;
+  yearFrom?: number;
+  yearTo?: number;
   dayClass: (day: string) => string;
   onDay: (day: string) => void;
   onHover?: (day: string | null) => void;
@@ -55,9 +58,13 @@ function CalendarPopup({ rect, view, setView, dayClass, onDay, onHover, footer }
 }) {
   const cells = monthCells(view.y, view.m);
   const todayISO = localISO(new Date());
+  const yNow = new Date().getFullYear();
+  const yFrom = yearFrom ?? yNow - 100;
+  const yTo = yearTo ?? yNow + 10;
   const shiftMonth = (d: number) => {
     const dt = new Date(view.y, view.m + d, 1);
-    setView({ y: dt.getFullYear(), m: dt.getMonth() });
+    const y = Math.min(yTo, Math.max(yFrom, dt.getFullYear()));
+    setView({ y, m: y === dt.getFullYear() ? dt.getMonth() : d > 0 ? 11 : 0 });
   };
   const W = 304;
   const H = 360;
@@ -74,7 +81,7 @@ function CalendarPopup({ rect, view, setView, dayClass, onDay, onHover, footer }
             {MONTHS.map((label, i) => (<option key={label} value={i}>{label}</option>))}
           </select>
           <select className="cb-input-pill px-2 py-1 text-sm" value={view.y} onChange={(e) => setView({ ...view, y: Number(e.target.value) })}>
-            {Array.from({ length: 11 }, (_, i) => 2024 + i).map((y) => (
+            {Array.from({ length: Math.max(1, yTo - yFrom + 1) }, (_, i) => yFrom + i).map((y) => (
               <option key={y} value={y}>{y}</option>
             ))}
           </select>
@@ -119,6 +126,9 @@ function useEscapeClose(open: boolean, onClose: () => void) {
 
 type PickerBase = {
   min?: string;
+  max?: string;
+  yearFrom?: number;
+  yearTo?: number;
   className?: string;
   fullWidth?: boolean;
   variant?: "input" | "chip";
@@ -129,7 +139,7 @@ function pickerButtonClass(variant: "input" | "chip", fullWidth: boolean, extra?
 }
 
 // ---------- chon 1 ngay ----------
-export function DatePicker({ value, onChange, min, rangeStart, placeholder, clearable, className, fullWidth, variant = "input" }: {
+export function DatePicker({ value, onChange, min, max, yearFrom, yearTo, rangeStart, placeholder, clearable, className, fullWidth, variant = "input" }: {
   value: string;
   onChange: (iso: string) => void;
   // rangeStart: ngay dau cua cap (vd ngay den) — hien xanh dam, khoa cac ngay <= no khi co min, re chuot xem truoc khoang o.
@@ -155,7 +165,7 @@ export function DatePicker({ value, onChange, min, rangeStart, placeholder, clea
     setOpen(true);
   };
   const dayClass = (day: string) => {
-    if (min && day < min) return "cursor-not-allowed text-muted opacity-40";
+    if ((min && day < min) || (max && day > max)) return "cursor-not-allowed text-muted opacity-40";
     if (rangeStart && day === rangeStart) return "bg-primary font-bold text-white";
     if (rangeStart && hover && day > rangeStart && day <= hover) return "bg-primary-soft";
     if (rangeStart && !hover && value && day > rangeStart && day < value) return "bg-primary-soft";
@@ -163,7 +173,7 @@ export function DatePicker({ value, onChange, min, rangeStart, placeholder, clea
     return "hover:bg-primary-soft active:bg-primary-soft";
   };
   const pick = (day: string) => {
-    if (min && day < min) return;
+    if ((min && day < min) || (max && day > max)) return;
     onChange(day);
     setHover(null);
     setOpen(false);
@@ -178,7 +188,7 @@ export function DatePicker({ value, onChange, min, rangeStart, placeholder, clea
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <CalendarPopup
-            rect={rect} view={view} setView={setView} dayClass={dayClass} onDay={pick} onHover={setHover}
+            rect={rect} view={view} setView={setView} dayClass={dayClass} onDay={pick} onHover={setHover} yearFrom={yearFrom ?? (min ? Number(min.slice(0, 4)) : undefined)} yearTo={yearTo ?? (max ? Number(max.slice(0, 4)) : undefined)}
             footer={
               <div>
                 {rangeStart && (
@@ -190,8 +200,8 @@ export function DatePicker({ value, onChange, min, rangeStart, placeholder, clea
                   <button
                     type="button"
                     className="cb-btn-ghost px-3 py-1 text-xs disabled:opacity-40"
-                    disabled={!!min && localISO(new Date()) < min}
-                    title={min && localISO(new Date()) < min ? "Hôm nay chưa đến ngày sớm nhất được chọn" : undefined}
+                    disabled={(!!min && localISO(new Date()) < min) || (!!max && localISO(new Date()) > max)}
+                    title={min && localISO(new Date()) < min ? "Hôm nay chưa đến ngày sớm nhất được chọn" : max && localISO(new Date()) > max ? "Hôm nay đã qua ngày muộn nhất được chọn" : undefined}
                     onClick={() => { onChange(localISO(new Date())); setOpen(false); }}
                   >
                     Hôm nay
@@ -212,7 +222,7 @@ export function DatePicker({ value, onChange, min, rangeStart, placeholder, clea
 }
 
 // ---------- chon khoang ngay ----------
-export function DateRangePicker({ from, to, onChange, min, fromLabel, toLabel, className, fullWidth, variant = "input" }: {
+export function DateRangePicker({ from, to, onChange, min, max, yearFrom, yearTo, fromLabel, toLabel, className, fullWidth, variant = "input" }: {
   from: string;
   to: string;
   onChange: (from: string, to: string) => void;
@@ -239,7 +249,7 @@ export function DateRangePicker({ from, to, onChange, min, fromLabel, toLabel, c
     setOpen(true);
   };
   const pick = (day: string) => {
-    if (min && day < min) return;
+    if ((min && day < min) || (max && day > max)) return;
     if (!start) {
       setStart(day);
       return;
@@ -252,7 +262,7 @@ export function DateRangePicker({ from, to, onChange, min, fromLabel, toLabel, c
     setOpen(false);
   };
   const dayClass = (day: string) => {
-    if (min && day < min) return "cursor-not-allowed text-muted opacity-40";
+    if ((min && day < min) || (max && day > max)) return "cursor-not-allowed text-muted opacity-40";
     if (start && day === start) return "bg-primary font-bold text-white";
     if (!start && from && (day === from || day === to)) return "bg-primary font-bold text-white";
     if (!start && from && to && day > from && day < to) return "bg-primary-soft";
@@ -270,7 +280,7 @@ export function DateRangePicker({ from, to, onChange, min, fromLabel, toLabel, c
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <CalendarPopup
-            rect={rect} view={view} setView={setView} dayClass={dayClass} onDay={pick} onHover={setHover}
+            rect={rect} view={view} setView={setView} dayClass={dayClass} onDay={pick} onHover={setHover} yearFrom={yearFrom ?? (min ? Number(min.slice(0, 4)) : undefined)} yearTo={yearTo ?? (max ? Number(max.slice(0, 4)) : undefined)}
             footer={
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs text-muted">

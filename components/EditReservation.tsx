@@ -1,4 +1,5 @@
 "use client";
+// CASE20FIX-20261213 — Search/Edit kiem tra phong vat ly da gan tren ton moi.
 // EDITRES1 — Edit Reservation dung chung cho chi tiet don + panel danh sach.
 // Chi sua ky o; thong tin khach o tab Khach, yeu cau dac biet o chi tiet don.
 
@@ -7,11 +8,18 @@ import { DatePicker } from "@/components/DatePicker";
 import { getChannelName, type BaseRatePeriod, type FolioItem, type RatePlan, type Reservation, type RoomType, type TaxSnapshot } from "@/lib/mock-data";
 import {
   applyNightlyRates,
+  channelPreservedBreakdown,
+  channelSameNights,
+  editNightlyRatesFor,
   buildRoomTaxSnapshot,
   canEdit,
   computeTaxLines,
   folioExtrasTotal,
+  isCancelledOrNoShow,
+  issuedInvoiceEditWarning,
+  terminalFolioTotals,
   loadTaxTables,
+  loadFreshAvailabilityData, // CASE20FIX-20261213
   nightsBetween,
   priceBreakdown,
   roomsLeftRange,
@@ -51,8 +59,8 @@ type Result = {
   warnings: string[];
 };
 
-export function editFinalTotal(oldTotal: number, computedTotal: number, mode: EditPriceMode, stayUnchanged: boolean): number {
-  return stayUnchanged || mode === "override" ? oldTotal : computedTotal;
+export function editFinalTotal(oldTotal: number, computedTotal: number, mode: EditPriceMode, stayUnchanged: boolean, channelPreserved = false): number {
+  return stayUnchanged || channelPreserved || mode === "override" ? oldTotal : computedTotal;
 }
 export function canUseOverride(role: string | null, booking: Reservation): boolean {
   return role === "admin" && !booking.channexBookingId;
@@ -75,6 +83,8 @@ export default function EditReservation(props: {
   baseRatePeriods: BaseRatePeriod[];
   restrictions: StayRestrictions;
   folioItems: FolioItem[];
+  allFolioItems?: FolioItem[]; // CASE6FIX2-20261213
+  issuedInvoices?: { number: string }[]; // CASE11FIX-20261213
   today: string;
   role: string | null;
   currency?: string;
@@ -107,6 +117,8 @@ export default function EditReservation(props: {
   const [taxLoaded, setTaxLoaded] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [freshAvail, setFreshAvail] = useState<AvailabilityData>(props.availData); // CASE20FIX-20261213
+  const [searching, setSearching] = useState(false);
 
   useEffect(() => {
     let on = true;
@@ -119,10 +131,11 @@ export default function EditReservation(props: {
   }, [props.hotelId, booking.sourceId]);
 
   const criteriaDirty = JSON.stringify(criteria) !== JSON.stringify(searched);
+  const effectiveBooking = freshAvail.reservations.find((r) => r.id === booking.id) ?? booking; // CASE20FIX-20261213
   const dataWithoutSelf = useMemo<AvailabilityData>(() => ({
-    ...props.availData,
-    reservations: props.availData.reservations.filter((r) => r.id !== booking.id),
-  }), [props.availData, booking.id]);
+    ...freshAvail,
+    reservations: freshAvail.reservations.filter((r) => r.id !== booking.id),
+  }), [freshAvail, booking.id]);
 
   const results = useMemo<Result[]>(() => {
     const out: Result[] = [];
@@ -133,7 +146,7 @@ export default function EditReservation(props: {
       if (roomType.id === booking.roomTypeId && currentPlan && !plans.some((p) => p.id === currentPlan.id)) plans.push(currentPlan);
       for (const plan of plans) {
         const check = validateEdit({
-          data: props.availData,
+          data: freshAvail,
           checkIn: searched.checkIn,
           checkOut: searched.checkOut,
           adults: searched.adults,
@@ -143,19 +156,24 @@ export default function EditReservation(props: {
           plan,
           allPlans: props.ratePlans,
           overrides: props.priceOverrides,
-          nightlyRates: booking.nightlyRates ?? undefined,
+          // CASE3FIX-20261213: chi giu snapshot gia dem cu cho dung
+          // loai/goi/ngay hien tai; loai khac tinh theo goi rieng.
+          nightlyRates: editNightlyRatesFor(booking, roomType.id, plan.id, searched.checkIn, searched.checkOut),
           baseRatePeriods: props.baseRatePeriods,
           restrictions: props.restrictions,
           channelCode: booking.channelCode,
           isLongStay: booking.isLongStay,
           currency: props.currency,
           today: props.today,
-          booking,
+          booking: effectiveBooking,
         });
-        const breakdown = check.breakdown ?? applyNightlyRates(
+        const rawBreakdown = check.breakdown ?? applyNightlyRates(
           priceBreakdown(plan, props.ratePlans, searched.checkIn, searched.checkOut, searched.adults, searched.children, props.priceOverrides, props.baseRatePeriods, props.currency),
-          booking.nightlyRates,
+          editNightlyRatesFor(booking, roomType.id, plan.id, searched.checkIn, searched.checkOut),
         );
+        // CASE2FIX-20261213: ket qua Search cua don kenh cung so dem
+        // hien tong tien kenh cu, khong hien gia goi PMS ngay moi.
+        const breakdown = channelPreservedBreakdown(booking, searched.checkIn, searched.checkOut, rawBreakdown) ?? rawBreakdown;
         const left = roomsLeftRange(dataWithoutSelf, roomType.id, searched.checkIn, searched.checkOut, booking.channelCode);
         const typeBlock = booking.status === "in_house" && roomType.id !== booking.roomTypeId
           ? "Đơn đang ở không đổi loại phòng cho cả kỳ — dùng Tách kỳ cho các đêm còn lại."
@@ -174,17 +192,20 @@ export default function EditReservation(props: {
       }
     }
     return out.sort((a, b) => Number(b.ok) - Number(a.ok) || a.breakdown.grandTotal - b.breakdown.grandTotal);
-  }, [props, searched, dataWithoutSelf, booking]);
+  }, [props, searched, dataWithoutSelf, booking, freshAvail, effectiveBooking]);
 
   const draftPlan = props.ratePlans.find((p) => p.id === draft.ratePlanId);
-  const draftBreakdown = draftPlan
-    ? applyNightlyRates(priceBreakdown(draftPlan, props.ratePlans, draft.checkIn, draft.checkOut, draft.adults, draft.children, props.priceOverrides, props.baseRatePeriods, props.currency), booking.nightlyRates)
+  const rawDraftBreakdown = draftPlan
+    ? applyNightlyRates(priceBreakdown(draftPlan, props.ratePlans, draft.checkIn, draft.checkOut, draft.adults, draft.children, props.priceOverrides, props.baseRatePeriods, props.currency), editNightlyRatesFor(booking, draft.roomTypeId, draft.ratePlanId, draft.checkIn, draft.checkOut)) // CASE3FIX-20261213
+    : null;
+  const draftBreakdown = rawDraftBreakdown
+    ? channelPreservedBreakdown(booking, draft.checkIn, draft.checkOut, rawDraftBreakdown) ?? rawDraftBreakdown
     : null;
   const stayUnchanged = draft.checkIn === booking.checkIn && draft.checkOut === booking.checkOut &&
     draft.roomTypeId === booking.roomTypeId && draft.ratePlanId === booking.ratePlanId &&
     draft.adults === (booking.adults ?? booking.guests) && draft.children === (booking.children ?? 0);
   const computedTotal = draftBreakdown?.grandTotal ?? 0;
-  const finalTotal = editFinalTotal(booking.totalAmount, computedTotal, priceMode, stayUnchanged);
+  const finalTotal = editFinalTotal(booking.totalAmount, computedTotal, priceMode, stayUnchanged, channelSameNights(booking, draft.checkIn, draft.checkOut));
   const difference = finalTotal - booking.totalAmount;
   const overrideAllowed = canUseOverride(props.role, booking);
   const draftChanged = !stayUnchanged;
@@ -199,13 +220,13 @@ export default function EditReservation(props: {
   const extrasTotal = folioExtrasTotal(props.folioItems);
   const balance = finalTotal + extrasTotal + taxLines.vatService + taxLines.roomExclusive - booking.paidAmount - (booking.transferredAmount ?? 0);
 
-  function runSearch() {
+  async function runSearch() {
     setError("");
     if (!criteria.checkIn || !criteria.checkOut || criteria.checkOut <= criteria.checkIn) {
       setError("Ngày đi phải sau ngày đến.");
       return;
     }
-    if (criteria.adults < 1 || criteria.children < 0) {
+    if (!Number.isFinite(criteria.adults) || criteria.adults < 1 || !Number.isFinite(criteria.children) || criteria.children < 0) { // CASE5FIX-20261213
       setError("Phải có ít nhất 1 người lớn và số trẻ em không âm.");
       return;
     }
@@ -214,6 +235,15 @@ export default function EditReservation(props: {
       setError(editable.error ?? "Không sửa được đơn này.");
       return;
     }
+    // CASE20FIX-20261213: Search tren ton/phong moi nhat.
+    setSearching(true);
+    const fresh = await loadFreshAvailabilityData(props.hotelId, props.availData.checkInTime);
+    setSearching(false);
+    if (!fresh.data) {
+      setError(`Không kiểm tra được tồn phòng mới nhất (${fresh.error ?? "lỗi tải dữ liệu"}) — chưa Search để tránh báo còn phòng giả. [CASE20FIX-20261213]`);
+      return;
+    }
+    setFreshAvail(fresh.data);
     setSearched(criteria);
   }
 
@@ -236,12 +266,18 @@ export default function EditReservation(props: {
   }
 
   async function save() {
+    // CASE5FIX-20261213: ban nhap 0 nguoi lon khong bao gio luu duoc,
+    // ke ca khi tieu chi Search bi sua sau khi da Update.
+    if (!Number.isFinite(draft.adults) || draft.adults < 1) return setError("Phải có ít nhất 1 người lớn.");
+    if (!Number.isFinite(draft.children) || draft.children < 0) return setError("Số trẻ em không âm.");
     if (!draftPlan || !draftBreakdown) return setError("Chưa chọn gói giá hợp lệ.");
     if (criteriaDirty) return setError("Tiêu chí Search đã đổi nhưng chưa bấm Search/Update — bản nháp chưa gồm thay đổi đó.");
     if (selectedKey !== `${draft.roomTypeId}|${draft.ratePlanId}` || searched.checkIn !== draft.checkIn || searched.checkOut !== draft.checkOut || searched.adults !== draft.adults || searched.children !== draft.children)
       return setError("Lựa chọn trong kết quả Search chưa vào bản nháp — bấm Update trước khi Save Updates.");
     if (priceMode === "override" && !overrideAllowed) return setError("Override giữ giá cũ chỉ admin làm được; đơn kênh không sửa giá tay.");
     if (taxMode === "recalculate" && !newTaxSnapshot) return setError("Chưa tải được bảng thuế hiện tại — giữ cấu hình thuế hiện tại hoặc tải lại trang.");
+    const invWarn = issuedInvoiceEditWarning(props.issuedInvoices ?? []);
+    if (invWarn && draftChanged && !(await props.askConfirm(`${invWarn}\n\nVẫn Save Updates?`, "Save Updates"))) return setError("Chưa lưu — kiểm tra hoá đơn đã xuất trước khi sửa đơn.");
     setSaving(true);
     const err = await props.onSave({
       ...draft,
@@ -275,9 +311,12 @@ export default function EditReservation(props: {
         <button type="button" onClick={props.onCancel} aria-label="Đóng Edit Reservation" className="cb-btn-ghost flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sm">✕</button>
       </div>
 
+      {issuedInvoiceEditWarning(props.issuedInvoices ?? []) && (
+        <p className="mb-4 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">⚠ {issuedInvoiceEditWarning(props.issuedInvoices ?? [])}</p>
+      )}
       {booking.channexBookingId && (
         <p className="mb-4 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">
-          Đơn kênh {getChannelName(booking.channelCode)}: đổi ngày giữ nguyên số đêm sửa trong PMS được; đổi số đêm phải request trên kênh rồi kéo đơn về. Không Override giá kênh.
+          Đơn kênh {getChannelName(booking.channelCode)}: đổi ngày giữ nguyên số đêm sửa trong PMS được và giữ nguyên tổng tiền kênh; đổi số đêm phải request trên kênh rồi kéo đơn về. Không Override giá kênh. [CASE2FIX-20261213]
         </p>
       )}
 
@@ -296,7 +335,7 @@ export default function EditReservation(props: {
               >
                 <span className="block font-semibold text-ink">{roomTypeName(item.roomTypeId)}{item.roomNumbers.length ? ` · Phòng ${item.roomNumbers.join(", ")}` : " · Chưa gán phòng"}</span>
                 <span className="mt-1 block text-xs text-muted">{fmtDate(item.checkIn)} → {fmtDate(item.checkOut)} · {nightsBetween(item.checkIn, item.checkOut)} đêm · {item.adults ?? item.guests} người lớn{(item.children ?? 0) > 0 ? `, ${item.children} trẻ em` : ""}</span>
-                <span className="mt-1 block text-xs text-muted">{current ? "Đang sửa" : props.accommodations.length > 1 ? `Phòng/đoạn ${index + 1} · bấm để mở` : ""} · {props.formatMoney(item.totalAmount)}</span>
+                <span className="mt-1 block text-xs text-muted">{current ? "Đang sửa" : props.accommodations.length > 1 ? `Phòng/đoạn ${index + 1} · bấm để mở` : ""} · {props.formatMoney(isCancelledOrNoShow(item) ? terminalFolioTotals(item, (props.allFolioItems ?? props.folioItems).filter((f) => f.reservationId === item.id)).totalDue : item.totalAmount)}{isCancelledOrNoShow(item) ? ` (trước ${item.status === "cancelled" ? "huỷ" : "không đến"} ${props.formatMoney(item.totalAmount)})` : ""}</span>
               </button>
             );
           })}
@@ -323,9 +362,10 @@ export default function EditReservation(props: {
                 <span className="mb-1 block text-xs font-medium text-muted">Trẻ em</span>
                 <input type="number" min={0} className={inputCls} value={criteria.children} onChange={(e) => setCriteria((c) => ({ ...c, children: Number(e.target.value) }))} />
               </label>
-              <button type="button" onClick={runSearch} className="cb-btn-primary self-end px-5 py-2.5 text-sm">Search</button>
+              <button type="button" onClick={() => void runSearch()} disabled={searching} className="cb-btn-primary self-end px-5 py-2.5 text-sm disabled:opacity-60">{searching ? "Đang kiểm tra…" : "Search"}</button>
             </div>
             {criteriaDirty && <p className="mt-2 text-xs text-warning">Tiêu chí đã đổi — bấm Search để cập nhật kết quả.</p>}
+            {(!Number.isFinite(criteria.adults) || criteria.adults < 1) && <p className="mt-2 text-xs font-medium text-danger">Phải có ít nhất 1 người lớn.</p>}
           </section>
 
           <section className="space-y-2">

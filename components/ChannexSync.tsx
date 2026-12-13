@@ -1,6 +1,6 @@
 "use client";
 
-// NATEUI22 — components/ChannexSync.tsx (the "Dong bo ARI" — full sync thu cong)
+// CHANNEW1 — nghe su kien thiet lap xong de mo nut dong bo ngay, khong can tai lai trang.
 // Tinh gia tri bang lib/channex-compute (dung chung voi hang doi tu dong) cho cua so 30 ngay tu hom nay, gui qua /api/channex/sync.
 // Doi sang token toi gian 2026-11-21.
 
@@ -25,14 +25,17 @@ export default function ChannexSync() {
   const [days, setDays] = useState(30);
 
   useEffect(() => {
-    (async () => {
+    const loadProperty = async () => {
       const { data } = await supabase
         .from("channel_connections").select("external_property_id")
-        .eq("hotel_id", HOTEL_ID).eq("provider", "channex").single();
+        .eq("hotel_id", HOTEL_ID).eq("provider", "channex").maybeSingle();
       setPropertyId(data?.external_property_id ?? null);
       setLoading(false);
-    })();
-  }, []);
+    };
+    void loadProperty();
+    window.addEventListener("channex-setup-complete", loadProperty);
+    return () => window.removeEventListener("channex-setup-complete", loadProperty);
+  }, [HOTEL_ID]);
 
   async function runSync() {
     if (!propertyId) return;

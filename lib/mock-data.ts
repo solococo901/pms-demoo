@@ -485,6 +485,10 @@ export type Reservation = {
   extrasTotal?: number; // tong dich vu them trong folio (de tinh dung so con no khi tra phong)
   channelDue?: number; // phan tien phong kenh con no (sau khi tru tien kenh da tra + da chuyen)
   tags?: string[]; // nhan cua khach (VIP, Khach quen...) — tu ho so khach (guest_profiles)
+  lateCheckoutStatus?: "requested" | "approved" | "free" | "declined"; // CASE23FIX-20261213
+  lateCheckoutTime?: string;
+  lateCheckoutFee?: number;
+  lateCheckoutFolioItemId?: string | null;
 };
 
 // ---------- KHACH (GUEST2): tach ho/ten + khach di cung ----------

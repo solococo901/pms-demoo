@@ -1,3 +1,4 @@
+// CASE24FIX-20261213 — so du doan gom thue cong them tren doanh thu phong.
 // SPLITFIX1 — lib/split-stay.ts (tach ky o + gop lai, kieu Cloudbeds)
 // 1 ky o chia thanh nhieu doan noi ngay nhau, moi doan la 1 don rieng
 // chung split_stay_id. Gia da chot snapshot tung dem (khong tinh lai
@@ -15,12 +16,13 @@ import {
   netPaidBySource,
   nightsBetween,
   priceBreakdown,
-  roomExclusiveAmount,
+  roomExclusiveAmountWithItems,
   roomFits,
   roomsLeftRange,
   splitNeighborsOf,
   standardPlanFor,
   stayLengthError,
+  terminalFolioTotals,
   type AvailabilityData,
   type PriceBreakdown,
   type RuleResult,
@@ -593,13 +595,15 @@ export function splitCancelPlan(booking: Reservation, all: Reservation[], folioI
 // So con no cua 1 doan: phong + dich vu + VAT dich vu + thue cong them
 // tren phong - da thu - da chuyen AR.
 export function segmentBalanceDue(segment: Reservation, folioItems: FolioItem[]): number {
-  if (segment.status === "cancelled" || segment.status === "no_show") return 0;
   const items = folioItems.filter((f) => f.reservationId === segment.id);
+  // CASE6FIX-20261213: doan huy/no-show con phi ghi tay thi van con no.
+  if (segment.status === "cancelled" || segment.status === "no_show")
+    return terminalFolioTotals(segment, items).balance;
   return (
     segment.totalAmount +
     folioExtrasTotal(items) +
     folioServiceVatTotal(items) +
-    roomExclusiveAmount(segment) -
+    roomExclusiveAmountWithItems(segment, items) -
     segment.paidAmount -
     (segment.transferredAmount ?? 0)
   );

@@ -1,5 +1,5 @@
 "use client";
-// SPLITFIX1 — rate_prices ORDER BY rate_plan_id, date khi phan trang.
+// CHANNEW2 — upsert ma property cho khach san moi; chan tao property trung khi loai phong/goi da co ma Channex ma property bi mat mapping.
 
 // SETUP5 — components/ChannexSetup.tsx (thiet lap Channex ro rang hon)
 // Viet lai giao dien thanh 3 buoc co danh so (Khach san -> Loai phong -> Goi gia tung kenh), gom goi theo kenh
@@ -146,6 +146,7 @@ export default function ChannexSetup() {
   });
   const derivedMissing = plans.filter((p) => p.derived && !p.channexId && !isWebsiteDerived(p));
   const nothingToDo = !!propertyId && missingTypes.length === 0 && missingPlans.length === 0 && derivedMissing.length === 0;
+  const orphanMapping = !propertyId && (types.some((t) => !!t.channexId) || plans.some((p) => !!p.channexId));
 
   // Buoc A — tao khach san (neu chua co) + loai phong + goi chuan con thieu tren Channex.
   // Tra ve ten cac muc da tao, loi (neu co) va ma khach san hieu luc (moi tao hoac da co).
@@ -180,9 +181,16 @@ export default function ChannexSetup() {
     let effPropertyId = propertyId;
     if (data.propertyId && data.propertyId !== propertyId) {
       effPropertyId = data.propertyId;
-      await supabase.from("channel_connections")
-        .update({ external_property_id: data.propertyId, status: "connected" })
-        .eq("hotel_id", HOTEL_ID).eq("provider", "channex");
+      const { error: connError } = await supabase.from("channel_connections").upsert({
+        id: `conn-${HOTEL_ID}-channex`,
+        hotel_id: HOTEL_ID,
+        account_id: "11111111-1111-1111-1111-111111111111",
+        provider: "channex",
+        environment: data.env ?? "staging",
+        external_property_id: data.propertyId,
+        status: "connected",
+      }, { onConflict: "id" });
+      if (connError) return { created, errors: [`Đã tạo property trên Channex nhưng chưa lưu được mã property vào PMS: ${connError.message}`], propertyId: effPropertyId };
       created.push(`Khách sạn ${hotelName || HOTEL_ID}`);
     }
     for (const [pmsId, cid] of Object.entries(data.roomTypeIds ?? {})) {
@@ -273,6 +281,7 @@ export default function ChannexSetup() {
       allErrors.push(...derived.errors);
     }
     await load();
+    window.dispatchEvent(new Event("channex-setup-complete"));
     setBusy(false);
     setErrors(allErrors);
     if (allCreated.length > 0 && allErrors.length === 0) {
@@ -353,12 +362,13 @@ export default function ChannexSetup() {
           <div className="mt-4 flex items-center gap-3">
             <button
               onClick={runAllMissing}
-              disabled={busy || nothingToDo}
+              disabled={busy || nothingToDo || orphanMapping}
               className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-60"
             >
               {busy ? "Đang tạo trên Channex..." : nothingToDo ? "Đã thiết lập đủ" : "Tạo phần còn thiếu trên Channex"}
             </button>
             {nothingToDo && <span className="text-sm text-success">Đã đủ — giá và tồn phòng đã có thể gửi lên Channex.</span>}
+            {orphanMapping && <span className="text-sm text-danger">Loại phòng/gói giá đã có mã Channex nhưng PMS chưa nhớ mã property. Không bấm tạo nữa để tránh sinh property trùng; cần gắn lại đúng property cũ.</span>}
           </div>
           {msg && <p className="mt-3 rounded-lg bg-success-soft px-3 py-2 text-sm text-success">{msg}</p>}
           {errors.length > 0 && (

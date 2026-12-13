@@ -4,6 +4,7 @@
 // Phong theo trang thai don phong, phong tra hom nay len dau; doi sang token toi gian 2026-11-21.
 // Le tan / Buong phong doi duoc trang thai nho SQL 22; trang Loai phong van chi admin.
 // HKCHAN1 — doi "Ngung ban" thi bao Channex tinh lai ton 365 ngay.
+// CASE13FIX-20261213 — don dang o hien "Dang o", khong phai "Khach den".
 
 import { useEffect, useMemo, useState } from "react";
 import { useParams } from "next/navigation";
@@ -176,20 +177,19 @@ export default function HousekeepingPage() {
         const roomNumber = roomOfStay[s.id];
         if (!roomNumber) return;
         const current =
-          (s.status === "confirmed" || s.status === "in_house") &&
-          s.checkIn <= today &&
-          today < s.checkOut;
+          (s.status === "in_house" && today <= s.checkOut) ||
+          (s.status === "confirmed" && s.checkIn <= today && today < s.checkOut);
         const checkedOutToday = s.status === "checked_out" && (s.checkOut === today || checkoutDayByRes[s.id] === today);
         if (!current && !checkedOutToday) return;
         const prev = mv[roomNumber];
         if (prev && prev.kind !== "checkedout") return;
         if (current) {
           const kind: MoveKind =
-            s.checkIn === today
-              ? "arrival"
-              : s.checkOut === today
+            s.status === "in_house"
+              ? s.checkOut === today
                 ? "departure"
-                : "stayover";
+                : "stayover"
+              : "arrival";
           const label =
             kind === "arrival"
               ? "Khách đến"

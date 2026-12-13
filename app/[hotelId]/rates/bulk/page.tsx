@@ -683,7 +683,7 @@ export default function BulkRatesPage() {
   const roomTypeOf = (num: string) => roomsDb.find((r) => r.number === num)?.roomTypeId;
   function availOn(typeId: string, date: string): number {
     const typeRooms = roomsDb.filter((r) => r.roomTypeId === typeId);
-    const sellable = typeRooms.filter((r) => !roomBlockOn(roomBlocksDb, r.number, date, "out_of_order")).length;
+    const sellable = typeRooms.filter((r) => r.housekeepingStatus !== "out_of_order" && !roomBlockOn(roomBlocksDb, r.number, date, "out_of_order")).length; // CASE18FIX-20261213
     const held = typeRooms.filter((r) => holdOn(holdsDb, r.number, date)).length;
     let used = 0;
     for (const r of reservationsDb) {

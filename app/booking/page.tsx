@@ -1,4 +1,5 @@
 "use client";
+// CASE11FIX-20261213 — kiem tra SDT dat online.
 // LOGINHOME2 — link danh sach khach san ve /hotels. Nen SPLITFIX1 — loader phan trang ORDER BY on dinh (ca kiem tra lai luc xac nhan).
 // ============================================================
 // FILE 12 — app/booking/page.tsx (Cloudbeds style)
@@ -40,7 +41,7 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { DEFAULT_PAYMENT_METHODS, DEFAULT_TAXES, extraFeesPerNight, resolvePlanPrice, splitGuestName, type BaseRatePeriod, type InventoryBlock, type PaymentMethod, type RatePlan, type Reservation, type Room, type RoomBlock, type RoomHold, type RoomType, type SourceTaxAssignment, type TaxFee } from "@/lib/mock-data";
 import { formatMoney } from "@/lib/money";
-import { arrivalError, buildRoomTaxSnapshot, defaultRoomTaxSnapshot, departureError, isHoldLive, loadTaxTables, roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
+import { arrivalError, buildRoomTaxSnapshot, defaultRoomTaxSnapshot, departureError, isHoldLive, loadTaxTables, phoneError, roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
@@ -362,8 +363,11 @@ export default function BookingPage() {
   const grandTotal = total + feesTotal;
 
   async function confirm() {
+    // CASE5FIX-20261213: 0 khach (0 nguoi lon) khong dat duoc,
+    // khong am tham chuan hoa thanh 1.
+    if (!Number.isFinite(guests) || guests < 1) return setError("Phải có ít nhất 1 người lớn.");
     if (!guestName.trim()) return setError("Chưa nhập họ tên.");
-    if (!guestPhone.trim()) return setError("Chưa nhập số điện thoại.");
+    const pErr = phoneError(guestPhone, true); if (pErr) return setError(pErr);
     if (guestEmail.trim() && !guestEmail.includes("@")) return setError("Email chưa đúng định dạng — cần có @.");
     if (!plan || !planType) return;
     setError("");
@@ -643,8 +647,9 @@ export default function BookingPage() {
                     const sum = nightsList.reduce((s, d) => s + priceFor(p, d, plansDb, priceOverrides, basePeriodsDb), 0) + pFees.total * nightsList.length;
                     const unpriced = nightsList.filter((d) => resolvePlanPrice(p, d, plansDb, priceOverrides, basePeriodsDb) === undefined);
                     const tooManyGuests = guests > type.maxOccupancy;
+                    const noGuest = !Number.isFinite(guests) || guests < 1; // CASE5FIX-20261213
                     const blockErr = arrivalError(restrictionsDb, p.id, checkIn) ?? departureError(restrictionsDb, p.id, checkOut);
-                    const disabled = left <= 0 || nights === 0 || unpriced.length > 0 || tooManyGuests || !!blockErr;
+                    const disabled = left <= 0 || nights === 0 || unpriced.length > 0 || tooManyGuests || noGuest || !!blockErr; // CASE5FIX-20261213
                     return (
                       <div key={p.id} className="flex items-center justify-between rounded-lg border border-[var(--cb-bg)] px-4 py-3">
                         <div>
@@ -655,6 +660,9 @@ export default function BookingPage() {
                           )}
                           {tooManyGuests && (
                             <div className="mt-1 text-xs font-medium text-[#e5484d]">Quá sức chứa — loại phòng này ở tối đa {type.maxOccupancy} khách.</div>
+                          )}
+                          {noGuest && (
+                            <div className="mt-1 text-xs font-medium text-[#e5484d]">Phải có ít nhất 1 người lớn.</div>
                           )}
                           {blockErr && (
                             <div className="mt-1 text-xs font-medium text-[#e5484d]">{blockErr}</div>
@@ -690,14 +698,14 @@ export default function BookingPage() {
           <p className="mt-1 text-sm text-[var(--cb-muted)]">{planType?.name} · {plan.name.replace("WEB - ", "")} · {fmtDate(checkIn)} → {fmtDate(checkOut)} · {nights} đêm · {guests} khách</p>
           <div className="mt-4 grid gap-3 sm:grid-cols-2">
             <label className="text-sm text-[var(--cb-text)]">Họ tên *<input value={guestName} onChange={(e) => setGuestName(e.target.value)} className={`${inputCls} mt-1 w-full`} placeholder="VD: Nguyễn Văn A" /></label>
-            <label className="text-sm text-[var(--cb-text)]">Số điện thoại *<input value={guestPhone} onChange={(e) => setGuestPhone(e.target.value)} className={`${inputCls} mt-1 w-full`} /></label>
+            <label className="text-sm text-[var(--cb-text)]">Số điện thoại *<input value={guestPhone} onChange={(e) => setGuestPhone(e.target.value)} placeholder="VD: 0901234567 hoặc +84 901 234 567" inputMode="tel" className={`${inputCls} mt-1 w-full`} /></label>
             <label className="text-sm text-[var(--cb-text)] sm:col-span-2">Email<input value={guestEmail} onChange={(e) => setGuestEmail(e.target.value)} className={`${inputCls} mt-1 w-full`} /></label>
             <label className="text-sm text-[var(--cb-text)] sm:col-span-2">Yêu cầu đặc biệt<input value={note} onChange={(e) => setNote(e.target.value)} className={`${inputCls} mt-1 w-full`} placeholder="Tầng cao, phòng yên tĩnh..." /></label>
           </div>
           {error && <p className="mt-3 text-sm text-[#e5484d]">{error}</p>}
           <div className="mt-5 flex gap-2">
             <button onClick={() => setStep(1)} className="cb-btn-ghost px-4 py-2.5 text-sm">← Quay lại</button>
-            <button onClick={() => { if (!guestName.trim() || !guestPhone.trim()) return setError("Nhập họ tên và số điện thoại trước khi tiếp tục."); if (guestEmail.trim() && !guestEmail.includes("@")) return setError("Email chưa đúng định dạng — cần có @."); setError(""); setStep(3); }} className="cb-btn-primary flex-1 py-2.5 text-sm">
+            <button onClick={() => { if (!guestName.trim()) return setError("Nhập họ tên trước khi tiếp tục."); const pErr = phoneError(guestPhone, true); if (pErr) return setError(pErr); if (guestEmail.trim() && !guestEmail.includes("@")) return setError("Email chưa đúng định dạng — cần có @."); setError(""); setStep(3); }} className="cb-btn-primary flex-1 py-2.5 text-sm">
               Tiếp tục thanh toán →
             </button>
           </div>

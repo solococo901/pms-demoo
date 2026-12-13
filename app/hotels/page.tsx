@@ -1,6 +1,6 @@
 "use client";
 
-// LOGINHOME1 — app/hotels/page.tsx (trang danh sach khach san)
+// CHANNEW2 — tao khach san xong tao luon dong ket noi Channex rong de lan thiet lap dau tu gan property.
 // Bang STT / Ten / Ma / Dia chi / Trang thai / Thao tac; "Truy cap" chon khach san do roi ve dashboard cua no; them khach san moi + Quan li ho so chi hien voi admin.
 // Doi sang token toi gian 2026-11-21.
 
@@ -101,6 +101,18 @@ export default function HotelsPage() {
       profile: { phone: form.phone.trim(), email: form.email.trim() },
     });
     if (error) { showToast("Tạo khách sạn trong cơ sở dữ liệu không thành công: " + error.message, "error"); return; }
+    const { error: connError } = await supabase.from("channel_connections").upsert({
+      id: `conn-${id}-channex`,
+      hotel_id: id,
+      account_id: ACCOUNT_ID,
+      provider: "channex",
+      environment: "staging",
+      external_property_id: null,
+      status: "disconnected",
+    }, { onConflict: "id" });
+    if (connError) {
+      showToast("Đã tạo khách sạn nhưng chưa tạo được dòng kết nối Channex: " + connError.message, "error");
+    }
     setHotels((p) => [
       ...p,
       { id, code: code || undefined, name: form.name.trim(), address: form.address.trim() || "—" },

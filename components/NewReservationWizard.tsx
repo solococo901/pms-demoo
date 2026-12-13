@@ -1,4 +1,6 @@
 "use client";
+// CASE16FIX-20261213 — don vua tao khong tinh ton 2 lan.
+// CASE11FIX-20261213 — kiem tra SDT + ngay sinh 1926-nay.
 // FIX33 — components/NewReservationWizard.tsx (Tao don 5 buoc); tong ket tao don: chua thue + VAT = tong.
 // Chon goi chuan nhu luoi gia: goi goc room_only truoc, roi goi suy ra theo cong thuc kenh.
 // Buoc 1 them tung phong vao gio (moi phong = 1 don rieng); buoc 2-4 xac nhan, khach, dich vu them; buoc 5 Payment chua lam.
@@ -42,6 +44,8 @@ import {
   LONG_STAY_NIGHTS,
   arrivalError,
   departureError,
+  dobError,
+  phoneError,
   roomFits,
   roomVatOfSnapshot,
   roomsLeftRange,
@@ -181,6 +185,7 @@ export default function NewReservationWizard({
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
   const [createdCodes, setCreatedCodes] = useState<string[]>([]);
+  const [localCreated, setLocalCreated] = useState<Reservation[]>([]);
   // Giu phong dang chuyen thanh don (mo tu Lich phong): loai no ra khoi
   // ton khi kiem tra, de phong giu khong tu chan chinh no.
   const [convertHold, setConvertHold] = useState<RoomHold | null>(null);
@@ -190,6 +195,9 @@ export default function NewReservationWizard({
 
   // Ngay hom nay that theo gio dia phuong (tinh o client, sau khi mount).
   useEffect(() => {
+    // CASE16FIX-20261213: khong nap don vua tao tu sessionStorage — khi mo lai
+    // wizard, DB da co cac don do, nap them se tinh ton 2 lan va bao het phong gia.
+    try { window.sessionStorage.removeItem(`pms-wizard-created-${hotelId}`); } catch { /* bo qua */ }
     const t = localToday();
     setTodayStr(t);
     setCheckIn(t);
@@ -326,10 +334,14 @@ export default function NewReservationWizard({
   // FIN1 — dung ham tien chung (VND lam tron nghin, USD 2 so thap phan).
   const money = (n: number) => formatMoney(n, currency);
 
-  const avail: AvailabilityData = useMemo(
-    () => ({ rooms, reservations, blocks: roomBlocks, invBlocks, holds: convertHold ? holds.filter((h) => h.id !== convertHold.id) : holds }),
-    [rooms, reservations, roomBlocks, invBlocks, holds, convertHold],
-  );
+  const avail: AvailabilityData = useMemo(() => {
+    // CASE16FIX-20261213: don vua tao chi giu tam trong lan mo wizard nay de
+    // khong dat vuot ton truoc khi tai lai trang; neu danh sach DB da co ma
+    // don do thi khong cong them lan nua.
+    const dbIds = new Set(reservations.map((r) => r.id));
+    const merged = [...reservations, ...localCreated.filter((r) => !dbIds.has(r.id))];
+    return { rooms, reservations: merged, blocks: roomBlocks, invBlocks, holds: convertHold ? holds.filter((h) => h.id !== convertHold.id) : holds };
+  }, [rooms, reservations, localCreated, roomBlocks, invBlocks, holds, convertHold]);
 
   const plansFor = (channelCode: string, roomTypeId: string) =>
     ratePlans.filter((p) => p.channelCode === channelCode && p.roomTypeId === roomTypeId);
@@ -428,6 +440,10 @@ export default function NewReservationWizard({
     const plan = offer.plan;
     if (!plan || !offer.bd || offer.bd.unpriced.length > 0) return;
     const g = offer.guests;
+    // CASE5FIX-20261213: 0 nguoi lon thi khong them phong duoc —
+    // truoc day ADD van bam duoc va o chon hien 1 nen tuong da chuan hoa.
+    if (!Number.isFinite(g.adults) || g.adults < 1) return setError("Phải có ít nhất 1 người lớn.");
+    if (!Number.isFinite(g.children) || g.children < 0) return setError("Số trẻ em không âm.");
     if (g.adults + g.children > offer.type.maxOccupancy) return;
     const already = cart.filter((i) => i.roomTypeId === offer.type.id).length;
     if (already >= offer.left) return; // da them het so phong con trong cua loai nay
@@ -534,7 +550,8 @@ export default function NewReservationWizard({
 
   function goStep4() {
     if (!guestName.trim()) return setError("Chưa nhập họ tên khách.");
-    if (!guestPhone.trim()) return setError("Chưa nhập số điện thoại khách.");
+    const pErr = phoneError(guestPhone, true); if (pErr) return setError(pErr);
+    const dErr = dobError(guestDob, localToday()); if (dErr) return setError(dErr);
     if (guestEmail.trim() && !guestEmail.includes("@")) return setError("Email chưa đúng định dạng — cần có @.");
     setError("");
     setStep(4);
@@ -549,6 +566,8 @@ export default function NewReservationWizard({
   }
 
   async function createBooking() {
+    const pErr = phoneError(guestPhone, true); if (pErr) return setError(pErr);
+    const dErr = dobError(guestDob, localToday()); if (dErr) return setError(dErr);
     if (cart.length === 0) return setError("Chưa thêm phòng nào — bấm ADD ở bước 1.");
     // Dich vu them dang de don gia 0₫: hoi lai truoc khi tao — co the
     // la quen nhap gia, cung co the la dich vu mien phi co chu y.
@@ -581,6 +600,7 @@ export default function NewReservationWizard({
       // nam o folio_items, cong vao day thi folio tinh 2 lan (FIX11).
       const total = bd ? bd.roomTotal + bd.feesTotal : 0;
       const code = isGroup ? (idx === 0 ? mainCode : `${mainCode}-${idx + 1}`) : newCode();
+      const lateAddon = addOns.find((a) => a.name === "Trả phòng muộn" && addonAmount(a) > 0); // CASE23FIX-20261213
       const { error: dbErr } = await supabase.from("reservations").insert({
         id: code,
         hotel_id: hotelId,
@@ -612,6 +632,7 @@ export default function NewReservationWizard({
         paid_amount: 0,
         status: item.status,
         note: note.trim() || null,
+        ...(lateAddon ? { late_checkout_status: "requested", late_checkout_time: "16:00", late_checkout_fee: addonAmount(lateAddon) } : {}), // CASE23FIX-20261213
         booked_at: todayStr || localToday(),
       });
       if (dbErr) {
@@ -660,6 +681,7 @@ export default function NewReservationWizard({
       if (addonRows.length > 0) {
         const { error: fiErr } = await supabase.from("folio_items").insert(addonRows);
         if (fiErr) showToast("Đơn đã tạo nhưng lưu dịch vụ thêm không thành công: " + fiErr.message, "error");
+        else if (lateAddon) { const lateRow = addonRows[addOns.filter((a) => addonAmount(a) > 0).findIndex((a) => a.name === "Trả phòng muộn")]; if (lateRow) await supabase.from("reservations").update({ late_checkout_folio_item_id: lateRow.id }).eq("id", code); } // CASE23FIX-20261213
       }
     }
     if (convertHold) {
@@ -685,6 +707,7 @@ export default function NewReservationWizard({
       });
       setExtendSource(null);
     }
+    setLocalCreated((prev) => { const next = [...prev, ...cart.map((item, i) => ({ id: codes[i], guestName: guestName.trim(), guestPhone: guestPhone.trim(), channelCode: source, paymentCollector: collector, roomNumbers: item.roomNumber ? [item.roomNumber] : [], roomTypeId: item.roomTypeId, ratePlanId: item.planId, checkIn, checkOut, guests: item.adults + item.children, adults: item.adults, children: item.children, totalAmount: 0, paidAmount: 0, status: item.status, createdAt: todayStr || localToday() } as Reservation))]; return next; });
     queueChannexDates(stayDates(checkIn, checkOut));
     setCreating(false);
     setCreatedCodes(codes);
@@ -1020,11 +1043,12 @@ export default function NewReservationWizard({
                   {offers.map((o) => {
                     const g = o.guests;
                     const overCapacity = g.adults + g.children > o.type.maxOccupancy;
+                    const noAdult = !Number.isFinite(g.adults) || g.adults < 1 || !Number.isFinite(g.children) || g.children < 0; // CASE5FIX-20261213
                     const noPlan = !o.plan;
                     const unpriced = o.bd !== null && o.bd.unpriced.length > 0;
                     const already = cart.filter((i) => i.roomTypeId === o.type.id).length;
                     const soldOut = o.left - already < 1;
-                    const disabled = noPlan || unpriced || soldOut || overCapacity || !!o.blockErr;
+                    const disabled = noPlan || unpriced || soldOut || overCapacity || noAdult || !!o.blockErr; // CASE5FIX-20261213
                     const shownBd = o.bd ? applyNightlyRates(o.bd, rateEdits[o.type.id]) : null;
                     const shownMin =
                       shownBd && shownBd.perNight.length > 0
@@ -1061,6 +1085,9 @@ export default function NewReservationWizard({
                           {overCapacity && (
                             <div className="mt-1 text-xs text-danger">Quá sức chứa loại phòng này.</div>
                           )}
+                          {noAdult && (
+                            <div className="mt-1 text-xs text-danger">Phải có ít nhất 1 người lớn.</div>
+                          )}
                         </div>
                         <div className="flex flex-wrap items-center gap-3">
                           <label className="text-xs text-muted">
@@ -1070,6 +1097,7 @@ export default function NewReservationWizard({
                               onChange={(e) => setRowGuests((prev) => ({ ...prev, [o.type.id]: { ...g, adults: Number(e.target.value) } }))}
                               className={`${inputCls} ml-1 w-16 px-2 py-1.5`}
                             >
+                              {g.adults < 1 && <option value={g.adults}>{g.adults}</option>}
                               {Array.from({ length: cap }, (_, i) => i + 1).map((n) => (<option key={n} value={n}>{n}</option>))}
                             </select>
                           </label>
@@ -1080,6 +1108,7 @@ export default function NewReservationWizard({
                               onChange={(e) => setRowGuests((prev) => ({ ...prev, [o.type.id]: { ...g, children: Number(e.target.value) } }))}
                               className={`${inputCls} ml-1 w-16 px-2 py-1.5`}
                             >
+                              {g.children < 0 && <option value={g.children}>{g.children}</option>}
                               {Array.from({ length: cap + 1 }, (_, i) => i).map((n) => (<option key={n} value={n}>{n}</option>))}
                             </select>
                           </label>
@@ -1199,6 +1228,9 @@ export default function NewReservationWizard({
                         Không còn phòng trống phù hợp để gán ngay — cứ tạo đơn chưa gán, gán sau trên lịch khi có phòng.
                       </p>
                     )}
+                    {(!Number.isFinite(item.adults) || item.adults < 1) && (
+                      <p className="rounded-lg bg-danger-soft px-3 py-2 text-xs text-danger">Phải có ít nhất 1 người lớn.</p>
+                    )}
                     {warns.length > 0 && (
                       <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">{warns.join(" ")}</p>
                     )}
@@ -1246,7 +1278,7 @@ export default function NewReservationWizard({
               </div>
               <div className="flex gap-2">
                 <button onClick={() => goTo(1)} className="cb-btn-ghost px-4 py-2.5 text-sm">← Quay lại</button>
-                <button onClick={goStep3} className="cb-btn-primary flex-1 py-2.5 text-sm">Tiếp tục → Guests</button>
+                <button onClick={goStep3} disabled={cart.some((i) => !Number.isFinite(i.adults) || i.adults < 1 || !Number.isFinite(i.children) || i.children < 0)} className="cb-btn-primary flex-1 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50">Tiếp tục → Guests</button>
               </div>
             </div>
           )}
@@ -1265,7 +1297,7 @@ export default function NewReservationWizard({
                 </label>
                 <label className="text-ink">
                   Số điện thoại *
-                  <input value={guestPhone} onChange={(e) => setGuestPhone(e.target.value)} placeholder="VD: 0901234567" className={`${inputCls} mt-1 block w-full`} />
+                  <input value={guestPhone} onChange={(e) => setGuestPhone(e.target.value)} placeholder="VD: 0901234567 hoặc +84 901 234 567" inputMode="tel" className={`${inputCls} mt-1 block w-full`} />
                 </label>
                 <label className="text-ink">
                   Email
@@ -1273,7 +1305,7 @@ export default function NewReservationWizard({
                 </label>
                 <label className="text-ink">
                   Ngày sinh
-                  <span className="mt-1 block"><DatePicker value={guestDob} onChange={setGuestDob} /></span>
+                  <span className="mt-1 block"><DatePicker value={guestDob} onChange={setGuestDob} min="1926-01-01" max={localToday()} yearFrom={1926} yearTo={Number(localToday().slice(0, 4))} clearable /></span>
                 </label>
                 <label className="text-ink">
                   Giới tính

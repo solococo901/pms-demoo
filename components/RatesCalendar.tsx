@@ -169,7 +169,7 @@ export default function RatesCalendar() {
     for (const t of roomTypesDb) {
       const typeRooms = roomsDb.filter((r) => r.roomTypeId === t.id);
       map[t.id] = days.map((day) => {
-        const sellable = typeRooms.filter((r) => !roomBlockOn(roomBlocksDb, r.number, day, "out_of_order")).length;
+        const sellable = typeRooms.filter((r) => r.housekeepingStatus !== "out_of_order" && !roomBlockOn(roomBlocksDb, r.number, day, "out_of_order")).length; // CASE18FIX-20261213
         let used = 0;
         for (const r of reservationsDb) {
           if (["cancelled", "no_show", "checked_out"].includes(r.status)) continue;

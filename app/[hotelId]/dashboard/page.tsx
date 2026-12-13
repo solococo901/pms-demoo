@@ -1,13 +1,15 @@
 "use client";
-// SPLITFIX1 — app/[hotelId]/dashboard/page.tsx (Tong quan)
-// Khach tach ky dem 1 lan; nhan/tra phong theo guard doan (doan sau
-// khong nhan rieng, tra phong theo ca ky); loader phan trang.
+// EARLYOUT1 — app/[hotelId]/dashboard/page.tsx (Tong quan)
+// Nhan/tra phong o Tong quan cung xep hang day ton Channex nhu
+// chi tiet don / danh sach / lich phong (tra som mo lai dem con lai).
 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
 import { markRoomsDirtyAfterCheckout } from "@/lib/checkout-housekeeping";
+import { DEFAULT_LATE_CHECKOUT_POLICY, lateCheckoutLabel, lateCheckoutPolicyFromHotel, lateCheckoutWarnings, type LateCheckoutPolicy } from "@/lib/late-checkout"; // CASE23FIX-20261213
+import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import {
@@ -25,10 +27,14 @@ import {
   canCheckOut,
   channelDueAmount,
   folioExtrasTotal,
+  isCancelledOrNoShow,
+  terminalFolioTotals,
   folioServiceVatTotal,
   roomExclusiveAmount,
+  roomExclusiveAmountWithItems, // CASE24FIX-20261213
   isHoldLive,
   releaseExpiredHolds,
+  specialRequestText, // CASE9FIX-20261213
   type AvailabilityData,
 } from "@/lib/booking-rules";
 import {
@@ -43,6 +49,9 @@ import { useToast } from "@/components/Toast";
 import { writeAuditLog } from "@/lib/audit-log";
 import { formatMoney } from "@/lib/money";
 import ConfirmDialog from "@/components/ConfirmDialog";
+import EarlyCheckoutDialog, { earlyCheckoutInfo, type EarlyCheckoutChoice, type EarlyCheckoutInfo } from "@/components/EarlyCheckoutDialog";
+import { adjustedExtrasDue, adjustedServiceItems, applyShortenServiceAdjustment, deleteRetainedEarlyCheckoutLines, insertRetainedEarlyCheckoutLines, isRetainedEarlyCheckoutItem, rollbackRetainedEarlyCheckoutLines, withoutRetainedEarlyCheckoutItems } from "@/lib/early-checkout-services"; // CASE24FIX-20261213
+
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -281,10 +290,13 @@ function DashboardPage() {
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [holds, setHolds] = useState<RoomHold[]>([]);
   const [hotelName, setHotelName] = useState("");
+  const [checkInTime, setCheckInTime] = useState("14:00"); // CASE14FIX-20261213
+  const [latePolicy, setLatePolicy] = useState<LateCheckoutPolicy>(DEFAULT_LATE_CHECKOUT_POLICY); // CASE23FIX-20261213
   const [typeNames, setTypeNames] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [dbError, setDbError] = useState("");
 // Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
+  const [earlyReq, setEarlyReq] = useState<{ reservation: Reservation; info: EarlyCheckoutInfo; extrasDue: number; onChoose: (c: EarlyCheckoutChoice) => void } | null>(null);
   const [confirmReq, setConfirmReq] = useState<{ message: string; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
   function askConfirm(message: string, confirmLabel = "Xác nhận") {
     return new Promise<boolean>((resolve) => setConfirmReq({ message, confirmLabel, resolve }));
@@ -316,8 +328,8 @@ function DashboardPage() {
   let unpaidTotal = 0;
   let unpaidCount = 0;
   for (const r of reservations) {
-    if (r.status === "cancelled" || r.status === "no_show") continue;
-    const bal = (r.totalAmount ?? 0) + (r.extrasTotal ?? 0) - (r.paidAmount ?? 0) - (r.transferredAmount ?? 0);
+    // CASE6FIX-20261213: phi huy/no-show chua thu tinh vao chua thu.
+    const bal = isCancelledOrNoShow(r) ? terminalFolioTotals(r, folioItems.filter((f) => f.reservationId === r.id)).balance : (r.totalAmount ?? 0) + (r.extrasTotal ?? 0) - (r.paidAmount ?? 0) - (r.transferredAmount ?? 0);
     if (bal > 0) { unpaidTotal += bal; unpaidCount++; }
   }
   const roomTypeOf = useMemo(() => {
@@ -351,8 +363,9 @@ function DashboardPage() {
       })),
       invBlocks: [],
       holds,
+      checkInTime,
     }),
-    [rooms, reservations, blocks, holds],
+    [rooms, reservations, blocks, holds, checkInTime],
   );
 
   // ----- LOAD this hotel's rooms + reservations + blocks -----
@@ -361,7 +374,7 @@ function DashboardPage() {
       setLoading(true);
       void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
       const [hotelRes, roomsRes, resRes, blocksRes, typesRes, arRes, folioRes, holdsRes, auditRes] = await Promise.all([
-        supabase.from("hotels").select("name, currency").eq("id", HOTEL_ID).single(),
+        supabase.from("hotels").select("name, currency, check_in_time, check_out_time, profile").eq("id", HOTEL_ID).single(),
         pagedRows((from, to) => supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID).order("number", { ascending: true }).range(from, to)),
         pagedRows((from, to) => supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("booked_at", { ascending: false }).order("id", { ascending: true }).range(from, to)),
         pagedRows((from, to) => supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id", { ascending: true }).range(from, to)),
@@ -387,6 +400,8 @@ function DashboardPage() {
       if (hotelRes.data) {
         setHotelName(hotelRes.data.name);
         if (hotelRes.data.currency) setCurrency(hotelRes.data.currency as string);
+        if (hotelRes.data.check_in_time) setCheckInTime(String(hotelRes.data.check_in_time).slice(0, 5));
+      if (hotelRes.data) setLatePolicy(lateCheckoutPolicyFromHotel(hotelRes.data)); // CASE23FIX-20261213
       }
       const tnames: Record<string, string> = {};
       for (const t of typesRes.data ?? []) tnames[t.id] = t.name;
@@ -459,11 +474,11 @@ function DashboardPage() {
         adults: row.adults ?? undefined, children: row.children ?? undefined,
         totalAmount: row.total_amount, paidAmount: row.paid_amount, transferredAmount: arMap.get(row.id) ?? 0,
         splitStayId: row.split_stay_id ?? undefined, splitIndex: row.split_index ?? undefined,
-        groupId: row.group_id ?? undefined, isLongStay: row.is_long_stay ?? undefined,
+        groupId: row.group_id ?? undefined, isLongStay: row.is_long_stay ?? undefined, lateCheckoutStatus: row.late_checkout_status ?? undefined, lateCheckoutTime: row.late_checkout_time ?? undefined, lateCheckoutFee: row.late_checkout_fee != null ? Number(row.late_checkout_fee) : undefined, lateCheckoutFolioItemId: row.late_checkout_folio_item_id ?? undefined, // CASE23FIX-20261213
         nightlyRates: (row.nightly_rates as Record<string, number> | null) ?? undefined,
         taxSnapshot: row.tax_snapshot ?? undefined, channexBookingId: row.channex_booking_id ?? undefined,
         // FIN2: so con no gom ca VAT10 dich vu (VAT8 chi tach dong, khong cong them).
-        extrasTotal: folioExtrasTotal(folioByRes.get(row.id) ?? []) + folioServiceVatTotal(folioByRes.get(row.id) ?? []) + roomExclusiveAmount({ checkIn: row.check_in, checkOut: row.check_out, totalAmount: row.total_amount, nightlyRates: (row.nightly_rates as Record<string, number> | null) ?? undefined, taxSnapshot: row.tax_snapshot ?? undefined } as Reservation),
+        extrasTotal: folioExtrasTotal(folioByRes.get(row.id) ?? []) + folioServiceVatTotal(folioByRes.get(row.id) ?? []) + roomExclusiveAmountWithItems({ checkIn: row.check_in, checkOut: row.check_out, totalAmount: row.total_amount, nightlyRates: (row.nightly_rates as Record<string, number> | null) ?? undefined, taxSnapshot: row.tax_snapshot ?? undefined } as Reservation, folioByRes.get(row.id) ?? []), // CASE24FIX-20261213
         channelDue: channelDueAmount(row.total_amount, folioByRes.get(row.id) ?? [], arMap.get(row.id) ?? 0),
         status: row.status as Reservation["status"],
         // Ngay dat don theo gio dia phuong (truoc day cat ngay UTC nen don
@@ -503,6 +518,8 @@ function DashboardPage() {
     blocks
       .filter((b) => b.kind === "out_of_order" && b.fromDate <= day && day <= b.toDate)
       .forEach((b) => set.add(b.roomNumber));
+    // CASE18FIX-20261213: Ngung ban o Buong phong cung tru ton.
+    rooms.filter((r) => r.housekeepingStatus === "out_of_order").forEach((r) => set.add(r.number));
     return set;
   };
   // Rooms left to sell for one night, optionally for one room type.
@@ -632,7 +649,7 @@ function DashboardPage() {
   const arrivalsShown = showAllArrivals ? arrivalsPlus : arrivals;
   const rows = listForTab[tab];
 
-  const setStatus = async (id: string, status: Reservation["status"]) => {
+  const setStatus = async (id: string, status: Reservation["status"], earlyChoice?: EarlyCheckoutChoice) => {
     const r = reservations.find((x) => x.id === id);
     if (!r) return;
     // Chay qua bo kiem tra dung chung truoc khi doi trang thai
@@ -647,25 +664,48 @@ function DashboardPage() {
       }
       const check = canCheckIn(availData, r, { all: reservations });
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn nhận phòng?`, "Nhận phòng"))) return;
+      if (check.warnings.length > 0 && !(await askConfirm(`Cảnh báo nhận phòng [CASE14FIX-20261213]:\n${check.warnings.join("\n")}\n\nNhân viên xác nhận cho khách nhận phòng?`, "Xác nhận nhận phòng"))) return;
     } else if (status === "checked_out") {
       const splitBlock = splitCheckOutBlock(r, reservations, folioItems);
       if (splitBlock) { showToast(splitBlock, "error"); return; }
-      const check = canCheckOut(r, r.totalAmount + (r.extrasTotal ?? 0) - r.paidAmount - (r.transferredAmount ?? 0), r.channelDue, reservations);
+      const early = earlyCheckoutInfo(r, localISO(new Date()));
+      if (early && !earlyChoice) { setEarlyReq({ reservation: r, info: early, extrasDue: adjustedExtrasDue(withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id), Math.max(1, nightsBetween(r.checkIn, early.actualCheckOut))), onChoose: (c) => void setStatus(id, status, c) }); return; }
+      const effectiveTotal = early && earlyChoice === "shorten" ? early.newTotal : r.totalAmount;
+      const ownItems = withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id);
+      const extrasDue = early && earlyChoice === "shorten" ? adjustedExtrasDue(ownItems, Math.max(1, nightsBetween(r.checkIn, early.actualCheckOut))) : folioExtrasTotal(ownItems) + folioServiceVatTotal(ownItems);
+      const check = canCheckOut(r, effectiveTotal + extrasDue + roomExclusiveAmount(early && earlyChoice === "shorten" ? { ...r, checkOut: early.actualCheckOut, totalAmount: early.newTotal, nightlyRates: early.trimmedNightlyRates } : r) - r.paidAmount - (r.transferredAmount ?? 0), r.channelDue, reservations);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      if (check.warnings.length > 0 && !(await askConfirm(check.warnings.join("\n"), "Trả phòng"))) return;
+      const lateWarnings = lateCheckoutWarnings(r, latePolicy, reservations); const allWarnings = [...check.warnings, ...lateWarnings]; if (allWarnings.length > 0 && !(await askConfirm(`Cảnh báo trả phòng [CASE23FIX-20261213]:\n${allWarnings.join("\n")}\n\nNhân viên xác nhận cho khách trả phòng?`, "Xác nhận trả phòng"))) return;
     }
-    const { data: updatedRows, error } = await supabase.from("reservations").update({ status })
+    const early = status === "checked_out" ? earlyCheckoutInfo(r, localISO(new Date())) : null;
+    const shorten = !!(early && earlyChoice === "shorten");
+    const keepMoney = !!(early && !early.isChannel && earlyChoice === "keep"); // CASE24FIX-20261213
+    const directEarly = !!(early && !early.isChannel);
+    let retained: Awaited<ReturnType<typeof insertRetainedEarlyCheckoutLines>> | null = null;
+    if (keepMoney) {
+      retained = await insertRetainedEarlyCheckoutLines(HOTEL_ID, ACCOUNT_ID, r, early!);
+      if (retained.error) { showToast("Chưa ghi được doanh thu phòng đêm chưa ở nên chưa trả phòng: " + retained.error, "error"); return; }
+    } else if (shorten) {
+      const del = await deleteRetainedEarlyCheckoutLines(id, early!);
+      if (del.error) { showToast("Chưa gỡ được dòng giữ tiền cũ nên chưa trả phòng: " + del.error, "error"); return; }
+    }
+    const { data: updatedRows, error } = await supabase.from("reservations").update(shorten || keepMoney ? { status, check_out: early!.actualCheckOut, total_amount: early!.newTotal, nightly_rates: early!.trimmedNightlyRates } : directEarly ? { status, check_out: early!.actualCheckOut } : { status })
       .eq("id", id).eq("status", r.status).eq("check_in", r.checkIn).eq("check_out", r.checkOut)
       .select("id");
-    if (error) return setDbError(error.message);
+    if (error) { if (retained) await rollbackRetainedEarlyCheckoutLines(retained.insertedIds); return setDbError(error.message); }
     if (!updatedRows || updatedRows.length === 0) {
+      if (retained) await rollbackRetainedEarlyCheckoutLines(retained.insertedIds);
       showToast("Đơn này vừa bị sửa ở tab/máy khác — tải lại trang rồi làm lại. Chưa ghi gì thêm.", "error");
       return;
     }
+    if (retained) setFolioItems((prev) => [...prev.filter((f) => !retained!.items.some((x) => x.id === f.id)), ...retained!.items]);
+    if (shorten) setFolioItems((prev) => prev.filter((f) => !isRetainedEarlyCheckoutItem(f, id)));
+    if (shorten) { const svc = await applyShortenServiceAdjustment(HOTEL_ID, ACCOUNT_ID, id, r.guestName, Math.max(1, nightsBetween(r.checkIn, early!.actualCheckOut))); if (svc.error) showToast("Đã trả phòng nhưng chưa rút ngắn được dịch vụ theo đêm: " + svc.error, "error"); else setFolioItems((prev) => adjustedServiceItems(prev.filter((f) => f.reservationId === id), Math.max(1, nightsBetween(r.checkIn, early!.actualCheckOut))).concat(prev.filter((f) => f.reservationId !== id))); }
     setReservations((prev) =>
-      prev.map((x) => (x.id === id ? { ...x, status } : x))
+      prev.map((x) => (x.id === id ? { ...x, status, ...(shorten || keepMoney ? { checkOut: early!.actualCheckOut, totalAmount: early!.newTotal, nightlyRates: early!.trimmedNightlyRates, extrasTotal: (x.extrasTotal ?? 0) + (keepMoney && !folioItems.some((f) => isRetainedEarlyCheckoutItem(f, id)) ? early!.retainedTotal : 0) } : directEarly ? { checkOut: early!.actualCheckOut } : {}) } : x))
     );
+    // EARLYOUT1: tra phong som thi dem con lai phai mo lai tren OTA.
+    queueChannexDates(stayDates(r.checkIn, r.checkOut), HOTEL_ID);
     // Ghi log doi trang thai (nhu trang Dat phong / Chi tiet don).
     const dShort = (d: string) => d.split("-").reverse().join("/");
     await writeAuditLog({
@@ -675,7 +715,7 @@ function DashboardPage() {
       entityType: "reservation",
       entityId: id,
       summary: `${status === "in_house" ? "Nhận phòng" : "Trả phòng"} ${r.guestName} · ${dShort(r.checkIn)} → ${dShort(r.checkOut)}${r.roomNumbers.length > 0 ? ` · phòng ${r.roomNumbers.join(", ")}` : ""}`,
-      details: { reservationId: id, guestName: r.guestName, checkIn: r.checkIn, checkOut: r.checkOut, roomNumbers: r.roomNumbers, oldStatus: r.status, newStatus: status, totalAmount: r.totalAmount },
+      details: { reservationId: id, guestName: r.guestName, checkIn: r.checkIn, checkOut: directEarly ? early!.actualCheckOut : r.checkOut, oldCheckOut: r.checkOut, earlyCheckout: !!early, earlyChoice: earlyChoice ?? null, roomNumbers: r.roomNumbers, oldStatus: r.status, newStatus: status, totalAmount: r.totalAmount, roomTotalAmount: shorten || keepMoney ? early!.newTotal : r.totalAmount, retainedTotal: keepMoney ? early!.retainedTotal : 0, oldTotalAmount: r.totalAmount },
     });
     // Tra phong xong: phong dang Sach tu chuyen Chua don. Doi ket qua va
     // bao ngay neu khong chuyen duoc (truoc day loi bi nuot lang).
@@ -699,8 +739,9 @@ function DashboardPage() {
     const availSeries: number[] = [];
     for (const day of fcDays) {
       const ooo = oooRoomsOn(day);
+      // CASE18FIX-20261213: ooo da gom Ngung ban, khong tru 2 lan.
       const sellableDay = Math.max(
-        rooms.filter((rm) => !ooo.has(rm.number)).length - outOfService, 0
+        rooms.filter((rm) => !ooo.has(rm.number)).length, 0
       );
       let occupied = 0;
       reservations
@@ -711,6 +752,9 @@ function DashboardPage() {
           roomNights += roomsCount;
           revenue += r.totalAmount / Math.max(nightsBetween(r.checkIn, r.checkOut), 1);
         });
+      // CASE24FIX-20261213: doanh thu phong ghi Folio (dem chua o giu tien)
+      // tinh vao ngay ghi dong, khong tinh them dem phong.
+      revenue += folioItems.filter((f) => f.kind === "room_revenue" && !f.voided && !f.method && f.date === day).reduce((a, f) => a + f.amount, 0);
       pctSeries.push(sellableDay > 0 ? (Math.min(occupied, sellableDay) / sellableDay) * 100 : 0);
       availSeries.push(Math.max(sellableDay - occupied, 0));
     }
@@ -723,7 +767,7 @@ function DashboardPage() {
       adr: roomNights > 0 ? revenue / roomNights : 0,
       revpar: availableNights > 0 ? revenue / availableNights : 0,
     };
-  }, [reservations, fcDays, fcNights, rooms, outOfService, blocks]);
+  }, [reservations, fcDays, fcNights, rooms, outOfService, blocks, folioItems]);
 
   // Line chart geometry (SVG, dynamic length)
   const chartValues =
@@ -893,9 +937,17 @@ function DashboardPage() {
                 return (
                   <tr key={r.id} className="border-b border-[var(--nui-bg)] align-top">
                     <td className="py-3 pr-2">
-                      <Link href={`/${HOTEL_ID}/reservations/${r.id}`} className="font-semibold text-ink hover:text-primary hover:underline">{r.guestName}</Link>
+                      <span className="inline-flex items-center gap-1.5">
+                        <Link href={`/${HOTEL_ID}/reservations/${r.id}`} className="font-semibold text-ink hover:text-primary hover:underline">{r.guestName}</Link>
+                        {specialRequestText(r.note) && (
+                          <span title={specialRequestText(r.note)} aria-label="Có yêu cầu đặc biệt" className="inline-flex text-warning">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                          </span>
+                        )}
+                      </span>
                       <div className="text-xs text-muted">{hotelName} – {r.id}</div>
                       {chip && <span className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] ${chip.cls}`}>{chip.label}</span>}
+                      {lateCheckoutLabel(r) && <span className="mt-1 ml-1 inline-block rounded-full bg-warning-soft px-2 py-0.5 text-[11px] font-semibold text-warning">{lateCheckoutLabel(r)}</span>} {/* CASE23FIX-20261213 */}
                     </td>
                     <td className="py-3 pr-2">
                       {r.roomNumbers.length > 0 ? (
@@ -926,11 +978,10 @@ function DashboardPage() {
                           con giu ca don da tra trong ngay (de doi chieu) va
                           don cho xac nhan tra trong ngay — bam vao 2 loai
                           nay deu bao loi "Chi tra phong duoc don dang o". */}
-                      {tab === "departures" && r.status === "in_house" && (
+                      {r.status === "in_house" && (
                         <button className="cb-btn-primary rounded-full px-4 py-1.5 text-xs" onClick={() => setStatus(r.id, "checked_out")}>Check-out</button>
                       )}
-                      {((tab !== "arrivals" && tab !== "departures") ||
-                        (tab === "departures" && r.status !== "in_house")) && (
+                      {tab !== "arrivals" && r.status !== "in_house" && (
                         <span className="text-xs text-muted">{STATUS_LABELS[r.status] ?? r.status}</span>
                       )}
                     </td>
@@ -1074,6 +1125,7 @@ function DashboardPage() {
           </div>
         )}
       </div>
+{earlyReq && <EarlyCheckoutDialog reservation={earlyReq.reservation} info={earlyReq.info} extrasDue={earlyReq.extrasDue} currency={currency} onCancel={() => setEarlyReq(null)} onChoose={(c) => { const f=earlyReq.onChoose; setEarlyReq(null); f(c); }} />}
       {confirmReq && (
         <ConfirmDialog
           message={confirmReq.message}

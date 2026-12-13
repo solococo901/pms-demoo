@@ -1,5 +1,5 @@
 "use client";
-// SPLITFIX1 — loader phan trang; don kenh co split_stay_id thi bo qua revision, khong de len doan.
+// EARLYOUT2 — revision sua/huy don dang o/da tra chi luu cho duyet, khong ghi de.
 
 import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
@@ -11,7 +11,7 @@ import { writeAuditLog } from "@/lib/audit-log";
 import { DEFAULT_TAXES, type SourceTaxAssignment, type TaxFee } from "@/lib/mock-data";
 import { buildRoomTaxSnapshot, defaultRoomTaxSnapshot, loadTaxTables } from "@/lib/booking-rules";
 
-// CHANPAY40 — components/ChannexBookings.tsx (nhan don tu Channex)
+// CHANNEW1 — nghe su kien thiet lap xong de mo keo don ngay, khong can tai lai trang.
 // Moi lan keo don ve (moi / sua / huy) deu ghi 1 dong vao audit_logs (action booking_pulled),
 // don sua ghi ro ngay cu -> ngay moi de thay ngay bi kenh de ve.
 // Keo revision tu Channex → doi chieu mapping → ghi don vao Supabase → ghi nhat ky revision → ack; don moi = confirmed, sua = cap nhat, huy = cancelled.
@@ -74,6 +74,7 @@ function cleanChannexNote(raw: string | null | undefined): string | null {
     .split("\n")
     .map((l) => l.trim())
     .filter((l) => l.length > 0)
+    .filter((l) => !/^đơn test\b/i.test(l) && !/^mã ota\s*:/i.test(l))
     .filter((l) => !MONEY_NOTE_LABELS.some((label) => l.toLowerCase().startsWith(label.toLowerCase() + ":")));
   return kept.length > 0 ? kept.join("\n") : null;
 }
@@ -181,15 +182,20 @@ export default function ChannexBookings() {
   const [sourceByCode, setSourceByCode] = useState<Map<string, string>>(new Map());
 
   useEffect(() => {
-    supabase
-      .from("channel_connections")
-      .select("external_property_id, status")
-      .eq("hotel_id", HOTEL_ID).eq("provider", "channex")
-      .maybeSingle()
-      .then(({ data }) => {
-        if (data?.status === "connected") setPropertyId(data.external_property_id);
-      });
-  }, []);
+    const loadProperty = () => {
+      supabase
+        .from("channel_connections")
+        .select("external_property_id, status")
+        .eq("hotel_id", HOTEL_ID).eq("provider", "channex")
+        .maybeSingle()
+        .then(({ data }) => {
+          setPropertyId(data?.status === "connected" ? data.external_property_id : null);
+        });
+    };
+    loadProperty();
+    window.addEventListener("channex-setup-complete", loadProperty);
+    return () => window.removeEventListener("channex-setup-complete", loadProperty);
+  }, [HOTEL_ID]);
 
   // FIN2 — bang thue + cay nguon (chi lay nut la, bo nut nhom).
   useEffect(() => {
@@ -247,7 +253,6 @@ export default function ChannexBookings() {
             arrival_hour: "15:00",
             currency,
             payment_collect: variant === "offline" ? "property" : "ota",
-            notes: "Đơn test tạo từ PMS",
             customer: {
               name: "Khách",
               surname: "Test Channex",
@@ -309,9 +314,9 @@ export default function ChannexBookings() {
       const [typesRes, plansRes, resvRes, revRes, membersRes] = await Promise.all([
         supabase.from("room_types").select("id, channex_id").eq("hotel_id", HOTEL_ID),
         supabase.from("rate_plans").select("id, channex_id").eq("hotel_id", HOTEL_ID),
-        fetchAllPages((from, to) => supabase.from("reservations").select("id, channex_booking_id, check_in, check_out, guest_name, total_amount, split_stay_id, split_index").eq("hotel_id", HOTEL_ID).not("channex_booking_id", "is", null).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("reservations").select("id, channex_booking_id, check_in, check_out, guest_name, total_amount, split_stay_id, split_index, status").eq("hotel_id", HOTEL_ID).not("channex_booking_id", "is", null).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("channex_revisions").select("revision_id").eq("hotel_id", HOTEL_ID).order("revision_id").range(from, to)),
-        fetchAllPages((from, to) => supabase.from("reservations").select("id, group_id").eq("hotel_id", HOTEL_ID).not("group_id", "is", null).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("reservations").select("id, group_id, status").eq("hotel_id", HOTEL_ID).not("group_id", "is", null).order("id").range(from, to)),
       ]);
       const typeByChannex = new Map(
         (typesRes.data ?? []).filter((t) => t.channex_id).map((t) => [t.channex_id as string, t.id])
@@ -349,7 +354,11 @@ export default function ChannexBookings() {
       const out: string[] = [];
       let nNew = 0,
         nMod = 0,
-        nCancel = 0;
+        nCancel = 0,
+        nPending = 0;
+      const statusById = new Map<string, string>();
+      for (const r of resvRes.data ?? []) statusById.set(r.id, r.status);
+      for (const r of membersRes.data ?? []) statusById.set(r.id, r.status);
 
       for (const rev of revisions) {
         const a = rev.attributes;
@@ -397,26 +406,10 @@ export default function ChannexBookings() {
           "Khách OTA";
         // Ghi chu dau don: loc bo bang tien cua Airbnb/HostelWorld, giu yeu cau that.
         const topNote = cleanChannexNote(a.notes);
-        const note =
-          [
-            topNote,
-            ...roomNoteParts(rooms[0], topNote),
-            a.ota_reservation_code ? `Mã OTA: ${a.ota_reservation_code}` : null,
-            rooms.length > 1 ? `Đơn gồm ${rooms.length} phòng (Channex)` : null,
-            `Qua Channex (${sourceName ?? "OTA"})`,
-          ]
-            .filter(Boolean)
-            .join(" · ") || null;
+        // CASE9FIX-20261213: note chi chua yeu cau that cua khach.
+        const note = [topNote, ...roomNoteParts(rooms[0], topNote)].filter(Boolean).join("\n") || null;
         // Don thanh vien (phong 2 tro di): ghi chu rieng tung phong.
-        const memberNote = (i: number) =>
-          [
-            `Đơn gồm ${rooms.length} phòng (Channex) · Phòng ${i + 1}/${rooms.length}`,
-            ...roomNoteParts(rooms[i], null),
-            a.ota_reservation_code ? `Mã OTA: ${a.ota_reservation_code}` : null,
-            `Qua Channex (${sourceName ?? "OTA"})`,
-          ]
-            .filter(Boolean)
-            .join(" · ");
+        const memberNote = (i: number) => roomNoteParts(rooms[i], null).join("\n") || null;
 
         const existingId = resByBooking.get(a.booking_id);
         // Don kenh da tach doan (chi xay ra neu sua tay/SQL): keo de len doan
@@ -426,7 +419,34 @@ export default function ChannexBookings() {
           continue;
         }
         let reservationId = existingId;
-        if (existingId) {
+        let pendingPayload: Record<string, unknown> | null = null;
+        const existingMemberIds = existingId ? (membersByGroup.get(existingId) ?? [existingId]) : [];
+        const needsReview = !!existingId && a.status !== "new" && existingMemberIds.some((mid) => ["in_house", "checked_out"].includes(statusById.get(mid) ?? ""));
+        if (existingId && needsReview) {
+          const patches = rooms.map((r, i) => {
+            const g = roomGuests(r);
+            const cxAddress = [a.customer?.address, a.customer?.city, a.customer?.zip].filter(Boolean).join(", ");
+            const patch: Record<string, unknown> = {
+              guest_name: guestName, guest_first_name: a.customer?.name ?? null, guest_last_name: a.customer?.surname ?? null,
+              guest_phone: a.customer?.phone ?? null,
+              ...(a.customer?.mail ? { guest_email: a.customer.mail } : {}),
+              ...(a.customer?.country ? { guest_country: a.customer.country } : {}),
+              ...(cxAddress ? { guest_address: cxAddress } : {}),
+              group_id: rooms.length > 1 ? existingId : null, channel_code: channelFromOta(sourceName),
+              payment_collector: collector, room_type_id: roomTypeIds[i]!,
+              rate_plan_id: r.rate_plan_id ? planByChannex.get(r.rate_plan_id) ?? null : null,
+              check_in: a.arrival_date ?? r.checkin_date ?? checkIn, check_out: a.departure_date ?? r.checkout_date ?? checkOut,
+              adults: g.adults, children: g.children, total_amount: memberTotals[i], note: i === 0 ? note : memberNote(i),
+            };
+            if (a.status === "cancelled") patch.status = "cancelled";
+            return { reservationId: existingMemberIds[i] ?? `${existingId}-${i + 1}`, isNew: !existingMemberIds[i], patch };
+          });
+          pendingPayload = {
+            summary: `${a.status === "cancelled" ? "Kênh huỷ" : "Kênh sửa"} đơn ${existingId} (${sourceName ?? "OTA"}): ${dShort(checkIn)} → ${dShort(checkOut)}, tổng ${total.toLocaleString("vi-VN")}₫. Đơn đang ở/đã trả nên chưa áp dụng.`,
+            sourceName: sourceName ?? null, revStatus: a.status, checkIn, checkOut, total, patches,
+            cancelExcessIds: existingMemberIds.slice(rooms.length),
+          };
+        } else if (existingId) {
           // Cap nhat tung thanh vien theo phong tuong ung (theo thu tu phong).
           // Kenh them phong thi tao them don con; kenh bot phong thi huy don thua.
           const memberIds = membersByGroup.get(existingId) ?? [existingId];
@@ -523,20 +543,23 @@ export default function ChannexBookings() {
           resByBooking.set(a.booking_id, reservationId);
         }
 
-        const { error: revErr } = await supabase.from("channex_revisions").insert({
-          revision_id: rev.id,
-          booking_id: a.booking_id,
-          hotel_id: HOTEL_ID,
-          account_id: ACCOUNT_ID,
-          rev_status: a.status,
-          reservation_id: reservationId,
-        });
+        const revRow: Record<string, unknown> = {
+          revision_id: rev.id, booking_id: a.booking_id, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
+          rev_status: a.status, reservation_id: reservationId,
+          ...(pendingPayload ? { payload: pendingPayload, review_status: "pending" } : {}),
+        };
+        let { error: revErr } = await supabase.from("channex_revisions").insert(revRow);
+        if (revErr && pendingPayload) {
+          throw new Error("Chưa chạy SQL EARLYOUT2 nên chưa lưu được sửa đổi kênh chờ duyệt: " + revErr.message);
+        }
         if (revErr) throw new Error("Ghi nhật ký revision lỗi: " + revErr.message);
 
         // Ghi log keo don (AUDIT8) — de lan sau ngay don bi kenh de ve thi mo nhat ky la thay ngay.
         const old = oldByBooking.get(a.booking_id);
         let pullSummary: string;
-        if (a.status === "cancelled") {
+        if (pendingPayload) {
+          pullSummary = String(pendingPayload.summary);
+        } else if (a.status === "cancelled") {
           pullSummary = `Kênh huỷ đơn ${guestName} · ${dShort(checkIn)} → ${dShort(checkOut)} (${sourceName ?? "OTA"})`;
         } else if (existingId && old && (old.checkIn !== checkIn || old.checkOut !== checkOut)) {
           pullSummary = `Kéo đơn từ ${sourceName ?? "OTA"} về, đè ngày cũ ${dShort(old.checkIn)} → ${dShort(old.checkOut)} thành ${dShort(checkIn)} → ${dShort(checkOut)}: ${guestName}`;
@@ -566,13 +589,14 @@ export default function ChannexBookings() {
         });
 
         ackIds.push(rev.id);
-        touchedDates.push(...stayDates(checkIn, checkOut));
-        if (a.status === "cancelled") nCancel += 1;
+        if (!pendingPayload) touchedDates.push(...stayDates(checkIn, checkOut));
+        if (pendingPayload) nPending += 1;
+        else if (a.status === "cancelled") nCancel += 1;
         else if (existingId) nMod += 1;
         else nNew += 1;
-        out.push(
-          `${a.status === "cancelled" ? "🚫 Huỷ" : existingId ? "✏️ Sửa" : "🆕 Mới"}: ${guestName} — ${checkIn} → ${checkOut} — ${total.toLocaleString("vi-VN")}₫ (đơn PMS ${reservationId})`
-        );
+        out.push(pendingPayload
+          ? `⚠️ Chờ duyệt: ${String(pendingPayload.summary)} Mở chi tiết đơn ${reservationId} để Áp dụng/Giữ nguyên.`
+          : `${a.status === "cancelled" ? "🚫 Huỷ" : existingId ? "✏️ Sửa" : "🆕 Mới"}: ${guestName} — ${checkIn} → ${checkOut} — ${total.toLocaleString("vi-VN")}₫ (đơn PMS ${reservationId})`);
       }
 
       if (ackIds.length > 0) {
@@ -589,7 +613,7 @@ export default function ChannexBookings() {
       if (touchedDates.length > 0) queueChannexDates([...new Set(touchedDates)]);
       setLines(out);
       setMessage(
-        `Đã nhận từ Channex: ${nNew} đơn mới, ${nMod} đơn sửa, ${nCancel} đơn huỷ. Xem ở trang Đặt phòng / Lịch phòng.`
+        `Đã nhận từ Channex: ${nNew} đơn mới, ${nMod} đơn sửa, ${nCancel} đơn huỷ${nPending ? `, ${nPending} sửa đổi chờ duyệt ở chi tiết đơn` : ""}. Xem ở trang Đặt phòng / Lịch phòng.`
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : "Nhận đơn thất bại");

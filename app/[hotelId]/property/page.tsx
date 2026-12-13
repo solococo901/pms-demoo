@@ -509,6 +509,8 @@ export default function PropertyPage() {
     if (!hotel.email.trim()) return "Chưa nhập Email.";
     if (!hotel.address.trim()) return "Chưa nhập Street Address (Địa chỉ).";
     if (!hotel.city?.trim()) return "Chưa nhập City (Tỉnh / Thành phố).";
+    if (lateOffer && (!lateTime || lateTime <= hotel.checkOutTime)) return "Giờ trả muộn phải sau giờ trả phòng thường. [CASE23FIX-20261213]";
+    if (lateOffer && (Number(lateFee || 0) < 0 || (lateFeeType === "percent" && Number(lateFee || 0) > 100))) return "Phí trả muộn chưa đúng — % phải từ 0 đến 100. [CASE23FIX-20261213]";
     if (hotel.latitude != null && (hotel.latitude < -90 || hotel.latitude > 90)) return "Vĩ độ phải từ -90 đến 90.";
     if (hotel.longitude != null && (hotel.longitude < -180 || hotel.longitude > 180)) return "Kinh độ phải từ -180 đến 180.";
     return null;
@@ -1606,6 +1608,7 @@ export default function PropertyPage() {
                 </BoxField>
               </div>
               <p className="mt-4 text-sm font-bold text-ink">Có cho trả phòng muộn không?</p>
+              <p className="mt-1 text-sm text-muted">Kiểu Cloudbeds: giờ + phí này chỉ để thông tin và tính phí mặc định khi duyệt cho từng đơn; không đổi ngày đi, không giữ thêm phòng/tồn. Phí 0 = miễn phí. [CASE23FIX-20261213]</p>
               <div className="mt-2 flex gap-4 text-sm text-ink">
                 <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={!lateOffer} onChange={() => setLateOffer(false)} className="accent-primary" /> Không</label>
                 <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={lateOffer} onChange={() => setLateOffer(true)} className="accent-primary" /> Có</label>

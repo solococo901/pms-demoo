@@ -10,13 +10,17 @@ import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import {
   getChannelName,
+  guestKey,
   type Reservation,
 } from "@/lib/mock-data";
 import { STATUS_LABELS } from "./ReservationBar";
 import { IconLock, IconLockOpen, IconChevronRight } from "./icons";
 import { GuestTagChips } from "./GuestTagChips";
+import { specialRequestText } from "@/lib/booking-rules"; // CASE9FIX-20261213
+import { lateCheckoutLabel } from "@/lib/late-checkout"; // CASE23FIX-20261213
 
 type Note = { id: string; author: string; body: string; createdAt: string };
+type GuestNote = { id: string; body: string; createdAt: string };
 
 const fmtDate = (iso: string) => {
   const d = new Date(iso + "T12:00:00");
@@ -43,6 +47,8 @@ const HEADER_STYLES: Record<Reservation["status"], string> = {
 export default function BookingPopup({
   reservation: r,
   groupTotals,
+  balanceOverride,
+  totalOverride,
   roomTypeName,
   currency,
   hotelId,
@@ -54,10 +60,13 @@ export default function BookingPopup({
   lockedRooms,
   onToggleLock,
   onUnassignRoom,
+  canCheckOut = true,
 }: {
   reservation: Reservation;
   /** tong gop ca nhom (don nhieu phong) — hien khi co > 1 phong */
   groupTotals?: { total: number; balance: number; count: number };
+  balanceOverride?: number; // CASE6FIX-20261213
+  totalOverride?: number;
   roomTypeName?: string;
   currency: string;
   hotelId: string;
@@ -72,8 +81,9 @@ export default function BookingPopup({
   lockedRooms?: string[];
   /** bam khoa/mo khoa 1 phong da gan */
   onToggleLock?: (roomNumber: string) => void;
+  canCheckOut?: boolean;
 }) {
-  const [tab, setTab] = useState<"info" | "notes">("info");
+  const [tab, setTab] = useState<"info" | "notes" | "guestNotes">("info");
   const router = useRouter();
   const [notes, setNotes] = useState<Note[]>([]);
   const [draft, setDraft] = useState("");
@@ -85,7 +95,8 @@ export default function BookingPopup({
     currency === "USD"
       ? `$${Math.round(n).toLocaleString("en-US")}`
       : `${Math.round(n).toLocaleString("vi-VN")}₫`;
-  const balance = r.totalAmount + (r.extrasTotal ?? 0) - r.paidAmount - (r.transferredAmount ?? 0);
+  const totalDue = totalOverride ?? (r.totalAmount + (r.extrasTotal ?? 0)); // CASE23FIX2-20261213
+  const balance = balanceOverride ?? (totalDue - r.paidAmount - (r.transferredAmount ?? 0));
 
   const loadNotes = async () => {
     const { data, error } = await supabase
@@ -104,8 +115,8 @@ export default function BookingPopup({
   }, [notes, tab]);
 
   const allNotes: Note[] = [
-    ...(r.note
-      ? [{ id: "legacy", author: "Ghi chú đơn", body: r.note, createdAt: "" }]
+    ...(specialRequestText(r.note)
+      ? [{ id: "legacy", author: "Yêu cầu đặc biệt", body: specialRequestText(r.note), createdAt: "" }]
       : []),
     ...notes,
   ];
@@ -134,6 +145,81 @@ export default function BookingPopup({
       ]);
     }
     setDraft("");
+  };
+
+  // Ghi chu KHACH (tab Ghi chu khach): ghi chu theo ho so khach (guest_notes),
+  // hien o moi don cua khach — giong trang Khach hang (NOTE9), moi nhat truoc.
+  const [guestNotes, setGuestNotes] = useState<GuestNote[]>([]);
+  const [guestNotesError, setGuestNotesError] = useState("");
+  const [guestDraft, setGuestDraft] = useState("");
+  const [guestSending, setGuestSending] = useState(false);
+  const loadGuestNotes = async () => {
+    const key = guestKey(r.guestName, r.guestPhone ?? "");
+    const { data: profs } = await supabase
+      .from("guest_profiles")
+      .select("id")
+      .eq("hotel_id", hotelId)
+      .eq("key", key)
+      .limit(1);
+    if (!profs?.[0]) { setGuestNotes([]); return; }
+    const { data, error } = await supabase
+      .from("guest_notes")
+      .select("id, note, created_at")
+      .eq("hotel_id", hotelId)
+      .eq("guest_profile_id", profs[0].id)
+      .eq("archived", false)
+      .order("created_at", { ascending: false });
+    if (error) { setGuestNotesError(error.message); return; }
+    setGuestNotes((data ?? []).map((n) => ({ id: n.id, body: n.note, createdAt: n.created_at })));
+  };
+  useEffect(() => { loadGuestNotes(); }, [r.id]);
+  // Ho so khach chua co thi tao moi (chi chen khi chua co — khong upsert de khoi xoa nhan cu).
+  const ensureGuestProfile = async (): Promise<string | null> => {
+    const key = guestKey(r.guestName, r.guestPhone ?? "");
+    const { data: profs } = await supabase
+      .from("guest_profiles")
+      .select("id")
+      .eq("hotel_id", hotelId)
+      .eq("key", key)
+      .limit(1);
+    if (profs?.[0]) return profs[0].id as string;
+    const { data, error } = await supabase
+      .from("guest_profiles")
+      .insert({
+        id: `gp-${Date.now()}`,
+        hotel_id: hotelId,
+        account_id: accountId,
+        key,
+        name: r.guestName,
+        phone_digits: (r.guestPhone ?? "").replace(/\D/g, ""),
+        tags: r.tags ?? [],
+      })
+      .select("id")
+      .single();
+    if (!error && data) return data.id as string;
+    const { data: retry } = await supabase
+      .from("guest_profiles")
+      .select("id")
+      .eq("hotel_id", hotelId)
+      .eq("key", key)
+      .limit(1);
+    return (retry?.[0]?.id as string) ?? null;
+  };
+  const sendGuestNote = async () => {
+    const body = guestDraft.trim();
+    if (!body || guestSending) return;
+    setGuestSending(true);
+    setGuestNotesError("");
+    const pid = await ensureGuestProfile();
+    if (!pid) { setGuestSending(false); setGuestNotesError("Không tạo được hồ sơ khách."); return; }
+    const noteId = `gn-${Date.now()}`;
+    const { error } = await supabase.from("guest_notes").insert(
+      { id: noteId, hotel_id: hotelId, account_id: accountId, guest_profile_id: pid, note: body },
+    );
+    setGuestSending(false);
+    if (error) { setGuestNotesError(error.message); return; }
+    setGuestNotes((prev) => [{ id: noteId, body, createdAt: new Date().toISOString() }, ...prev]);
+    setGuestDraft("");
   };
 
   // Vi tri popup: canh thanh vua bam, kep trong man hinh; khong co vi tri bam thi dat giua man hinh.
@@ -179,13 +265,14 @@ export default function BookingPopup({
               <div className="text-xs text-muted">Check-in / Out</div>
               <div className="font-medium text-ink">{fmtDate(r.checkIn)} – {fmtDate(r.checkOut)}</div>
             </div>
+            {lateCheckoutLabel(r) && <div className="rounded-lg bg-warning-soft px-2 py-1 text-xs font-semibold text-warning">{lateCheckoutLabel(r)}</div>} {/* CASE23FIX-20261213 */}
             <div>
               <div className="text-xs text-muted">Khách</div>
               <div className="font-medium text-ink">{r.guests || 1}</div>
             </div>
             <div>
               <div className="text-xs text-muted">Tổng tiền</div>
-              <div className="font-medium text-ink">{money(r.totalAmount)}</div>
+              <div className="font-medium text-ink">{money(totalDue)}</div>
             </div>
             <div>
               <div className="text-xs text-muted">Còn nợ</div>
@@ -224,6 +311,12 @@ export default function BookingPopup({
               >
                 Notes ({allNotes.length})
               </button>
+              <button
+                className={`pb-2 font-semibold ${tab === "guestNotes" ? "border-b-2 border-primary text-primary" : "text-muted"}`}
+                onClick={() => setTab("guestNotes")}
+              >
+                Ghi chú khách ({guestNotes.length})
+              </button>
             </div>
 
             {tab === "info" ? (
@@ -248,7 +341,7 @@ export default function BookingPopup({
                       />
                     </>
                   )}
-                  {r.status === "in_house" && (
+                  {r.status === "in_house" && canCheckOut && (
                     <ActionLink label="Trả phòng" onClick={() => void onSetStatus(r.id, "checked_out")} />
                   )}
                 </div>
@@ -264,7 +357,7 @@ export default function BookingPopup({
                   <ActionLink label="Gỡ phòng đã gán" onClick={() => onUnassignRoom(r.id)} />
                 )}
               </div>
-            ) : (
+            ) : tab === "notes" ? (
               <div className="flex flex-1 flex-col overflow-hidden">
                 <div ref={listRef} className="max-h-[320px] flex-1 space-y-3 overflow-y-auto p-4">
                   {allNotes.length === 0 && (
@@ -290,6 +383,39 @@ export default function BookingPopup({
                     onKeyDown={(e) => { if (e.key === "Enter") sendNote(); }}
                   />
                   <button onClick={sendNote} disabled={sending || !draft.trim()} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-40">
+                    Gửi
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-1 flex-col overflow-hidden">
+                <div className="max-h-[320px] flex-1 space-y-3 overflow-y-auto p-4">
+                  {guestNotes.length === 0 && (
+                    <p className="text-sm text-muted">Chưa có ghi chú nào cho khách {r.guestName}. Ghi chú ở đây sẽ hiện ở mọi đơn của khách.</p>
+                  )}
+                  {guestNotes.map((n) => (
+                    <div key={n.id} className="rounded-lg bg-surface-muted px-3 py-2">
+                      {n.createdAt && <div className="text-xs text-muted">{fmtTime(n.createdAt)}</div>}
+                      <div className="mt-0.5 whitespace-pre-wrap text-sm text-ink">{n.body}</div>
+                    </div>
+                  ))}
+                  {guestNotesError && <p className="text-sm text-danger">{guestNotesError}</p>}
+                  <Link
+                    href={`/${hotelId}/guests?q=${encodeURIComponent(r.guestName)}`}
+                    className="block text-sm font-medium text-primary hover:underline"
+                  >
+                    Quản lý ghi chú ở trang Khách hàng →
+                  </Link>
+                </div>
+                <div className="flex gap-2 border-t border-[var(--nui-bg)] p-3">
+                  <input
+                    className="cb-input-pill flex-1 px-3 py-2 text-sm"
+                    placeholder="Ghi chú về khách này… (Enter để gửi)"
+                    value={guestDraft}
+                    onChange={(e) => setGuestDraft(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") sendGuestNote(); }}
+                  />
+                  <button onClick={sendGuestNote} disabled={guestSending || !guestDraft.trim()} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-40">
                     Gửi
                   </button>
                 </div>

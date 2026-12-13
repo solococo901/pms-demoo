@@ -49,13 +49,14 @@ type Props = {
   isGroup?: boolean;
   /** true = doan cua ky tach (hien co nho truoc ten, kieu Cloudbeds) */
   isSplit?: boolean;
+  balanceOverride?: number; // CASE6FIX-20261213
   onDragStart: (e: React.DragEvent<HTMLDivElement>) => void;
   onDragEnd?: () => void;
   onClick: (e: { clientX: number; clientY: number }) => void;
 };
 
-export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, isSplit, onDragStart, onDragEnd, onClick }: Props) {
-  const balance = reservation.totalAmount - reservation.paidAmount;
+export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, isSplit, balanceOverride, onDragStart, onDragEnd, onClick }: Props) {
+  const balance = balanceOverride ?? (reservation.totalAmount + (reservation.extrasTotal ?? 0) - reservation.paidAmount - (reservation.transferredAmount ?? 0));
   const showRight = balance > 0 || !!hasNotes || locked;
 
   return (

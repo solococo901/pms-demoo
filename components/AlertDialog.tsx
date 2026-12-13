@@ -1,9 +1,11 @@
 "use client";
+import { useEffect } from "react";
 // AlertDialog — hop thong bao dep thay cho alert() cua trinh duyet (theo chuan NateUI/Cloudbeds).
 // Dung: {alertMsg && <AlertDialog message={alertMsg} onClose={() => setAlertMsg(null)} />}
 // Bam ra ngoai nen mo hoac bam nut "Đã hiểu" deu dong hop.
 
 export default function AlertDialog({ message, onClose }: { message: string; onClose: () => void }) {
+  useEffect(() => { const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); }; window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey); }, [onClose]);
   return (
     <div className="fixed inset-0 z-[70] flex items-center justify-center bg-transparent p-4" onClick={onClose}>
       <div className="w-full max-w-sm rounded-xl border border-line bg-surface p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
