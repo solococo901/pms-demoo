@@ -1,3 +1,4 @@
+// CASE27FIX-20261214 — don dang o keo doi phong cung ngay khong bi chan ngay den qua khu.
 // CASE20FIX2-20261213 — gia han trung phong vat ly: kiem tra truc tiep DB truoc khi ghi.
 // CASE20FIX-20261213 — gia han/sua ngay kiem tra phong vat ly da gan + ton + han che tren du lieu moi.
 // ============================================================
@@ -1404,7 +1405,9 @@ export function validateAssign(
   if (!room) return fail(`Không tìm thấy phòng ${roomNumber}.`);
   const fits = roomFits(data, room, typeId ?? booking.roomTypeId, booking.checkIn, booking.checkOut, booking.id);
   if (!fits.ok) return fits;
-  if (booking.isLongStay && isFirstSplitSegment(booking, data.reservations)) {
+  // CASE27FIX-20261214: khach da nhan phong thi ngay trong truoc khi
+  // den da qua, khong dung de chan gan/doi phong trong ky o nua.
+  if (booking.status !== "in_house" && booking.isLongStay && isFirstSplitSegment(booking, data.reservations)) {
     const bufferDay = longStayBufferDay(booking.checkIn);
     const buffer = roomFits(data, room, typeId ?? booking.roomTypeId, bufferDay, booking.checkIn, booking.id);
     if (!buffer.ok) return fail(`Đơn dài hạn cần phòng ${room.number} trống 1 ngày trước khi nhận (${fmtDateShort(bufferDay)}) — ${buffer.error ?? ""}`);
@@ -1440,7 +1443,17 @@ export function validateDrop(
   if (["checked_out", "cancelled", "no_show"].includes(booking.status))
     return fail("Không kéo được đơn đã trả phòng / đã huỷ / khách không đến.");
   if (nightsBetween(newCheckIn, newCheckOut) <= 0) return fail("Ngày đi phải sau ngày đến.");
-  if (isPastDate(newCheckIn, today)) return fail("Không kéo đơn về ngày quá khứ.");
+  // CASE27FIX-20261214: don dang o chi doi phong, ngay den/di giu
+  // nguyen thi ngay den hom nay/da qua khong phai keo ve qua khu.
+  // Phong dich van qua roomFits ben duoi: trung don, phong hong va
+  // Ngung ban deu bi chan; doi loai van theo Tach ky/Override o lich.
+  const roomOnlyMove =
+    booking.status === "in_house" &&
+    newCheckIn === booking.checkIn &&
+    newCheckOut === booking.checkOut &&
+    booking.checkIn <= today &&
+    today < booking.checkOut;
+  if (!roomOnlyMove && isPastDate(newCheckIn, today)) return fail("Không kéo đơn về ngày quá khứ.");
   // Don dang o: khach da nhan phong roi nen khong doi duoc ngay den
   // (chi doi phong duoc) — keo ngay den di thi phong cu hien trong
   // trong khi khach van dang o do.
@@ -1498,7 +1511,8 @@ export function validateDrop(
     }
   }
   // Don dai han (chi doan dau neu tach ky): phong dich phai trong ngay truoc khi nhan.
-  if (booking.isLongStay && isFirstSplitSegment(booking, data.reservations)) {
+  // CASE27FIX-20261214: doi phong khi dang o thi bo qua ngay dem da qua.
+  if (!roomOnlyMove && booking.isLongStay && isFirstSplitSegment(booking, data.reservations)) {
     const bufferDay = longStayBufferDay(newCheckIn);
     const movedRooms = [targetRoomNumber, ...booking.roomNumbers.filter((n) => n !== targetRoomNumber && n !== sourceRoomNumber)];
     for (const n of movedRooms) {
