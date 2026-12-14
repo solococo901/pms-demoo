@@ -1,3 +1,4 @@
+// CASE29FIX6-20261214 — don da tra trung nhau gom 1 thanh mo +N, khong che don dang hoat dong.
 // SPLITFIX1 — components/ReservationBar.tsx (thanh don tren Lich phong)
 // Tra su kien keo de lich biet cot cam thanh; hover/an ro theo quy tac chung.
 
@@ -50,12 +51,15 @@ type Props = {
   /** true = doan cua ky tach (hien co nho truoc ten, kieu Cloudbeds) */
   isSplit?: boolean;
   balanceOverride?: number; // CASE6FIX-20261213
+  earlyCheckoutLabel?: string;
+  lane?: number;
+  collapsedCheckedOutCount?: number; // CASE29FIX6-20261214: so don da tra khac dang gom sau thanh nay
   onDragStart: (e: React.DragEvent<HTMLDivElement>) => void;
   onDragEnd?: () => void;
   onClick: (e: { clientX: number; clientY: number }) => void;
 };
 
-export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, isSplit, balanceOverride, onDragStart, onDragEnd, onClick }: Props) {
+export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, isSplit, balanceOverride, earlyCheckoutLabel, lane = 0, collapsedCheckedOutCount = 0, onDragStart, onDragEnd, onClick }: Props) {
   const balance = balanceOverride ?? (reservation.totalAmount + (reservation.extrasTotal ?? 0) - reservation.paidAmount - (reservation.transferredAmount ?? 0));
   const showRight = balance > 0 || !!hasNotes || locked;
 
@@ -65,12 +69,15 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
       onDragStart={draggable ? onDragStart : undefined}
       onDragEnd={draggable ? onDragEnd : undefined}
       onClick={onClick}
-      title={`${isGroup ? "+ " : ""}${reservation.guestName} — ${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${balance.toLocaleString("vi-VN")}₫` : ""}${locked ? " · Phòng đã khoá" : ""}${isGroup ? " · Đơn nhóm" : ""}${isSplit ? " · Tách kỳ" : ""}`}
-      className={`absolute bottom-1 top-1 z-10 flex items-center overflow-hidden whitespace-nowrap px-2 text-[11px] leading-tight ${draggable ? "cursor-grab transition hover:brightness-95 active:cursor-grabbing active:brightness-90" : "transition hover:brightness-95"} ${dimmed ? "opacity-40" : ""} ${STATUS_STYLES[reservation.status]}`}
+      title={`${isGroup ? "+ " : ""}${reservation.guestName}${collapsedCheckedOutCount > 0 ? ` · +${collapsedCheckedOutCount} đã trả (bấm để chọn đơn)` : ""}${earlyCheckoutLabel ? ` · ${earlyCheckoutLabel}` : ""} — ${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${balance.toLocaleString("vi-VN")}₫` : ""}${locked ? " · Phòng đã khoá" : ""}${isGroup ? " · Đơn nhóm" : ""}${isSplit ? " · Tách kỳ" : ""}`}
+      className={`absolute z-10 flex items-center overflow-hidden whitespace-nowrap px-2 text-[11px] leading-tight ${draggable ? "cursor-grab transition hover:brightness-95 active:cursor-grabbing active:brightness-90" : "transition hover:brightness-95"} ${dimmed ? "opacity-40" : ""} ${STATUS_STYLES[reservation.status]}`}
       style={{
+        top: 4 + lane * 40, height: 32,
         left: startHalf ? "calc(50% + 2px)" : "4px",
         width: `calc(${span * 100}% - ${startHalf ? 6 : 8}px)`,
         // Cloudbeds: dau thanh nhon 2 dau (mui ten 2 dau)
+        ...(collapsedCheckedOutCount > 0 ? { opacity: 0.62 } : {}), // CASE29FIX6-20261214
+        ...(earlyCheckoutLabel ? { opacity: 0.72, backgroundImage: "repeating-linear-gradient(45deg, rgba(255,255,255,.28) 0 6px, transparent 6px 12px)" } : {}), // CASE29FIX-20261214
         clipPath: "polygon(10px 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 10px 100%, 0 50%)",
       }}
     >
@@ -81,7 +88,7 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
             <path d="M5 4h11l-2.5 3.5L16 11H5" />
           </svg>
         )}
-        <span className="truncate">{isGroup ? "+ " : ""}{reservation.guestName}</span>
+        <span className="truncate">{isGroup ? "+ " : ""}{reservation.guestName}{collapsedCheckedOutCount > 0 ? ` · +${collapsedCheckedOutCount} đã trả` : ""}{earlyCheckoutLabel ? ` · ${earlyCheckoutLabel}` : ""}</span>
       </div>
       {showRight && (
         <div className="flex shrink-0 items-center gap-1 pl-1">

@@ -1,4 +1,5 @@
 "use client";
+// CASE29FIX-20261214 — tra som dong bo lich/gan phong/nhan don kenh.
 // EARLYOUT1 — app/[hotelId]/dashboard/page.tsx (Tong quan)
 // Nhan/tra phong o Tong quan cung xep hang day ton Channex nhu
 // chi tiet don / danh sach / lich phong (tra som mo lai dem con lai).
@@ -50,7 +51,7 @@ import { writeAuditLog } from "@/lib/audit-log";
 import { formatMoney } from "@/lib/money";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import EarlyCheckoutDialog, { earlyCheckoutInfo, type EarlyCheckoutChoice, type EarlyCheckoutInfo } from "@/components/EarlyCheckoutDialog";
-import { adjustedExtrasDue, adjustedServiceItems, applyShortenServiceAdjustment, deleteRetainedEarlyCheckoutLines, insertRetainedEarlyCheckoutLines, isRetainedEarlyCheckoutItem, rollbackRetainedEarlyCheckoutLines, withoutRetainedEarlyCheckoutItems } from "@/lib/early-checkout-services"; // CASE24FIX-20261213
+import { adjustedExtrasDue, syncAssignmentCheckout, adjustedServiceItems, applyShortenServiceAdjustment, deleteRetainedEarlyCheckoutLines, insertRetainedEarlyCheckoutLines, isRetainedEarlyCheckoutItem, rollbackRetainedEarlyCheckoutLines, withoutRetainedEarlyCheckoutItems } from "@/lib/early-checkout-services"; // CASE24FIX-20261213
 
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
@@ -469,7 +470,7 @@ function DashboardPage() {
         paymentCollector: (row.payment_collector ?? "hotel_collect") as Reservation["paymentCollector"],
         roomTypeId: row.room_type_id, ratePlanId: row.rate_plan_id ?? "",
         roomNumbers: roomsByRes.get(row.id) ?? [],
-        checkIn: row.check_in, checkOut: row.check_out,
+        checkIn: row.check_in, checkOut: row.check_out, actualCheckOutDate: row.actual_check_out_date ?? undefined, earlyCheckout: row.early_checkout ?? undefined, // CASE29FIX-20261214
         guests: (row.adults ?? 1) + (row.children ?? 0),
         adults: row.adults ?? undefined, children: row.children ?? undefined,
         totalAmount: row.total_amount, paidAmount: row.paid_amount, transferredAmount: arMap.get(row.id) ?? 0,
@@ -689,11 +690,15 @@ function DashboardPage() {
       const del = await deleteRetainedEarlyCheckoutLines(id, early!);
       if (del.error) { showToast("Chưa gỡ được dòng giữ tiền cũ nên chưa trả phòng: " + del.error, "error"); return; }
     }
-    const { data: updatedRows, error } = await supabase.from("reservations").update(shorten || keepMoney ? { status, check_out: early!.actualCheckOut, total_amount: early!.newTotal, nightly_rates: early!.trimmedNightlyRates } : directEarly ? { status, check_out: early!.actualCheckOut } : { status })
+    const actualCheckOutDate = status === "checked_out" ? (early?.actualCheckOut ?? localISO(new Date())) : undefined; // CASE29FIX-20261214
+    const assignmentSync = status === "checked_out" ? await syncAssignmentCheckout(r, actualCheckOutDate!) : null;
+    if (assignmentSync?.error) { if (retained) await rollbackRetainedEarlyCheckoutLines(retained.insertedIds); showToast("Chưa đồng bộ được ngày kết thúc phòng đã gán nên chưa trả phòng: " + assignmentSync.error, "error"); return; }
+    const { data: updatedRows, error } = await supabase.from("reservations").update(shorten || keepMoney ? { status, check_out: early!.actualCheckOut, total_amount: early!.newTotal, nightly_rates: early!.trimmedNightlyRates, actual_check_out_date: actualCheckOutDate, early_checkout: true } : directEarly ? { status, check_out: early!.actualCheckOut, actual_check_out_date: actualCheckOutDate, early_checkout: true } : status === "checked_out" ? { status, actual_check_out_date: actualCheckOutDate, early_checkout: !!early } : { status })
       .eq("id", id).eq("status", r.status).eq("check_in", r.checkIn).eq("check_out", r.checkOut)
       .select("id");
-    if (error) { if (retained) await rollbackRetainedEarlyCheckoutLines(retained.insertedIds); return setDbError(error.message); }
+    if (error) { await assignmentSync?.rollback(); if (retained) await rollbackRetainedEarlyCheckoutLines(retained.insertedIds); return setDbError(error.message); }
     if (!updatedRows || updatedRows.length === 0) {
+      await assignmentSync?.rollback();
       if (retained) await rollbackRetainedEarlyCheckoutLines(retained.insertedIds);
       showToast("Đơn này vừa bị sửa ở tab/máy khác — tải lại trang rồi làm lại. Chưa ghi gì thêm.", "error");
       return;
@@ -702,7 +707,7 @@ function DashboardPage() {
     if (shorten) setFolioItems((prev) => prev.filter((f) => !isRetainedEarlyCheckoutItem(f, id)));
     if (shorten) { const svc = await applyShortenServiceAdjustment(HOTEL_ID, ACCOUNT_ID, id, r.guestName, Math.max(1, nightsBetween(r.checkIn, early!.actualCheckOut))); if (svc.error) showToast("Đã trả phòng nhưng chưa rút ngắn được dịch vụ theo đêm: " + svc.error, "error"); else setFolioItems((prev) => adjustedServiceItems(prev.filter((f) => f.reservationId === id), Math.max(1, nightsBetween(r.checkIn, early!.actualCheckOut))).concat(prev.filter((f) => f.reservationId !== id))); }
     setReservations((prev) =>
-      prev.map((x) => (x.id === id ? { ...x, status, ...(shorten || keepMoney ? { checkOut: early!.actualCheckOut, totalAmount: early!.newTotal, nightlyRates: early!.trimmedNightlyRates, extrasTotal: (x.extrasTotal ?? 0) + (keepMoney && !folioItems.some((f) => isRetainedEarlyCheckoutItem(f, id)) ? early!.retainedTotal : 0) } : directEarly ? { checkOut: early!.actualCheckOut } : {}) } : x))
+      prev.map((x) => (x.id === id ? { ...x, status, ...(status === "checked_out" ? { actualCheckOutDate, earlyCheckout: !!early } : {}), ...(shorten || keepMoney ? { checkOut: early!.actualCheckOut, totalAmount: early!.newTotal, nightlyRates: early!.trimmedNightlyRates, extrasTotal: (x.extrasTotal ?? 0) + (keepMoney && !folioItems.some((f) => isRetainedEarlyCheckoutItem(f, id)) ? early!.retainedTotal : 0) } : directEarly ? { checkOut: early!.actualCheckOut } : {}) } : x))
     );
     // EARLYOUT1: tra phong som thi dem con lai phai mo lai tren OTA.
     queueChannexDates(stayDates(r.checkIn, r.checkOut), HOTEL_ID);

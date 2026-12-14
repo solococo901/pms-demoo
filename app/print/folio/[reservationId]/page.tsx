@@ -1,3 +1,4 @@
+// CASE33FIX-20261215 — lam tron tien dung chung lib/money nhu chi tiet/danh sach + khu vuc ky.
 // FIX33 — tong ket: gia chua thue + VAT = tong. Nen SPLITFIX1.
 // ACTIONS1 — trang in folio (mo tu menu ACTIONS, khong khung app).
 // Tien phong hien 1 dong tong (N dem) — chi tiet tung dem xem o tab Folio.
@@ -5,6 +6,7 @@
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { formatMoney } from "@/lib/money";
 import {
   applyNightlyRates,
   computeTaxLines,
@@ -22,13 +24,12 @@ import {
   type TaxSnapshot,
 } from "@/lib/mock-data";
 
-const fmt = (n: number) => new Intl.NumberFormat("vi-VN").format(n);
 const fmtDate = (d: string) => {
   const [y, m, dd] = d.split("-");
   return `${dd}/${m}/${y}`;
 };
 
-type HotelInfo = { name: string; address: string; phone: string; email: string };
+type HotelInfo = { name: string; address: string; phone: string; email: string; currency?: string | null };
 type ResInfo = { guest_name: string; check_in: string; check_out: string; channel_code?: string | null; total_amount: number; paid_amount: number; status: string; rate_plan_id?: string | null; nightly_rates?: Record<string, number> | null; adults?: number | null; children?: number | null; channex_booking_id?: string | null; payment_collector?: string | null; group_id?: string | null };
 type ItemRow = { id: string; date: string; label: string; amount: number; method?: string | null; voided?: boolean; kind?: string | null; note?: string | null; quantity?: number | null; tax_amount?: number | null; tax_code?: string | null; posted_at?: string | null };
 const addDays = (iso: string, n: number) => {
@@ -112,7 +113,7 @@ export default function FolioPrintPage() {
       if (nights2.length === 0) nights2 = splitNights(Number(data.total_amount), nightsCount, data.check_in);
       setRoomNights(nights2);
       const [h, rr, fi, ar] = await Promise.all([
-        supabase.from("hotels").select("name, address, profile").eq("id", data.hotel_id).single(),
+        supabase.from("hotels").select("name, address, profile, currency").eq("id", data.hotel_id).single(),
         supabase.from("reservation_rooms").select("room_number").eq("reservation_id", resId),
         supabase.from("folio_items").select("id, date, label, amount, method, voided, kind, note, quantity, tax_amount, tax_code, posted_at").eq("reservation_id", resId).order("date", { ascending: true }),
         supabase.from("ar_entries").select("amount, status").eq("reservation_id", resId),
@@ -120,7 +121,7 @@ export default function FolioPrintPage() {
       if (h.data) {
         // SDT/email nam trong profile (khong phai cot cua bang hotels) — doc tu profile.
         const p = (h.data.profile ?? {}) as Record<string, any>;
-        setHotel({ name: h.data.name ?? "", address: h.data.address ?? "", phone: p.phone ?? "", email: p.email ?? "" });
+        setHotel({ name: h.data.name ?? "", address: h.data.address ?? "", phone: p.phone ?? "", email: p.email ?? "", currency: h.data.currency ?? "VND" });
       }
       setRooms((rr.data ?? []).map((x) => x.room_number));
       setItems((fi.data ?? []) as ItemRow[]);
@@ -129,6 +130,7 @@ export default function FolioPrintPage() {
   }, [resId]);
   if (error) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-danger">{error}</main>;
   if (!res) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-muted">Đang tải folio…</main>;
+  const fmt = (n: number) => formatMoney(n, hotel?.currency ?? "VND").replace(/₫$/, ""); // CASE33FIX-20261215
   const live = items.filter((f) => !f.voided);
   // FIN2 — sua loi dem 2 lan tien phong: dong kind room (Kiem dem da ghi)
   // khong cong vao extras (tien phong da nam trong total_amount roi) —
@@ -204,6 +206,10 @@ export default function FolioPrintPage() {
         {refundIssued > 0 && (<div className="flex justify-between"><span className="text-muted">Đã hoàn</span><span className="font-semibold text-danger">{fmt(refundIssued)}₫</span></div>)}
         {transferred > 0 && (<div className="flex justify-between"><span className="text-muted">Đã chuyển sang phải thu</span><span className="font-semibold">{fmt(transferred)}₫</span></div>)}
         <div className="flex justify-between border-t border-line pt-1.5"><span className="font-semibold">Còn nợ (Balance Due)</span><span className="font-bold">{balance > 0 ? `${fmt(balance)}₫` : balance < 0 ? `Cần hoàn khách ${fmt(-balance)}₫` : "Đã thanh toán đủ"}</span></div>
+      </div>
+      <div className="mt-10 grid grid-cols-2 gap-8 text-center text-sm">
+        <div><div className="font-semibold">Khách xác nhận</div><div className="mt-1 text-xs text-muted">(Ký, ghi rõ họ tên)</div><div className="mt-16 border-t border-line pt-2">{res.guest_name}</div></div>
+        <div><div className="font-semibold">Lễ tân</div><div className="mt-1 text-xs text-muted">(Ký, ghi rõ họ tên)</div><div className="mt-16 border-t border-line pt-2">&nbsp;</div></div>
       </div>
       <p className="mt-8 text-xs text-muted">Folio nội bộ của khách sạn.</p>
     </main>

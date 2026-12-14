@@ -122,7 +122,12 @@ export function queueChannexDates(dates: string[], hotelId: string = currentHote
 
 export type DrainResult = { sent: number; pending: number; failed: number; channels: string[]; error?: string };
 
-// Gui tat ca muc pending (toi da 300) len Channex.
+// CHANQUEUE1-20261214 — Gui toi da 1500 muc pending moi luot.
+// Ban cu chi gui 300 muc/phut: hang doi 18.000 muc can hon 60
+// phut moi het, thay doi moi phai xep sau ca dong cu. Route
+// /api/channex/sync da chia 2000 gia tri/lan goi Channex nen
+// 1500 muc van chi la 1 lan goi ton + 1 lan goi han che, duoi
+// gioi han 10 lan/phut cua Channex.
 export async function drainChannexOutbox(hotelId: string, propertyId: string): Promise<DrainResult> {
   const { data: rows, error } = await supabase
     .from("channex_outbox")
@@ -130,7 +135,7 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
     .eq("hotel_id", hotelId)
     .eq("status", "pending")
     .order("created_at", { ascending: true })
-    .limit(300);
+    .limit(1500);
   if (error) throw new Error(error.message);
   if (!rows || rows.length === 0) return { sent: 0, pending: 0, failed: 0, channels: [] };
 
@@ -164,11 +169,13 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
   const sentRows = rows.filter((r) => (r.kind === "availability" ? !avFailed : !reFailed));
   const failedRows = rows.filter((r) => (r.kind === "availability" ? avFailed : reFailed));
 
-  if (sentRows.length > 0) {
+  // Danh dau da gui theo lo 300 id: gui 1500 id trong 1 lenh
+  // .in(...) lam URL qua dai, PostgREST co the tu choi.
+  for (let i = 0; i < sentRows.length; i += 300) {
     await supabase
       .from("channex_outbox")
       .update({ status: "sent", sent_at: new Date().toISOString(), last_error: null })
-      .in("id", sentRows.map((r) => r.id));
+      .in("id", sentRows.slice(i, i + 300).map((r) => r.id));
   }
   // CHANSYNC19: kenh nao vua nhan du lieu — de trang Kenh ban hien
   // gio dong bo rieng tung kenh. Restrictions mang channex_id cua goi
@@ -199,19 +206,30 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
   }
   let failed = 0;
   let pending = 0;
+  // Gom muc loi theo (loai, so lan da thu) roi cap nhat theo lo
+  // 300 id — ban cu cap nhat tung dong, lo 1500 muc loi se thanh
+  // 1500 lenh ghi rieng.
+  const failedGroups = new Map<string, typeof failedRows>();
   for (const r of failedRows) {
-    const attempts = (r.attempts ?? 0) + 1;
+    const key = `${r.kind}|${r.attempts ?? 0}`;
+    if (!failedGroups.has(key)) failedGroups.set(key, []);
+    failedGroups.get(key)!.push(r);
+  }
+  for (const group of failedGroups.values()) {
+    const attempts = (group[0].attempts ?? 0) + 1;
     const giveUp = attempts >= MAX_ATTEMPTS;
-    if (giveUp) failed += 1;
-    else pending += 1;
-    await supabase
-      .from("channex_outbox")
-      .update({
-        attempts,
-        last_error: kindErr(r),
-        status: giveUp ? "failed" : "pending",
-      })
-      .eq("id", r.id);
+    if (giveUp) failed += group.length;
+    else pending += group.length;
+    for (let i = 0; i < group.length; i += 300) {
+      await supabase
+        .from("channex_outbox")
+        .update({
+          attempts,
+          last_error: kindErr(group[0]),
+          status: giveUp ? "failed" : "pending",
+        })
+        .in("id", group.slice(i, i + 300).map((r) => r.id));
+    }
   }
   return {
     sent: sentRows.length,

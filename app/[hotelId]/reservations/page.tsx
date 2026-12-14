@@ -1,4 +1,5 @@
 "use client";
+// CASE29FIX-20261214 — tra som dong bo lich/gan phong/nhan don kenh.
 // EDITRES1 — app/[hotelId]/reservations/page.tsx (Dat phong)
 // Panel dung chung Edit Reservation voi chi tiet don. Nen FIX34.
 
@@ -42,7 +43,7 @@ import { STATUS_LABELS, STATUS_STYLES } from "@/components/ReservationBar";
 import AlertDialog from "@/components/AlertDialog";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import EarlyCheckoutDialog, { earlyCheckoutInfo, type EarlyCheckoutChoice, type EarlyCheckoutInfo } from "@/components/EarlyCheckoutDialog";
-import { adjustedExtrasDue, adjustedServiceItems, applyShortenServiceAdjustment, deleteRetainedEarlyCheckoutLines, insertRetainedEarlyCheckoutLines, isRetainedEarlyCheckoutItem, rollbackRetainedEarlyCheckoutLines, withoutRetainedEarlyCheckoutItems } from "@/lib/early-checkout-services"; // CASE24FIX-20261213
+import { adjustedExtrasDue, earlyCheckoutLabel, syncAssignmentCheckout, adjustedServiceItems, applyShortenServiceAdjustment, deleteRetainedEarlyCheckoutLines, insertRetainedEarlyCheckoutLines, isRetainedEarlyCheckoutItem, rollbackRetainedEarlyCheckoutLines, withoutRetainedEarlyCheckoutItems } from "@/lib/early-checkout-services"; // CASE24FIX-20261213
 
 import { DatePicker } from "@/components/DatePicker";
 import { GuestTagChips } from "@/components/GuestTagChips";
@@ -79,6 +80,7 @@ import {
   transferableAmount,
   validateEdit,
   validateExtend,
+  isTrueChannelBooking, // CASE28FIX-20261214
   assignedRoomConflictError, // CASE20FIX2-20261213
   loadFreshAvailabilityData, // CASE20FIX-20261213
   type AvailabilityData,
@@ -434,7 +436,7 @@ export default function ReservationsPage() {
           roomTypeId: r.room_type_id,
           ratePlanId: r.rate_plan_id ?? "",
           checkIn: r.check_in,
-          checkOut: r.check_out,
+          checkOut: r.check_out, actualCheckOutDate: r.actual_check_out_date ?? undefined, earlyCheckout: r.early_checkout ?? undefined, // CASE29FIX-20261214
           guests: (r.adults ?? 0) + (r.children ?? 0),
           adults: r.adults,
           children: r.children,
@@ -595,6 +597,8 @@ export default function ReservationsPage() {
       if (src.guestTaxId !== undefined) db.guest_tax_id = src.guestTaxId;
       if (src.checkIn !== undefined) db.check_in = src.checkIn;
       if (src.checkOut !== undefined) db.check_out = src.checkOut;
+      if (src.actualCheckOutDate !== undefined) db.actual_check_out_date = src.actualCheckOutDate ?? null; // CASE29FIX-20261214
+      if (src.earlyCheckout !== undefined) db.early_checkout = src.earlyCheckout;
       if (src.adults !== undefined) db.adults = src.adults;
       if (src.children !== undefined) db.children = src.children;
       if (src.roomTypeId !== undefined) db.room_type_id = src.roomTypeId;
@@ -873,6 +877,7 @@ export default function ReservationsPage() {
   const [extCheckOut, setExtCheckOut] = useState("");
   const [extError, setExtError] = useState("");
   const [extBlockers, setExtBlockers] = useState<Reservation[]>([]);
+  const [extAltRooms, setExtAltRooms] = useState<string[]>([]); // CASE28FIX-20261214
   const [upgradingId, setUpgradingId] = useState<string | null>(null);
 
   async function openEdit() {
@@ -1048,7 +1053,11 @@ export default function ReservationsPage() {
       const del = await deleteRetainedEarlyCheckoutLines(id, early!);
       if (del.error) { setAlertMsg("Chưa gỡ được dòng giữ tiền cũ nên chưa trả phòng: " + del.error); return; }
     }
-    const ok = await patchReservation(id, shorten || keepMoney ? { status, checkOut: early!.actualCheckOut, totalAmount: early!.newTotal, nightlyRates: early!.trimmedNightlyRates } : directEarly ? { status, checkOut: early!.actualCheckOut } : { status }, { status: r.status, checkIn: r.checkIn, checkOut: r.checkOut });
+    const actualCheckOutDate = status === "checked_out" ? (early?.actualCheckOut ?? (todayStr || localToday())) : undefined; // CASE29FIX-20261214
+    const assignmentSync = status === "checked_out" ? await syncAssignmentCheckout(r, actualCheckOutDate!) : null;
+    if (assignmentSync?.error) { if (retained) await rollbackRetainedEarlyCheckoutLines(retained.insertedIds); setAlertMsg("Chưa đồng bộ được ngày kết thúc phòng đã gán nên chưa trả phòng: " + assignmentSync.error); return; }
+    const ok = await patchReservation(id, shorten || keepMoney ? { status, checkOut: early!.actualCheckOut, totalAmount: early!.newTotal, nightlyRates: early!.trimmedNightlyRates, actualCheckOutDate, earlyCheckout: true } : directEarly ? { status, checkOut: early!.actualCheckOut, actualCheckOutDate, earlyCheckout: true } : status === "checked_out" ? { status, actualCheckOutDate, earlyCheckout: !!early } : { status }, { status: r.status, checkIn: r.checkIn, checkOut: r.checkOut });
+    if (!ok) await assignmentSync?.rollback();
     if (!ok && retained) await rollbackRetainedEarlyCheckoutLines(retained.insertedIds);
     if (ok && retained) setFolioItems((prev) => [...prev.filter((f) => !retained!.items.some((x) => x.id === f.id)), ...retained!.items]);
     if (ok && shorten) setFolioItems((prev) => prev.filter((f) => !isRetainedEarlyCheckoutItem(f, id)));
@@ -1085,12 +1094,16 @@ export default function ReservationsPage() {
     setExtCheckOut(addDays(detail.checkOut, 1));
     setExtError("");
     setExtBlockers([]);
+    setExtAltRooms([]);
     setUpgradingId(null);
     setExtending(true);
   }
 
   const extNights = detail ? Math.max(0, Math.round((toTime(extCheckOut) - toTime(detail.checkOut)) / DAY_MS)) : 0;
-  const extPlan = detail ? catalog.ratePlans.find((p) => p.id === detail.ratePlanId) : undefined;
+  const extIsChannel = detail ? isTrueChannelBooking(detail) : false; // CASE28FIX-20261214
+  const extPlan = detail ? (extIsChannel ? standardPlanFor(catalog.ratePlans, "frontdesk", detail.roomTypeId) : catalog.ratePlans.find((p) => p.id === detail.ratePlanId)) : undefined;
+  const extAltPlan = detail ? standardPlanFor(catalog.ratePlans, "frontdesk", detail.roomTypeId) : undefined;
+  const extAltAdded = detail && extAltPlan && extNights > 0 ? priceBreakdown(extAltPlan, catalog.ratePlans, detail.checkOut, extCheckOut, detail.adults ?? detail.guests, detail.children ?? 0, priceOverrides, baseRatePeriods).grandTotal : 0;
   // Tong moi = tong cu + tien cac dem them (gia goi theo ngay + phu thu khach them).
   const extAdded =
     detail && extPlan && Number.isFinite(extNights) && extNights > 0
@@ -1098,7 +1111,7 @@ export default function ReservationsPage() {
       : 0;
   const extTotal = detail ? detail.totalAmount + extAdded : 0;
 
-  async function saveExtend() {
+  async function saveExtend(targetRoomNumber?: string) { // CASE28FIX-20261214
     if (!detail) return;
     if (!extCheckOut) return setExtError("Chưa chọn ngày đi mới.");
     if (!extPlan) return setExtError("Không tìm thấy gói giá của đơn này — không tính được tiền các đêm thêm.");
@@ -1112,26 +1125,43 @@ export default function ReservationsPage() {
     const freshDetail = fresh.data.reservations.find((r) => r.id === detail.id);
     if (!freshDetail || freshDetail.checkIn !== detail.checkIn || freshDetail.checkOut !== detail.checkOut || freshDetail.roomNumbers.join(",") !== detail.roomNumbers.join(","))
       return setExtError("Đơn này vừa bị sửa/gán phòng ở tab/máy khác — tải lại trang rồi gia hạn lại. Chưa ghi gì thêm. [CASE20FIX-20261213]");
-    const check = validateExtend(fresh.data, freshDetail, extCheckOut, extPlan, catalog.ratePlans, priceOverrides, detail.channelCode, baseRatePeriods, restrictions);
+    const useAltRoom = !!targetRoomNumber && !detail.roomNumbers.includes(targetRoomNumber);
+    const savePlan = useAltRoom ? extAltPlan : extPlan;
+    if (!savePlan) return setExtError("Chưa có gói giá Lễ tân cho loại phòng này — không tính được tiền đêm thêm khi chuyển phòng. [CASE28FIX-20261214]");
+    const check = validateExtend(fresh.data, freshDetail, extCheckOut, savePlan, catalog.ratePlans, priceOverrides, detail.channelCode, baseRatePeriods, restrictions, targetRoomNumber ? { targetRoomNumbers: [targetRoomNumber] } : undefined);
     if (!check.ok) {
       setExtBlockers(check.blockers ?? []);
+      setExtAltRooms((check.alternateRooms ?? []).map((r) => r.number)); // CASE28FIX-20261214
       return setExtError(check.error ?? "Không gia hạn được.");
     }
     setExtBlockers([]);
+    setExtAltRooms([]);
     // CASE20FIX2-20261213: chan trung phong vat ly bang truy van truc tiep truoc khi ghi.
-    const conflictErr = await assignedRoomConflictError(HOTEL_ID, detail.id, detail.roomNumbers, detail.checkOut, extCheckOut);
+    const conflictErr = await assignedRoomConflictError(HOTEL_ID, detail.id, targetRoomNumber ? [targetRoomNumber] : detail.roomNumbers, detail.checkOut, extCheckOut);
     if (conflictErr) return setExtError(conflictErr);
     if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn gia hạn?`, "Gia hạn"))) return;
     // Don kenh: dem them tao thanh don moi (nguon Le tan) — khong noi
     // dai don kenh vi tien dem them khong phai tien kenh thu.
-    if (detail.channexBookingId) {
+    if (extIsChannel || useAltRoom) { // CASE28FIX-20261214: don kenh khong sua don goc; phong khac tao doan truc tiep rieng
+      const okSeparate = await askConfirm(`${extIsChannel ? "Đơn kênh giữ nguyên ngày và tổng tiền; đêm thêm tạo đơn trực tiếp riêng nguồn Lễ tân." : "Đêm thêm tạo đoạn/đơn trực tiếp riêng, đơn gốc giữ nguyên."}${useAltRoom ? ` Khách chuyển từ phòng ${detail.roomNumbers[0] ?? ""} sang phòng ${targetRoomNumber} ngày ${fmtDate(detail.checkOut)}.` : ""} Tiền đêm thêm: ${`${fmt(check.addedTotal ?? extAdded)}₫`}. Tiếp tục? [CASE28FIX-20261214]`, "Tạo đơn gia hạn");
+      if (!okSeparate) return;
       try {
         window.sessionStorage.setItem("pms-extend-to-booking", JSON.stringify({
           sourceBookingId: detail.id,
           guestName: detail.guestName,
           guestPhone: detail.guestPhone,
+          guestEmail: detail.guestEmail ?? "",
+          guestDob: detail.guestDob ?? "",
+          guestGender: detail.guestGender ?? "",
+          guestCountry: detail.guestCountry ?? "",
+          guestAddress: detail.guestAddress ?? "",
+          guestTaxId: detail.guestTaxId ?? "",
           roomTypeId: detail.roomTypeId,
-          roomNumber: detail.roomNumbers[0] ?? "",
+          roomNumber: targetRoomNumber ?? detail.roomNumbers[0] ?? "",
+          planId: savePlan.id,
+          moveFromRoom: useAltRoom ? (detail.roomNumbers[0] ?? "") : "",
+          sourceChannelCode: detail.channelCode,
+          addedTotal: check.addedTotal ?? (useAltRoom ? extAltAdded : extAdded),
           checkIn: detail.checkOut,
           checkOut: extCheckOut,
           adults: detail.adults ?? detail.guests,
@@ -1165,7 +1195,7 @@ export default function ReservationsPage() {
   // da don xong, khong tam dong; chi loai co gia bang hoac cao hon.
   const upgradeCandidates = (b: Reservation) =>
     availData.rooms
-      .filter((rm) => !b.roomNumbers.includes(rm.number))
+      .filter((rm) => !b.roomNumbers.includes(rm.number) && (!isTrueChannelBooking(b) || rm.roomTypeId === b.roomTypeId)) // CASE35FIX5-20261215
       .map((rm) => {
         const fits = roomFits(availData, rm, rm.roomTypeId, b.checkIn, b.checkOut, b.id);
         if (!fits.ok || fits.warnings.length > 0) return null;
@@ -1185,6 +1215,8 @@ export default function ReservationsPage() {
     if (b.status === "in_house") return setExtError("Đơn đang ở không chuyển cả kỳ sang loại phòng khác được — mở đơn đó và bấm Tách kỳ cho các đêm còn lại.");
     const room = availData.rooms.find((rm) => rm.number === newRoomNumber);
     if (!room) return setExtError("Không tìm thấy phòng này.");
+    if (isTrueChannelBooking(b) && room.roomTypeId !== b.roomTypeId)
+      return setExtError(`Đơn kênh ${getChannelName(b.channelCode)} không đổi loại phòng trong PMS được. Hãy sửa loại phòng trên extranet ${getChannelName(b.channelCode)} hoặc để khách sửa trên cổng khách của kênh, rồi kéo revision về PMS; giá lấy theo revision của kênh. Trong PMS chỉ gán/đổi phòng vật lý cùng loại phòng. [CASE35FIX5-20261215]`);
     const oldRoom = b.roomNumbers.find((n) => detail.roomNumbers.includes(n)) ?? b.roomNumbers[0];
     if (!oldRoom) return setExtError("Không xác định được phòng đang chặn.");
     const newType = room.roomTypeId;
@@ -1747,10 +1779,10 @@ export default function ReservationsPage() {
                   <div className="mt-3 flex flex-wrap items-end gap-2">
                     <div>
                       <span className="text-xs text-muted">Ngày đi mới</span>
-                      <div className="mt-0.5"><DatePicker value={extCheckOut} onChange={setExtCheckOut} min={addDays(detail.checkOut, 1)} /></div>
+                      <div className="mt-0.5"><DatePicker value={extCheckOut} onChange={(v) => { setExtCheckOut(v); setExtAltRooms([]); setExtError(""); }} min={addDays(detail.checkOut, 1)} /></div>
                     </div>
-                    {detail.channexBookingId ? (
-                      <span className="pb-2 text-sm">Thêm {extNights} đêm · sẽ tạo thành đơn mới (nguồn Lễ tân), giá tính theo giá Lễ tân ở bước sau.</span>
+                    {extIsChannel ? (
+                      <span className="pb-2 text-sm">Đơn kênh giữ nguyên ngày/tiền. Thêm {extNights} đêm tạo đơn trực tiếp riêng (nguồn Lễ tân) · tiền đêm thêm {fmt(extAdded)}₫. [CASE28FIX-20261214]</span>
                     ) : (
                       <span className="pb-2 text-sm">Thêm {extNights} đêm · Tổng mới {fmt(extTotal)}₫ (hiện tại {fmt(detail.totalAmount)}₫)</span>
                     )}
@@ -1762,6 +1794,7 @@ export default function ReservationsPage() {
                     <p className="mt-2 text-xs text-muted">Đơn chưa gán phòng — trước khi lưu sẽ kiểm tra còn phòng trống loại {roomTypeName(detail.roomTypeId)} các đêm thêm.</p>
                   )}
                   {extError && <p className="mt-2 text-sm text-danger">{extError}</p>}
+                  {extAltRooms.length > 0 && (<div className="mt-3 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning"><div className="font-semibold">Phòng hiện tại đã có khách đêm thêm — khách có thể chuyển sang phòng trống cùng loại:</div>{extAltRooms.map((rn) => (<button key={rn} onClick={() => saveExtend(rn)} className="mt-2 block w-full rounded-lg border border-line bg-surface px-2 py-1.5 text-left text-ink">Gia hạn chuyển sang phòng {rn} · thêm {fmt(extAltAdded)}₫ · khách chuyển phòng ngày {fmtDate(detail.checkOut)} [CASE28FIX-20261214]</button>))}</div>)}
                   {extBlockers.length > 0 && (
                     <div className="mt-3 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">
                       <div className="font-semibold">Phòng đang bị đơn khác giữ — có thể nâng hạng đơn đó sang phòng trống để giải phóng phòng:</div>
@@ -1795,7 +1828,7 @@ export default function ReservationsPage() {
                     </div>
                   )}
                   <div className="mt-3 flex gap-2">
-                    <button onClick={saveExtend} className="cb-btn-primary px-3 py-2 text-sm">{detail.channexBookingId ? "Tạo đơn mới cho đêm thêm" : "Xác nhận gia hạn"}</button>
+                    <button onClick={() => saveExtend()} className="cb-btn-primary px-3 py-2 text-sm">{extIsChannel ? "Tạo đơn trực tiếp cho đêm thêm" : "Xác nhận gia hạn"}</button>
                     <button onClick={() => setExtending(false)} className="cb-btn-ghost px-3 py-2 text-sm">Huỷ</button>
                   </div>
                 </div>

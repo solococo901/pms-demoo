@@ -1,3 +1,4 @@
+// CASE29FIX3-20261214 — nhan tra som: ngay thuc te + ngay kenh giu nguyen.
 // CASE24FIX-20261213 — tra som giu tien: dem chua o thanh doanh thu phong Folio.
 import { supabase } from "@/lib/supabase";
 import { writeAuditLog } from "@/lib/audit-log";
@@ -39,6 +40,34 @@ export async function applyShortenServiceAdjustment(hotelId: string, accountId: 
     await writeAuditLog({ hotelId, accountId, action: "booking_updated", entityType: "reservation", entityId: reservationId, summary: `Rút ngắn dịch vụ theo đêm cho ${guestName}: ${items[i].label} ${items[i].amount} → ${adj[i].label} ${adj[i].amount}`, details: { reservationId, folioItemId: items[i].id, oldLabel: items[i].label, newLabel: adj[i].label, oldAmount: items[i].amount, newAmount: adj[i].amount, oldTaxAmount: items[i].taxAmount ?? null, newTaxAmount: adj[i].taxAmount ?? null, usedNights } });
   }
   return { adjusted };
+}
+
+const OTA_CHANNELS = ["booking_com", "expedia", "airbnb", "agoda"];
+export const isChannelEarlyCheckout = (r: Reservation) =>
+  r.status === "checked_out" && !!r.earlyCheckout && (!!r.channexBookingId || OTA_CHANNELS.includes(r.channelCode));
+export const earlyCheckoutLabel = (r: Reservation) => { // CASE29FIX3-20261214
+  if (r.status !== "checked_out" || !r.earlyCheckout || !r.actualCheckOutDate) return "";
+  const short = (iso: string) => iso.slice(8, 10) + "/" + iso.slice(5, 7);
+  return isChannelEarlyCheckout(r)
+    ? `Đã trả sớm ${short(r.actualCheckOutDate)} · ngày kênh tới ${short(r.checkOut)} giữ nguyên`
+    : `Đã trả sớm ${short(r.actualCheckOutDate)}`;
+};
+// CASE29FIX-20261214: reservation_rooms truoc day chi co so phong, khong co ngay ket thuc
+// rieng nen thanh lich co the keo dai theo ngay cu. Ghi ngay thuc te vao
+// tung dong gan phong TRUOC khi doi don; loi thi khong tra phong.
+export async function syncAssignmentCheckout(reservation: Reservation, actualCheckOut: string) {
+  if (reservation.roomNumbers.length === 0) return { error: undefined as string | undefined, rollback: async () => {} };
+  const { data, error } = await supabase.from("reservation_rooms")
+    .update({ check_in_date: reservation.checkIn, check_out_date: actualCheckOut })
+    .eq("reservation_id", reservation.id).select("room_number");
+  if (error) return { error: error.message, rollback: async () => {} };
+  if (!data || data.length !== reservation.roomNumbers.length)
+    return { error: "Không đồng bộ đủ ngày kết thúc cho phòng đã gán — tải lại rồi thử lại.", rollback: async () => {} };
+  return { error: undefined as string | undefined, rollback: async () => {
+    await supabase.from("reservation_rooms")
+      .update({ check_in_date: reservation.checkIn, check_out_date: reservation.checkOut })
+      .eq("reservation_id", reservation.id);
+  } };
 }
 
 export type RetainedEarlyCheckoutInfo = {

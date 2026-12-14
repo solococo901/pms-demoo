@@ -1,5 +1,6 @@
 "use client";
 
+// CASE29FIX-20261214 — popup hien ro don kenh da tra som.
 // CANCEL1 — components/BookingPopup.tsx (popup chi tiet don tren Lich phong, bo nut Huy don)
 // Huy don chi o trang chi tiet day du — popup Lich phong chi con Nhan/Tra phong + link mo trang chi tiet.
 // Doi sang token toi gian 2026-11-21.
@@ -18,6 +19,7 @@ import { IconLock, IconLockOpen, IconChevronRight } from "./icons";
 import { GuestTagChips } from "./GuestTagChips";
 import { specialRequestText } from "@/lib/booking-rules"; // CASE9FIX-20261213
 import { lateCheckoutLabel } from "@/lib/late-checkout"; // CASE23FIX-20261213
+import { earlyCheckoutLabel, isChannelEarlyCheckout } from "@/lib/early-checkout-services"; // CASE29FIX-20261214
 
 type Note = { id: string; author: string; body: string; createdAt: string };
 type GuestNote = { id: string; body: string; createdAt: string };
@@ -265,6 +267,7 @@ export default function BookingPopup({
               <div className="text-xs text-muted">Check-in / Out</div>
               <div className="font-medium text-ink">{fmtDate(r.checkIn)} – {fmtDate(r.checkOut)}</div>
             </div>
+            {earlyCheckoutLabel(r) && <div className="rounded-lg bg-warning-soft px-2 py-1 text-xs font-semibold text-warning">{earlyCheckoutLabel(r)}{isChannelEarlyCheckout(r) ? " — phòng đã mở bán lại" : ""}</div>} {/* CASE29FIX-20261214 */}
             {lateCheckoutLabel(r) && <div className="rounded-lg bg-warning-soft px-2 py-1 text-xs font-semibold text-warning">{lateCheckoutLabel(r)}</div>} {/* CASE23FIX-20261213 */}
             <div>
               <div className="text-xs text-muted">Khách</div>

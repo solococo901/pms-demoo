@@ -1,4 +1,5 @@
-// CASE27FIX-20261214 — don dang o keo doi phong cung ngay khong bi chan ngay den qua khu.
+// CASE28FIX-20261214 — gia han phong khac cung loai + don kenh tach don truc tiep.
+// CASE27FIX2-20261214 — don dang o keo doi phong cung ngay khong bi chan ngay den qua khu.
 // CASE20FIX2-20261213 — gia han trung phong vat ly: kiem tra truc tiep DB truoc khi ghi.
 // CASE20FIX-20261213 — gia han/sua ngay kiem tra phong vat ly da gan + ton + han che tren du lieu moi.
 // ============================================================
@@ -480,6 +481,14 @@ export function isTrueChannelBooking(booking: Reservation): boolean {
   // tien tai quay (hotel_collect) van la don noi bo.
   return !!booking.channexBookingId || (CASE2_OTA_CODES.has(booking.channelCode) && (booking.paymentCollector === "channel_collect" || !!booking.groupId));
 }
+// CASE35FIX5-20261215 — Cloudbeds OTA: doi loai phong don kenh that
+// phai sua tren extranet OTA / cong khach roi keo revision ve; gia
+// theo revision. PMS chi gan/doi phong vat ly cung loai.
+export function channelRoomTypeChangeError(booking: Reservation, newRoomTypeId: string): RuleResult {
+  if (!isTrueChannelBooking(booking) || newRoomTypeId === booking.roomTypeId) return pass();
+  const label = getChannelName(booking.channelCode);
+  return fail(`Đơn kênh ${label} không đổi loại phòng trong PMS được. Hãy sửa loại phòng trên extranet ${label} hoặc để khách sửa trên cổng khách của ${label}, rồi kéo revision về PMS; giá lấy theo revision của kênh. Trong PMS chỉ gán/đổi phòng vật lý cùng loại phòng. [CASE35FIX5-20261215]`);
+}
 export function channelSameNights(booking: Reservation, newCheckIn: string, newCheckOut: string): boolean {
   return isTrueChannelBooking(booking) && nightsBetween(booking.checkIn, booking.checkOut) === nightsBetween(newCheckIn, newCheckOut) && nightsBetween(newCheckIn, newCheckOut) > 0;
 }
@@ -695,6 +704,8 @@ export function validateEdit(
   if (!editable.ok) return editable;
   const nightErr = channelNightChangeError(input.booking, input.checkIn, input.checkOut);
   if (!nightErr.ok) return nightErr;
+  const channelTypeErr = channelRoomTypeChangeError(input.booking, input.roomTypeId); // CASE35FIX5-20261215
+  if (!channelTypeErr.ok) return channelTypeErr;
   const splitErr = validateSplitDateChange(input.booking, input.checkIn, input.checkOut, input.data.reservations);
   if (!splitErr.ok) return splitErr;
   const dataWithoutSelf: AvailabilityData = {
@@ -813,6 +824,15 @@ export async function assignedRoomConflictError(
 }
 
 
+/** CASE28FIX-20261214: phong trong cung loai cho cac dem them khi phong hien tai da ban. */
+export function extendAlternateRooms(data: AvailabilityData, booking: Reservation, newCheckOut: string): Room[] {
+  if (booking.roomNumbers.length !== 1) return [];
+  return data.rooms
+    .filter((rm) => rm.roomTypeId === booking.roomTypeId && !booking.roomNumbers.includes(rm.number))
+    .filter((rm) => roomFits(data, rm, booking.roomTypeId, booking.checkOut, newCheckOut, booking.id).ok)
+    .sort((a, b) => a.number.localeCompare(b.number));
+}
+
 /** Gia han: ngay di moi phai sau ngay di cu; cac dem them phai con ton + co gia. */
 export function validateExtend(
   data: AvailabilityData,
@@ -824,8 +844,8 @@ export function validateExtend(
   channelCode: string,
   baseRatePeriods?: BaseRatePeriod[],
   restrictions?: StayRestrictions,
-  opts?: { all?: Reservation[]; currency?: string },
-): RuleResult & { addedTotal?: number; blockers?: Reservation[] } {
+  opts?: { all?: Reservation[]; currency?: string; targetRoomNumbers?: string[] },
+): RuleResult & { addedTotal?: number; blockers?: Reservation[]; alternateRooms?: Room[] } {
   if (!["pending", "confirmed", "in_house"].includes(booking.status))
     return fail("Chỉ gia hạn được đơn đang chờ, đã xác nhận hoặc đang ở.");
   // Tach ky: chi doan CUOI gia han duoc (doan giua gia han se chong dem doan sau).
@@ -866,8 +886,9 @@ export function validateExtend(
   // (gom dong ban theo kenh, don chua gan, giu phong, phong hong/ngung
   // ban) VA tung phong vat ly da gan (trung don khac/chan phong/hold).
   // Don kenh gia han thanh don Le tan moi nen ton theo kenh Le tan.
-  const effectiveChannel = booking.channexBookingId ? "front-desk" : channelCode;
-  const needed = Math.max(1, booking.roomNumbers.length);
+  const effectiveChannel = isTrueChannelBooking(booking) || opts?.targetRoomNumbers?.length ? "front-desk" : channelCode; // CASE28FIX-20261214
+  const targetRooms = (opts?.targetRoomNumbers?.length ? opts.targetRoomNumbers : booking.roomNumbers).map((x) => String(x).trim());
+  const needed = Math.max(1, targetRooms.length);
   const { minLeft, worstDate } = roomsLeftRange(data, booking.roomTypeId, booking.checkOut, newCheckOut, effectiveChannel);
   if (minLeft < needed)
     return fail(
@@ -875,15 +896,15 @@ export function validateExtend(
     );
   const warnings: string[] = [];
   // CASE20FIX2-20261213: quet trung phong truc tiep, chuan hoa so phong/ngay/trang thai.
-  for (const rawN of booking.roomNumbers) {
+  for (const rawN of targetRooms) {
     const n = String(rawN).trim();
     const hit = data.reservations.find((o) => o.id !== booking.id &&
       !["cancelled", "no_show", "checked_out"].includes(String(o.status).toLowerCase()) &&
       o.roomNumbers.some((x) => String(x).trim() === n) &&
       String(o.checkIn).slice(0, 10) < newCheckOut && booking.checkOut < String(o.checkOut).slice(0, 10));
-    if (hit) return { ...fail(`Phòng ${n} đã có khách ${hit.guestName} (${fmtDateShort(String(hit.checkIn).slice(0,10))} → ${fmtDateShort(String(hit.checkOut).slice(0,10))}) — không gia hạn vào các đêm thêm được. [CASE20FIX2-20261213]`), blockers: [hit] };
+    if (hit) return { ...fail(`Phòng ${n} đã có khách ${hit.guestName} (${fmtDateShort(String(hit.checkIn).slice(0,10))} → ${fmtDateShort(String(hit.checkOut).slice(0,10))}) — không gia hạn vào các đêm thêm được. [CASE20FIX2-20261213]`), blockers: [hit], alternateRooms: extendAlternateRooms(data, booking, newCheckOut) };
   }
-  for (const n of booking.roomNumbers) {
+  for (const n of targetRooms) {
     const room = data.rooms.find((rm) => String(rm.number).trim() === String(n).trim());
     if (!room)
       return { ...fail(`Không tìm thấy phòng ${n} đã gán cho đơn — tải lại trang rồi gia hạn. [CASE20FIX-20261213]`), blockers: [] };
@@ -891,7 +912,7 @@ export function validateExtend(
     if (!fits.ok)
       return {
         ...fail(`${fits.error ?? `Phòng ${n} không dùng được các đêm thêm.`} [CASE20FIX-20261213]`),
-        blockers: blockingReservations(data, n, booking.checkOut, newCheckOut, booking.id),
+        blockers: blockingReservations(data, n, booking.checkOut, newCheckOut, booking.id), alternateRooms: extendAlternateRooms(data, booking, newCheckOut),
       };
     warnings.push(...fits.warnings);
   }
@@ -1403,6 +1424,10 @@ export function validateAssign(
 ): RuleResult {
   const room = data.rooms.find((rm) => rm.number === roomNumber);
   if (!room) return fail(`Không tìm thấy phòng ${roomNumber}.`);
+  const channelTypeErr = channelRoomTypeChangeError(booking, typeId ?? room.roomTypeId); // CASE35FIX5-20261215
+  if (!channelTypeErr.ok) return channelTypeErr;
+  if (room.roomTypeId !== (typeId ?? booking.roomTypeId))
+    return fail(`Phòng ${roomNumber} không thuộc loại phòng đã chọn — chọn phòng cùng loại của đơn. [CASE35FIX5-20261215]`);
   const fits = roomFits(data, room, typeId ?? booking.roomTypeId, booking.checkIn, booking.checkOut, booking.id);
   if (!fits.ok) return fits;
   // CASE27FIX-20261214: khach da nhan phong thi ngay trong truoc khi
@@ -1447,12 +1472,13 @@ export function validateDrop(
   // nguyen thi ngay den hom nay/da qua khong phai keo ve qua khu.
   // Phong dich van qua roomFits ben duoi: trung don, phong hong va
   // Ngung ban deu bi chan; doi loai van theo Tach ky/Override o lich.
+  // CASE27FIX2-20261214: bo dieu kien today < checkOut — khach o qua
+  // ngay tra (chua tra phong) van doi phong cung ngay duoc.
   const roomOnlyMove =
     booking.status === "in_house" &&
     newCheckIn === booking.checkIn &&
     newCheckOut === booking.checkOut &&
-    booking.checkIn <= today &&
-    today < booking.checkOut;
+    booking.checkIn <= today;
   if (!roomOnlyMove && isPastDate(newCheckIn, today)) return fail("Không kéo đơn về ngày quá khứ.");
   // Don dang o: khach da nhan phong roi nen khong doi duoc ngay den
   // (chi doi phong duoc) — keo ngay den di thi phong cu hien trong
@@ -1461,6 +1487,11 @@ export function validateDrop(
     return fail("Đơn đang ở không đổi được ngày đến — chỉ đổi phòng được.");
   const nightErr = channelNightChangeError(booking, newCheckIn, newCheckOut);
   if (!nightErr.ok) return nightErr;
+  const dropRoomForChannel = data.rooms.find((rm) => rm.number === targetRoomNumber); // CASE35FIX5-20261215
+  if (dropRoomForChannel) {
+    const channelTypeErr = channelRoomTypeChangeError(booking, dropRoomForChannel.roomTypeId);
+    if (!channelTypeErr.ok) return channelTypeErr;
+  }
   const splitErr = validateSplitDateChange(booking, newCheckIn, newCheckOut, data.reservations);
   if (!splitErr.ok) return splitErr;
   const room = data.rooms.find((rm) => rm.number === targetRoomNumber);

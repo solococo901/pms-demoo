@@ -121,7 +121,7 @@ const addDays = (iso: string, n: number) => {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
 };
 
-type ExtendPrefill = { sourceBookingId: string; guestName: string; guestPhone: string; guestEmail?: string; guestDob?: string; guestGender?: string; guestCountry?: string; guestAddress?: string; guestTaxId?: string; roomTypeId: string; roomNumber: string; checkIn: string; checkOut: string; adults: number; children: number };
+type ExtendPrefill = { sourceBookingId: string; planId?: string; moveFromRoom?: string; sourceChannelCode?: string; addedTotal?: number; guestName: string; guestPhone: string; guestEmail?: string; guestDob?: string; guestGender?: string; guestCountry?: string; guestAddress?: string; guestTaxId?: string; roomTypeId: string; roomNumber: string; checkIn: string; checkOut: string; adults: number; children: number }; // CASE28FIX-20261214
 
 export default function NewReservationWizard({
   hotelId,
@@ -237,10 +237,10 @@ export default function NewReservationWizard({
             setGuestTaxId(ext.guestTaxId ?? "");
             setAdults(ext.adults || 2);
             setChildren(ext.children || 0);
-            setNote(`Gia hạn từ đơn ${ext.sourceBookingId} — đêm thêm bán trực tiếp (nguồn Lễ tân).`);
+            setNote(`Gia hạn từ đơn ${ext.sourceBookingId} — đêm thêm bán trực tiếp (nguồn Lễ tân), không sửa đơn gốc.${ext.moveFromRoom ? ` Khách chuyển từ phòng ${ext.moveFromRoom} sang phòng ${ext.roomNumber} ngày ${fmtDate(ext.checkIn)}.` : ""} [CASE28FIX-20261214]`);
             setSearched(true);
             const room = ext.roomNumber ? rooms.find((r) => r.number === ext.roomNumber) : undefined;
-            const plan = standardPlanFor("frontdesk", ext.roomTypeId);
+            const plan = ratePlans.find((p) => p.id === ext.planId && p.roomTypeId === ext.roomTypeId) ?? standardPlanFor("frontdesk", ext.roomTypeId); // CASE28FIX-20261214
             if (room && plan) {
               const bd = priceBreakdown(plan, ratePlans, ext.checkIn, ext.checkOut, ext.adults || 2, ext.children || 0, priceOverrides, baseRatePeriods);
               if (bd && bd.unpriced.length === 0) {
@@ -703,7 +703,7 @@ export default function NewReservationWizard({
         entityType: "reservation",
         entityId: extendSource.sourceBookingId,
         summary: `Gia hạn đơn ${extendSource.sourceBookingId} → đơn mới ${codes.join(", ")} (${dShort(extendSource.checkIn)} → ${dShort(extendSource.checkOut)}, nguồn Lễ tân)`,
-        details: { sourceBookingId: extendSource.sourceBookingId, reservationIds: codes, checkIn: extendSource.checkIn, checkOut: extendSource.checkOut },
+        details: { sourceBookingId: extendSource.sourceBookingId, reservationIds: codes, checkIn: extendSource.checkIn, checkOut: extendSource.checkOut, moveFromRoom: extendSource.moveFromRoom ?? null, roomNumber: extendSource.roomNumber, sourceChannelCode: extendSource.sourceChannelCode ?? null, addedTotal: extendSource.addedTotal ?? null }, // CASE28FIX-20261214
       });
       setExtendSource(null);
     }
@@ -1177,7 +1177,7 @@ export default function NewReservationWizard({
             <div className="cb-card space-y-4 p-5 text-sm">
               <h2 className="text-base font-bold text-ink">Details — xác nhận thông tin từng phòng</h2>
               <p className="text-muted">
-                {cart.length} phòng · {fmtDate(checkIn)} → {fmtDate(checkOut)} · {nights} đêm · nguồn {getChannelName(source)}
+                {cart.length} phòng · {fmtDate(checkIn)} → {fmtDate(checkOut)} · {nights} đêm · nguồn {getChannelName(source)}{extendSource ? ` · Gia hạn từ đơn ${extendSource.sourceBookingId}, đơn gốc giữ nguyên${extendSource.moveFromRoom ? `, khách chuyển phòng ${extendSource.moveFromRoom} → ${extendSource.roomNumber}` : ""} [CASE28FIX-20261214]` : ""}
               </p>
               {cart.map((item) => {
                 const t = roomTypes.find((x) => x.id === item.roomTypeId);

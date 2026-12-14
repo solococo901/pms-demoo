@@ -1,3 +1,4 @@
+// CASE29FIX-20261214 — tra som dong bo lich/gan phong/nhan don kenh.
 // SPLITFIX1 — FolioItem.transferId (ma cap dong chuyen tien tach ky).
 // ============================================================
 // FILE 4 — lib/mock-data.ts (hotel profile + config expansion)
@@ -489,6 +490,8 @@ export type Reservation = {
   lateCheckoutTime?: string;
   lateCheckoutFee?: number;
   lateCheckoutFolioItemId?: string | null;
+  actualCheckOutDate?: string; // CASE29FIX-20261214
+  earlyCheckout?: boolean;
 };
 
 // ---------- KHACH (GUEST2): tach ho/ten + khach di cung ----------
@@ -1184,6 +1187,8 @@ export type Folio = {
 // am, huy hoa don goc thi tu tao 1 phieu dieu chinh voi so tiep theo.
 export type InvoiceLine = {
   folioItemId?: string | null; // dong folio_items (null = tien phong 1 dem, nhan dang bang ngay)
+  folioId?: string | null; // CASE36FIX-20261215: folio xuat hoa don (anh chup trong lines)
+  folioName?: string; // CASE36FIX-20261215: ten folio luc xuat, doi ten sau khong doi hoa don cu
   serviceDate: string;
   name: string;
   room: string;

@@ -1,4 +1,6 @@
 // CASE24FIX-20261213 — so du doan gom thue cong them tren doanh thu phong.
+// CASE35FIX5-20261215 — Cloudbeds OTA: don kenh khong doi loai/tach trong PMS.
+// CASE35FIX4-20261215 — Base/OTA only: doan sau theo goi cung kenh/loai; dang o khoa goi.
 // SPLITFIX1 — lib/split-stay.ts (tach ky o + gop lai, kieu Cloudbeds)
 // 1 ky o chia thanh nhieu doan noi ngay nhau, moi doan la 1 don rieng
 // chung split_stay_id. Gia da chot snapshot tung dem (khong tinh lai
@@ -19,8 +21,9 @@ import {
   roomExclusiveAmountWithItems,
   roomFits,
   roomsLeftRange,
+  channelRoomTypeChangeError,
+  isTrueChannelBooking,
   splitNeighborsOf,
-  standardPlanFor,
   stayLengthError,
   terminalFolioTotals,
   type AvailabilityData,
@@ -49,17 +52,15 @@ export function isChannelBooking(r: Reservation): boolean {
   return !!r.channexBookingId || OTA_CHANNEL_CODES.has(r.channelCode);
 }
 
-// Goi tuong duong cua loai phong moi: cung kenh, uu tien cung bua an +
-// chinh sach huy, roi cung bua an, roi cung chinh sach, cuoi cung goi
-// chuan cung bua an (khong am tham doi bua an — S12).
+// CASE35FIX4-20261215: co so chi co goi Base va goi OTA theo kenh.
+// Goi ap dung doan sau = goi cung kenh + loai phong doan sau; gia tinh
+// rieng khoang ngay doan sau trong splitPricing. Khong xet an sang/policy.
+export function applicablePlansForSplit(allPlans: RatePlan[], originalPlan: RatePlan, newRoomTypeId: string): RatePlan[] {
+  return allPlans.filter((p) => p.channelCode === originalPlan.channelCode && p.roomTypeId === newRoomTypeId);
+}
 export function equivalentPlanFor(allPlans: RatePlan[], originalPlan: RatePlan, newRoomTypeId: string): RatePlan | undefined {
-  const list = allPlans.filter((p) => p.channelCode === originalPlan.channelCode && p.roomTypeId === newRoomTypeId);
-  const meal = (p: RatePlan) => p.mealPlan ?? "room_only";
-  const exact = list.filter((p) => p.cancellationPolicy === originalPlan.cancellationPolicy && meal(p) === meal(originalPlan));
-  const sameMeal = list.filter((p) => meal(p) === meal(originalPlan));
-  const samePolicy = list.filter((p) => p.cancellationPolicy === originalPlan.cancellationPolicy);
-  const pick = (xs: RatePlan[]) => xs.find((p) => !p.derivedFromId) ?? xs[0];
-  return pick(exact) ?? pick(sameMeal) ?? pick(samePolicy) ?? standardPlanFor(allPlans, originalPlan.channelCode, newRoomTypeId, meal(originalPlan));
+  const list = applicablePlansForSplit(allPlans, originalPlan, newRoomTypeId);
+  return list.find((p) => !p.derivedFromId) ?? list[0];
 }
 
 // Ngay tach som nhat / muon nhat cho phep (de khoa o chon ngay).
@@ -253,8 +254,11 @@ export function validateSplit(input: SplitInput): RuleResult & { pricing?: Split
   const { booking, splitDate } = input;
   const editable = canEdit(booking);
   if (!editable.ok) return editable;
-  if (isChannelBooking(booking))
-    return fail("Đơn kênh không tách kỳ trong PMS được (kênh đang giữ đơn, tách ở đây sẽ lệch với bên kênh). Cách làm tay: rút ngắn đơn kênh rồi tạo đơn trực tiếp mới cho các đêm nâng hạng.");
+  if (isTrueChannelBooking(booking)) {
+    const typeErr = channelRoomTypeChangeError(booking, input.newRoomTypeId);
+    if (!typeErr.ok) return typeErr;
+    return fail(`Đơn kênh không tách kỳ trong PMS được. Hãy sửa kỳ ở/loại phòng trên extranet OTA hoặc để khách sửa trên cổng khách của kênh, rồi kéo revision về PMS; giá lấy theo revision của kênh. Trong PMS chỉ gán/đổi phòng vật lý cùng loại phòng. [CASE35FIX5-20261215]`);
+  }
   if (booking.roomNumbers.length > 1)
     return fail("Đơn nhiều phòng chưa tách kỳ được — mỗi phòng cần là 1 đơn riêng rồi tách từng đơn.");
   const newType = input.roomTypes.find((t) => t.id === input.newRoomTypeId);
@@ -286,6 +290,13 @@ export function validateSplit(input: SplitInput): RuleResult & { pricing?: Split
     reservations: input.data.reservations.filter((r) => r.id !== booking.id),
   };
   const { minLeft, worstDate } = roomsLeftRange(dataWithoutSelf, input.newRoomTypeId, splitDate, booking.checkOut, booking.channelCode);
+  // CASE35FIX4-20261215: doan sau theo goi Base/OTA cung kenh + loai
+  // phong, tinh rieng khoang ngay doan sau. Dang o: khoa goi, tach
+  // chi de doi loai phong; giam/phat sinh dung Folio.
+  if (input.newPlan.channelCode !== input.plan.channelCode || input.newPlan.roomTypeId !== input.newRoomTypeId)
+    return fail("Gói đoạn 2 không áp dụng cho kênh/loại phòng đã chọn — chọn lại gói đoạn 2. [CASE35FIX5-20261215]");
+  if (booking.status === "in_house" && input.newRoomTypeId === booking.roomTypeId)
+    return fail("Gói giá đã khoá sau khi nhận phòng — tách kỳ chỉ để đổi phòng/loại phòng, không đổi gói giá. Giảm giá dùng Điều chỉnh (Adjustment), phát sinh dùng Thêm sản phẩm/dịch vụ và Thu tiền (Add Payment) trong Folio. [CASE35FIX5-20261215]");
   if (minLeft < 1)
     return fail(`Loại phòng ${newType.name} đã hết đêm ${worstDate ? fmtDateShort(worstDate) : ""} — không tách sang loại này được.`);
   const arrErr = arrivalError(input.restrictions, input.newPlan.id, splitDate);
