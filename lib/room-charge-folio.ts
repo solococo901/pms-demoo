@@ -1,0 +1,48 @@
+// CASE37FIX-20261215 — tien phong tung dem theo folio (Cloudbeds Move Transactions).
+// Dong cho ghi chua co folio_items thi nam Folio 1; chuyen lan dau tao dong
+// kind=room posted_at=null de luu folio + pending_moves, kiem dem ghi de len.
+import type { FolioItem } from "@/lib/mock-data";
+
+export type RoomNightCharge = { date: string; price: number | null };
+
+// Phan bo totalAmount da chot theo ti le gia tung dem (tong luon khop don,
+// ke ca don kenh giu tong cu khi gia goi hien tai da doi).
+export function allocateRoomCharges(totalAmount: number, nights: RoomNightCharge[]): RoomNightCharge[] {
+  if (nights.length === 0) return [];
+  const weights = nights.map((n) => Math.max(0, n.price ?? 0));
+  const weightTotal = weights.reduce((a, b) => a + b, 0);
+  if (weightTotal === totalAmount) return nights;
+  let assigned = 0;
+  return nights.map((n, i) => {
+    const last = i === nights.length - 1;
+    const price = last
+      ? totalAmount - assigned
+      : weightTotal > 0
+        ? Math.round((totalAmount * weights[i]) / weightTotal)
+        : Math.round(totalAmount / nights.length);
+    assigned += price;
+    return { date: n.date, price };
+  });
+}
+
+export const pendingRoomChargeId = (reservationId: string, date: string) =>
+  `fi-na-${reservationId}-${date}`;
+
+export function storedRoomCharge(items: FolioItem[], date: string): FolioItem | undefined {
+  return items.find((f) => f.kind === "room" && !f.voided && f.date === date);
+}
+
+export function roomChargeFolioId(items: FolioItem[], date: string, defaultFolioId: string): string {
+  return storedRoomCharge(items, date)?.folioId ?? defaultFolioId;
+}
+
+export function roomChargeTotalForFolio(
+  nights: RoomNightCharge[],
+  items: FolioItem[],
+  folioId: string,
+  defaultFolioId: string,
+): number {
+  return nights
+    .filter((n) => roomChargeFolioId(items, n.date, defaultFolioId) === folioId)
+    .reduce((a, n) => a + (n.price ?? 0), 0);
+}

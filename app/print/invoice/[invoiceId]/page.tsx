@@ -1,11 +1,16 @@
+// CASE38FIX4-20261215 — con thieu hoa don tach kenh/quay unpaid/partial/paid.
+// CASE38FIX3-20261215 — helper theo han muc ben tra; sentinel chi trong comment.
+// CASE38FIX2-20261215 — in nguon/ben thu + tach tien kenh/quay.
 // FIX33 — trang in hoa don: tong hop VAT theo chua thue + VAT = tong.
 // In bang lenh in cua trinh duyet (Ctrl+P / nut In) roi chon "Save as PDF".
 "use client";
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
-import type { Invoice, InvoiceSettings } from "@/lib/mock-data";
-import { DEFAULT_INVOICE_SETTINGS, mergeInvoiceSettings } from "@/lib/mock-data";
+import type { FolioItem, Invoice, InvoiceSettings, Reservation } from "@/lib/mock-data";
+import { bookingSourceLabel, DEFAULT_INVOICE_SETTINGS, getChannelName, mergeInvoiceSettings } from "@/lib/mock-data"; // CASE38FIX2-20261215
+
+import { INVOICE_PAYMENT_SYNC_MARKER, invoiceChannelDeskSplit, invoicePaymentLabel } from "@/lib/invoice-payment-sync"; // CASE38FIX4-20261215
 
 const fmt = (n: number) => new Intl.NumberFormat("vi-VN").format(n);
 const fmtDate = (d: string) => {
@@ -21,7 +26,7 @@ const localDateOf = (iso: string) => {
 };
 
 type HotelInfo = { name: string; address: string; phone: string; email: string };
-type ResInfo = { guest_name: string; guest_tax_id?: string | null; check_in: string; check_out: string; channel_code?: string | null };
+type ResInfo = { guest_name: string; guest_tax_id?: string | null; check_in: string; check_out: string; channel_code?: string | null; source_id?: string | null; channex_booking_id?: string | null; payment_collector?: string | null; status?: string | null; total_amount?: number | null; paid_amount?: number | null }; // CASE38FIX2-20261215
 
 export default function InvoicePrintPage() {
   const params = useParams();
@@ -31,6 +36,10 @@ export default function InvoicePrintPage() {
   const [res, setRes] = useState<ResInfo | null>(null);
   const [rooms, setRooms] = useState<string[]>([]);
   const [voidedNumber, setVoidedNumber] = useState("");
+  const [sourceName, setSourceName] = useState<string | null>(null); // CASE38FIX2-20261215
+  const [folioItems, setFolioItems] = useState<FolioItem[]>([]); // CASE38FIX2-20261215
+  const [siblingInvoices, setSiblingInvoices] = useState<Invoice[]>([]); // CASE38FIX4-20261215
+  const [firstFolioId, setFirstFolioId] = useState("default"); // CASE38FIX4-20261215
   const [error, setError] = useState("");
   // FIN3: cai dat hoa don — chua chay SQL / chua co dong thi dung mac dinh.
   const [invSet, setInvSet] = useState<InvoiceSettings>(DEFAULT_INVOICE_SETTINGS);
@@ -45,7 +54,7 @@ export default function InvoicePrintPage() {
       setInv(invoice);
       const [h, r, rr, f] = await Promise.all([
         supabase.from("hotels").select("name, address, profile").eq("id", row.hotel_id).single(),
-        supabase.from("reservations").select("guest_name, guest_tax_id, check_in, check_out, channel_code").eq("id", row.reservation_id).single(),
+        supabase.from("reservations").select("guest_name, guest_tax_id, check_in, check_out, channel_code, source_id, channex_booking_id, payment_collector, status, total_amount, paid_amount").eq("id", row.reservation_id).single(),
         supabase.from("reservation_rooms").select("room_number").eq("reservation_id", row.reservation_id),
         // FIN3: cai dat hoa don.
         supabase.from("finance_settings").select("invoice_settings").eq("hotel_id", row.hotel_id).maybeSingle(),
@@ -57,7 +66,19 @@ export default function InvoicePrintPage() {
         setLogoUrl(typeof p.logoUrl === "string" ? p.logoUrl : "");
       }
       if (!f.error && f.data) setInvSet(mergeInvoiceSettings((f.data as Record<string, unknown>).invoice_settings));
-      if (r.data) setRes(r.data as ResInfo);
+      if (r.data) {
+        setRes(r.data as ResInfo);
+        const [src, fi, sib, fol] = await Promise.all([ // CASE38FIX2-20261215
+          r.data.source_id ? supabase.from("reservation_sources").select("name").eq("id", r.data.source_id).maybeSingle() : Promise.resolve({ data: null }),
+          supabase.from("folio_items").select("id, date, label, amount, method, voided, kind, note, quantity, tax_amount, tax_code, posted_at, folio_id").eq("reservation_id", row.reservation_id),
+          supabase.from("invoices").select("*").eq("reservation_id", row.reservation_id),
+          supabase.from("folios").select("id, created_at").eq("reservation_id", row.reservation_id).order("created_at", { ascending: true }).order("id", { ascending: true }), // CASE38FIX4-20261215
+        ]);
+        setSourceName((src.data as { name?: string } | null)?.name ?? null);
+        setFolioItems(((fi.data ?? []) as Record<string, unknown>[]).map((f) => ({ id: String(f.id), reservationId: row.reservation_id, date: String(f.date), label: String(f.label), amount: Number(f.amount ?? 0), method: (f.method as string | null) ?? undefined, voided: f.voided === true, kind: (f.kind as FolioItem["kind"]) ?? undefined, note: (f.note as string | null) ?? undefined, quantity: Number(f.quantity ?? 1), taxAmount: f.tax_amount == null ? undefined : Number(f.tax_amount), taxCode: (f.tax_code as string | null) ?? undefined, postedAt: (f.posted_at as string | null) ?? undefined, folioId: (f.folio_id as string | null) ?? undefined })));
+        setSiblingInvoices(((sib.data ?? []) as Record<string, unknown>[]).map((x) => ({ id: String(x.id), reservationId: String(x.reservation_id), number: String(x.number), kind: (x.kind ?? "invoice") as Invoice["kind"], status: (x.status ?? "open") as Invoice["status"], totalAmount: Number(x.total_amount ?? 0), paidAmount: Number(x.paid_amount ?? 0), lines: (x.lines ?? []) as Invoice["lines"], createdAt: String(x.created_at ?? "") }))); // CASE38FIX4-20261215
+        setFirstFolioId(String(((fol.data ?? []) as Record<string, unknown>[])[0]?.id ?? "default")); // CASE38FIX4-20261215
+      }
       setRooms((rr.data ?? []).map((x) => x.room_number));
       if (invoice.voidedInvoiceId) {
         const v = await supabase.from("invoices").select("number").eq("id", invoice.voidedInvoiceId).single();
@@ -75,11 +96,15 @@ export default function InvoicePrintPage() {
   const vat10Total = inv.lines.filter((l) => l.type === "VAT 10%").reduce((a, l) => a + (l.debit - l.credit), 0);
   // FIN3: tat "Show tax/fee specifics" thi an dong VAT trong bang ke —
   // bang "Tong hop VAT" phia duoi van giu (so lieu day du, tong tien khong doi).
-  const lines = invSet.showTaxSpecifics ? inv.lines : inv.lines.filter((l) => l.type !== "VAT 8%" && l.type !== "VAT 10%");
+  const visibleLines = inv.lines.filter((l) => l.type !== INVOICE_PAYMENT_SYNC_MARKER); // CASE37FIX2-20261215
+  const lines = invSet.showTaxSpecifics ? visibleLines : visibleLines.filter((l) => l.type !== "VAT 8%" && l.type !== "VAT 10%");
   // GUEST2 — ten + ma so thue lay tu anh chup luc tao hoa don; hoa don cu
   // (chua co anh chup) thi ve ten/mst hien tai cua don.
   const displayGuestName = inv.guestName ?? res?.guest_name ?? "—";
   const displayGuestTaxId = inv.guestTaxId ?? res?.guest_tax_id ?? "";
+  const sourceLabel = bookingSourceLabel(res?.channel_code ?? "", sourceName, res?.channex_booking_id); // CASE38FIX2-20261215
+  const collectorLabel = res?.payment_collector === "channel_collect" ? `${getChannelName(res?.channel_code ?? "")} thu hộ tiền phòng` : "Khách sạn tự thu"; // CASE38FIX2-20261215
+  const invSplit = invoiceChannelDeskSplit({ invoice: inv, invoices: siblingInvoices.length ? siblingInvoices : [inv], items: folioItems, firstFolioId }); // CASE38FIX4-20261215
   return (
     <main className="mx-auto max-w-3xl px-6 py-8 text-sm text-ink">
       <style>{`@media print { .no-print { display: none !important; } body { background: #fff; } }`}</style>
@@ -104,13 +129,15 @@ export default function InvoicePrintPage() {
           <div className="mt-1 text-muted">Số {inv.number} · Ngày {inv.createdAt ? fmtDate(localDateOf(inv.createdAt)) : ""}</div>
           {inv.kind === "credit_note" && voidedNumber && (<div className="mt-1 text-muted">Điều chỉnh cho hoá đơn {voidedNumber}</div>)}
         </div>
-        <span className="rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold">{inv.status === "paid" ? "Đã thanh toán" : inv.status === "voided" ? "Đã huỷ" : "Chưa thanh toán"}</span>
+        <span className="rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold">{invoicePaymentLabel(inv)}</span>
       </div>
       <div className="mt-4 grid grid-cols-2 gap-4 rounded-xl border border-line p-4">
         <div><div className="text-xs text-muted">Khách</div><div className="font-semibold">{displayGuestName}</div>{displayGuestTaxId !== "" && <div className="mt-0.5 text-xs text-muted">MST: {displayGuestTaxId}</div>}</div>
         <div><div className="text-xs text-muted">Đơn</div><div className="font-semibold">{inv.reservationId}{rooms.length > 0 ? ` · Phòng ${rooms.join(", ")}` : ""}</div></div>
         <div><div className="text-xs text-muted">Nhận phòng</div><div>{res?.check_in ? fmtDate(res.check_in) : "—"}</div></div>
         <div><div className="text-xs text-muted">Trả phòng</div><div>{res?.check_out ? fmtDate(res.check_out) : "—"}</div></div>
+        <div><div className="text-xs text-muted">Nguồn đặt phòng</div><div>{sourceLabel}</div></div>
+        <div><div className="text-xs text-muted">Bên thu tiền</div><div>{collectorLabel}</div></div>
       </div>
       <table className="mt-4 w-full text-sm">
         <thead><tr className="border-b border-line text-left text-muted"><th className="py-2 pr-2">Ngày</th><th className="py-2 pr-2">Diễn giải</th>{invSet.showRoomColumn && <th className="py-2 pr-2">Phòng</th>}<th className="py-2 pr-2 text-right">SL</th><th className="py-2 text-right">Thành tiền</th></tr></thead>
@@ -130,6 +157,12 @@ export default function InvoicePrintPage() {
         <div className="flex justify-between"><span className="text-muted">Tổng tiền</span><span className="font-semibold">{fmt(inv.totalAmount)}₫</span></div>
         <div className="flex justify-between"><span className="text-muted">Đã thanh toán</span><span className="font-semibold">{fmt(inv.paidAmount)}₫</span></div>
         <div className="flex justify-between border-t border-line pt-1.5"><span className="font-semibold">Còn nợ</span><span className="font-bold">{balance > 0 ? `${fmt(balance)}₫` : "Đã thanh toán đủ"}</span></div>
+        {res?.payment_collector === "channel_collect" && inv.kind === "invoice" && inv.status !== "voided" && (<>
+          <div className="flex justify-between"><span className="text-muted">Kênh đã trả cho hoá đơn này</span><span className="font-semibold">{fmt(invSplit.channelPaid)}₫</span></div>
+          <div className="flex justify-between"><span className="text-muted">Khách trả tại quầy cho hoá đơn này</span><span className="font-semibold">{fmt(invSplit.deskPaid)}₫</span></div>
+          <div className="flex justify-between"><span className="text-muted">Tiền phòng kênh còn thiếu (hoá đơn này)</span><span className="font-semibold">{fmt(invSplit.channelDue)}₫</span></div>
+          <div className="flex justify-between"><span className="text-muted">Phát sinh còn thu tại quầy (hoá đơn này)</span><span className="font-semibold">{fmt(invSplit.deskDue)}₫</span></div>
+        </>)}
       </div>
       {(vat8Total > 0 || vat10Total !== 0) && (
         <div className="ml-auto mt-4 w-72 space-y-1.5 rounded-xl border border-line p-3">

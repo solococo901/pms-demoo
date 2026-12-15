@@ -1,3 +1,4 @@
+// CASE37FIX-20261215 — dong phong cho ghi duoc ghi so, giu folio da chuyen.
 // SPLITFIX1 — rate_prices ORDER BY on dinh khi phan trang.
 // SPLIT1 — app/api/night-audit/run/route.ts (Kiem dem)
 // Chot ngay lam viec: ghi tien phong dem do cho don dang o (tung doan
@@ -13,6 +14,7 @@ import {
   priceBreakdown,
   roomVatOfSnapshot,
 } from "@/lib/booking-rules";
+import { allocateRoomCharges, pendingRoomChargeId } from "@/lib/room-charge-folio"; // CASE37FIX-20261215
 import {
   resolvePlanPrice,
   type BaseRatePeriod,
@@ -273,7 +275,8 @@ export async function POST(req: Request) {
     .eq("hotel_id", hotelId)
     .eq("kind", "room")
     .eq("date", current)
-    .eq("voided", false);
+    .eq("voided", false)
+    .not("posted_at", "is", null); // CASE37FIX-20261215: dong cho ghi chua tinh da ghi
   for (const row of posted ?? []) postedSet.add(row.reservation_id as string);
 
   // ----- 4) Tinh gia tung dem (chi don chua ghi) -----
@@ -281,7 +284,7 @@ export async function POST(req: Request) {
   const postings: Posting[] = [];
   const errors: string[] = [];
   const toPrice = stayList.filter((r) => !postedSet.has(r.id as string));
-  const needPlan = toPrice.some((r) => !(r.channex_booking_id as string | null));
+  const needPlan = toPrice.length > 0; // CASE37FIX-20261215: don kenh cung phan bo theo gia dem
   let dbPlans: RatePlan[] = [];
   let overrides: Record<string, number> = {};
   let basePeriods: BaseRatePeriod[] = [];
@@ -354,13 +357,13 @@ export async function POST(req: Request) {
     // Don kenh: chia deu totalAmount theo so dem de cac dong cong lai
     // dung bang tong cua kenh (sua lech Agoda: bang hien gia goi PMS).
     if (r.channex_booking_id) {
-      postings.push({
-        resId,
-        guestName: r.guest_name as string,
-        amount: splitEvenly(total, nights, idx),
-        roomCount: roomCount.get(resId) ?? 1,
-        taxSnapshot: (r.tax_snapshot as TaxSnapshot | null) ?? null,
-      });
+      const channelPlan = dbPlans.find((p) => p.id === (r.rate_plan_id as string | null));
+      let amount = splitEvenly(total, nights, idx);
+      if (channelPlan) {
+        const bd = applyNightlyRates(priceBreakdown(channelPlan, dbPlans, r.check_in as string, r.check_out as string, (r.adults as number | null) ?? 2, (r.children as number | null) ?? 0, overrides, basePeriods), (r.nightly_rates as Record<string, number> | null) ?? undefined);
+        if (bd.unpriced.length === 0) amount = allocateRoomCharges(total, bd.perNight).find((n) => n.date === current)?.price ?? amount;
+      }
+      postings.push({ resId, guestName: r.guest_name as string, amount, roomCount: roomCount.get(resId) ?? 1, taxSnapshot: (r.tax_snapshot as TaxSnapshot | null) ?? null });
       continue;
     }
     const plan = dbPlans.find((p) => p.id === (r.rate_plan_id as string | null));
@@ -381,13 +384,12 @@ export async function POST(req: Request) {
       ),
       (r.nightly_rates as Record<string, number> | null) ?? undefined,
     );
-    const night = bd.perNight.find((n) => n.date === current);
-    // Dem chua co gia (goi thieu gia goc) thi chia deu tong don — dem
-    // do van phai co dong ghi de khong bi ghi lai lan sau.
+    const allocated = bd.unpriced.length === 0 ? allocateRoomCharges(total, bd.perNight) : [];
+    const night = allocated.find((n) => n.date === current);
     postings.push({
       resId,
       guestName: r.guest_name as string,
-      amount: night?.price ?? splitEvenly(total, nights, idx),
+      amount: night?.price ?? splitEvenly(total, nights, idx), // CASE37FIX-20261215
       roomCount: roomCount.get(resId) ?? 1,
       taxSnapshot: (r.tax_snapshot as TaxSnapshot | null) ?? null,
     });
@@ -414,8 +416,10 @@ export async function POST(req: Request) {
     // lai khi thue doi, va dong nay la nguon cho VAT8 o trang chi tiet.
     const vat = roomVatOfSnapshot(p.taxSnapshot);
     const taxAmount = Math.round((p.amount * vat.rate) / (100 + vat.rate));
-    const { error } = await svc.from("folio_items").insert({
-      id: `fi-na-${p.resId}-${current}`,
+    // CASE37FIX-20261215: upsert de dong cho ghi (da chuyen folio/xuat hoa
+    // don) thanh posted ma khong mat folio_id/invoice_id/pending_moves.
+    const { error } = await svc.from("folio_items").upsert({
+      id: pendingRoomChargeId(p.resId, current),
       reservation_id: p.resId,
       hotel_id: hotelId,
       account_id: hotel.account_id,
@@ -424,14 +428,11 @@ export async function POST(req: Request) {
       amount: p.amount,
       quantity: 1,
       kind: "room",
-      folio_id: null,
       posted_at: nowIso,
       tax_amount: taxAmount,
       tax_code: vat.code,
-    });
+    }, { onConflict: "id" });
     if (error) {
-      // Trung khoa = 1 lan chay khac vua ghi xong dem nay — bo qua.
-      if (String(error.code) === "23505") continue;
       return NextResponse.json({
         ok: false,
         error: `Ghi tiền phòng đơn ${p.resId} không thành công: ${error.message} — đã ghi ${inserted} đơn, chạy lại để ghi tiếp.`,

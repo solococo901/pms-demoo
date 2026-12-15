@@ -1,4 +1,5 @@
 "use client";
+// CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
 
 // FIN1c — app/[hotelId]/finance/page.tsx (Finance, layout lai theo Cloudbeds)
 // Chi doi JSX/className theo anh Cloudbeds; logic + luu du lieu giu nguyen tu FIN1b.
@@ -467,6 +468,10 @@ export default function FinancePage() {
   }
 
   async function updateMethod(id: string, patch: Partial<PaymentMethod>) {
+    const method = methods.find((m) => m.id === id);
+    if (method && (method.code === "direct_bill" || method.name.trim().toLowerCase() === "công nợ") && (patch.active || patch.displayPms || patch.displayBooking)) {
+      showToast("“Công nợ” không phải hình thức thu tiền — không bật lại được. Nợ khách bỏ đi xử lý ở Sổ phải thu.", "error"); return;
+    } // CASE40FIX2-20261215
     setMethods((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)));
     const db: Record<string, unknown> = {};
     if (patch.active !== undefined) db.active = patch.active;
@@ -595,6 +600,7 @@ export default function FinancePage() {
     if (!name) { showToast("Nhập tên phương thức trước đã.", "error"); return; }
     const code = slugFromName(name);
     if (!code) { showToast("Tên chưa tạo được mã — thử tên khác (chữ/số).", "error"); return; }
+    if (code === "direct_bill" || name.toLowerCase() === "công nợ") { showToast("“Công nợ” không phải hình thức thu tiền — không tạo lại được.", "error"); return; }
     if (methods.some((m) => m.code === code)) { showToast(`Đã có phương thức mã “${code}” rồi — đặt tên khác.`, "error"); return; }
     setBusy(true);
     const sortOrder = Math.max(0, ...methods.map((m) => m.sortOrder)) + 10;

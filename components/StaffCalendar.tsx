@@ -1,4 +1,6 @@
 "use client";
+// CALENDAR1LANE1-20261215 — moi phong vat ly 1 lan; an thanh lich su da tra, giu chan chong phong.
+// CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
 // CASE35FIX5-20261215 — Cloudbeds OTA: chan keo/gan don kenh sang loai khac.
 // CASE29FIX7-20261214 — danh sach don da tra gom: ngay o nhu popup/chi tiet + nhan tra som.
 // CASE29FIX6-20261214 — don dang hoat dong tach lan; lich su da tra trung nhau gom 1 thanh +N.
@@ -25,12 +27,12 @@ import {
 } from "@/lib/mock-data";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import EarlyCheckoutDialog, { earlyCheckoutInfo, type EarlyCheckoutChoice, type EarlyCheckoutInfo } from "@/components/EarlyCheckoutDialog";
-import { adjustedExtrasDue, earlyCheckoutLabel, isChannelEarlyCheckout, syncAssignmentCheckout, adjustedServiceItems, applyShortenServiceAdjustment, deleteRetainedEarlyCheckoutLines, insertRetainedEarlyCheckoutLines, isRetainedEarlyCheckoutItem, rollbackRetainedEarlyCheckoutLines, withoutRetainedEarlyCheckoutItems } from "@/lib/early-checkout-services"; // CASE24FIX-20261213
+import { adjustedExtrasDue, syncAssignmentCheckout, adjustedServiceItems, applyShortenServiceAdjustment, deleteRetainedEarlyCheckoutLines, insertRetainedEarlyCheckoutLines, isRetainedEarlyCheckoutItem, rollbackRetainedEarlyCheckoutLines, withoutRetainedEarlyCheckoutItems } from "@/lib/early-checkout-services"; // CASE24FIX-20261213
 
 import {
   canCancel,
   canCheckIn,
-  canCheckOut,
+  validateFreshCheckout,
   channelDueAmount,
   channelPreservedNightlyRates,
   channelRoomTypeChangeError,
@@ -132,8 +134,6 @@ export default function StaffCalendar() {
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
   const [rooms, setRooms] = useState<Room[]>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
-  const [assignmentEnds, setAssignmentEnds] = useState<Map<string, string>>(new Map()); // CASE29FIX-20261214
-  const [assignmentStarts, setAssignmentStarts] = useState<Map<string, string>>(new Map()); // CASE29FIX6-20261214
   const [folioItems, setFolioItems] = useState<FolioItem[]>([]);
   const [blocks, setBlocks] = useState<RoomBlock[]>([]);
   // Phong dang khoa, dang "donId|soPhong" (LOCK1).
@@ -154,7 +154,7 @@ export default function StaffCalendar() {
   const selectedHold = holds.find((h) => h.id === selectedHoldId) ?? null;
   const [typeNames, setTypeNames] = useState<Record<string, string>>({});
 // Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
-  const [earlyReq, setEarlyReq] = useState<{ reservation: Reservation; info: EarlyCheckoutInfo; extrasDue: number; onChoose: (c: EarlyCheckoutChoice) => void } | null>(null);
+  const [earlyReq, setEarlyReq] = useState<{ reservation: Reservation; info: EarlyCheckoutInfo; extrasDue: number; extrasDueKeep: number; onChoose: (c: EarlyCheckoutChoice) => void } | null>(null);
   const [confirmReq, setConfirmReq] = useState<{ message: string; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
   function askConfirm(message: string, confirmLabel = "Xác nhận") {
     return new Promise<boolean>((resolve) => setConfirmReq({ message, confirmLabel, resolve }));
@@ -193,8 +193,6 @@ export default function StaffCalendar() {
   const [dragOver, setDragOver] = useState<{ roomNumber: string; dayIndex: number } | null>(null);
   function clearDrag() { setDragging(null); setDragOver(null); }
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  // CASE29FIX6-20261214: bam thanh gom don da tra -> danh sach chon tung don.
-  const [checkedOutChoices, setCheckedOutChoices] = useState<{ roomNumber: string; ids: string[]; x: number; y: number } | null>(null);
   const [popupAnchor, setPopupAnchor] = useState<{ x: number; y: number } | null>(null);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [showBlockForm, setShowBlockForm] = useState(false);
@@ -215,10 +213,6 @@ export default function StaffCalendar() {
 
   const selectedBlock = blocks.find((b) => b.id === selectedBlockId) ?? null;
   const typeName = (tid: string) => typeNames[tid] ?? tid;
-  // Don da ket thuc (tra phong / khong den) — thanh cua no ve DUOI khi
-  // trung o voi don dang hoat dong (vd tra phong trong ngay roi co
-  // khach moi vao ngay phong do: thanh don moi phai thay duoc).
-  const ended = (r: Reservation) => r.status === "checked_out" || r.status === "no_show";
 
   // Khi form chan phong mo ra (tao moi hay sua), cuon toi cho no
   // de nguoi dung thay ngay no vua xuat hien (form nam tren dau
@@ -273,7 +267,7 @@ export default function StaffCalendar() {
         fetchAllPages((from, to) => supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
         // Bang moi (SQL 28) — chua chay SQL thi coi nhu chua chuyen gi (khong chan load lich).
-        fetchAllPages((from, to) => supabase.from("ar_entries").select("id, reservation_id, amount, status").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("ar_entries").select("id, reservation_id, amount, status, debtor_type").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("guest_profiles").select("key, tags").eq("hotel_id", HOTEL_ID).order("key").range(from, to)),
         fetchAllPages((from, to) => supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
@@ -319,13 +313,13 @@ export default function StaffCalendar() {
         if (row.locked) locked.add(`${row.reservation_id}|${row.room_number}`);
       }
       setLockedSet(locked);
-      setAssignmentEnds(new Map((rrRes.data ?? []).filter((row: any) => row.check_out_date).map((row: any) => [`${row.reservation_id}|${row.room_number}`, row.check_out_date]))); // CASE29FIX-20261214
-      setAssignmentStarts(new Map((rrRes.data ?? []).filter((row: any) => row.check_in_date).map((row: any) => [`${row.reservation_id}|${row.room_number}`, row.check_in_date]))); // CASE29FIX6-20261214
       const arMap = new Map<string, number>();
+    const arChannelMap = new Map<string, number>();
       // FOLIOFIX2 B3: khoan AR da huy = XOA NO — tien da chuyen khoi folio
       // thi giu nguyen la da chuyen (folio van 0), khong quay lai folio.
       for (const row of arRes.data ?? []) {
         arMap.set(row.reservation_id, (arMap.get(row.reservation_id) ?? 0) + Number(row.amount));
+        if (row.debtor_type === "channel") arChannelMap.set(row.reservation_id, (arChannelMap.get(row.reservation_id) ?? 0) + Number(row.amount));
       }
       const folioByRes = new Map<string, FolioItem[]>();
       for (const f of folioRes.data ?? []) {
@@ -361,10 +355,10 @@ export default function StaffCalendar() {
           splitStayId: r.split_stay_id ?? undefined,
           splitIndex: r.split_index ?? undefined,
           paidAmount: r.paid_amount,
-          transferredAmount: arMap.get(r.id) ?? 0,
+          transferredAmount: arMap.get(r.id) ?? 0, transferredChannelAmount: arChannelMap.get(r.id) ?? 0,
           // FIN2: so con no (popup + kiem tra tra phong) gom ca VAT10 dich vu.
           extrasTotal: folioExtrasTotal(folioByRes.get(r.id) ?? []) + folioServiceVatTotal(folioByRes.get(r.id) ?? []),
-          channelDue: channelDueAmount(r.total_amount, folioByRes.get(r.id) ?? [], arMap.get(r.id) ?? 0),
+          channelDue: channelDueAmount(r.total_amount, folioByRes.get(r.id) ?? [], arChannelMap.get(r.id) ?? 0),
           tags: tagsMap.get(guestKey(r.guest_name, r.guest_phone ?? "")) ?? [],
           status: r.status,
           createdAt: String(r.booked_at).slice(0, 10),
@@ -816,7 +810,7 @@ export default function StaffCalendar() {
     if (!orig) return standardPlanFor(res.channelCode, typeId);
     const applicable = applicablePlansForSplit(planObjs, orig, typeId);
     if (applicable.length > 1) {
-      showToast(`Loại phòng mới có ${applicable.length} gói cùng kênh — vào chi tiết đơn để chọn gói áp dụng, Lịch phòng không tự lấy gói đầu tiên. [CASE35FIX5-20261215]`, "error");
+      showToast(`Loại phòng mới có ${applicable.length} gói cùng kênh — vào chi tiết đơn để chọn gói áp dụng, Lịch phòng không tự lấy gói đầu tiên.`, "error");
       return undefined;
     }
     return applicable[0] ?? equivalentPlanFor(planObjs, orig, typeId);
@@ -862,7 +856,7 @@ export default function StaffCalendar() {
   function openSplitFromCalendar(res: Reservation, splitDate: string, splitTypeId: string): boolean {
     if (isTrueChannelBooking(res)) {
       const typeErr = channelRoomTypeChangeError(res, splitTypeId);
-      showToast(typeErr.error ?? `Đơn kênh không tách kỳ trong PMS được. Hãy sửa trên extranet OTA hoặc để khách sửa trên cổng khách của kênh, rồi kéo revision về PMS; giá lấy theo revision của kênh. [CASE35FIX5-20261215]`, "error");
+      showToast(typeErr.error ?? `Đơn kênh không tách kỳ trong PMS được. Hãy sửa trên extranet OTA hoặc để khách sửa trên cổng khách của kênh, rồi kéo revision về PMS; giá lấy theo revision của kênh.`, "error");
       return false;
     }
     if (res.roomNumbers.length > 1) {
@@ -907,10 +901,10 @@ export default function StaffCalendar() {
     }
     // CASE20FIX-20261213: kiem tra tren ton/phong moi nhat truoc khi gan.
     const fresh = await loadFreshAvailabilityData(HOTEL_ID, availData.checkInTime);
-    if (!fresh.data) { showToast(`Không kiểm tra được tồn phòng mới nhất (${fresh.error ?? "lỗi tải dữ liệu"}) — chưa gán để tránh trùng phòng. [CASE20FIX-20261213]`, "error"); return; }
+    if (!fresh.data) { showToast(`Không kiểm tra được tồn phòng mới nhất (${fresh.error ?? "lỗi tải dữ liệu"}) — chưa gán để tránh trùng phòng.`, "error"); return; }
     const freshRes = fresh.data.reservations.find((r) => r.id === res.id);
     if (!freshRes || freshRes.checkIn !== res.checkIn || freshRes.checkOut !== res.checkOut || freshRes.roomNumbers.join(",") !== res.roomNumbers.join(",")) {
-      showToast("Đơn này vừa bị sửa/gán phòng ở tab/màn hình khác — tải lại Lịch phòng rồi gán lại. [CASE20FIX-20261213]", "error"); return;
+      showToast("Đơn này vừa bị sửa/gán phòng ở tab/màn hình khác — tải lại Lịch phòng rồi gán lại.", "error"); return;
     }
     const check = validateAssign(fresh.data, freshRes, roomNumber, effType);
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
@@ -1121,10 +1115,10 @@ export default function StaffCalendar() {
     // cung loai phong / khong phong hong / khong trung don khac.
     // CASE20FIX-20261213: kiem tra tren ton/phong moi nhat truoc khi tha.
     const fresh = await loadFreshAvailabilityData(HOTEL_ID, availData.checkInTime);
-    if (!fresh.data) { showToast(`Không kiểm tra được tồn phòng mới nhất (${fresh.error ?? "lỗi tải dữ liệu"}) — chưa chuyển để tránh trùng phòng. [CASE20FIX-20261213]`, "error"); return; }
+    if (!fresh.data) { showToast(`Không kiểm tra được tồn phòng mới nhất (${fresh.error ?? "lỗi tải dữ liệu"}) — chưa chuyển để tránh trùng phòng.`, "error"); return; }
     const freshRes = fresh.data.reservations.find((r) => r.id === res.id);
     if (!freshRes || freshRes.checkIn !== res.checkIn || freshRes.checkOut !== res.checkOut || freshRes.roomNumbers.join(",") !== res.roomNumbers.join(",")) {
-      showToast("Đơn này vừa bị sửa/gán phòng ở tab/màn hình khác — tải lại Lịch phòng rồi kéo lại. [CASE20FIX-20261213]", "error"); return;
+      showToast("Đơn này vừa bị sửa/gán phòng ở tab/màn hình khác — tải lại Lịch phòng rồi kéo lại.", "error"); return;
     }
     const check = validateDrop(fresh.data, freshRes, roomNumber, newCheckIn, newCheckOut, todayStr, restrictions, dragging.roomNumber ?? undefined); // CASE15FIX-20261213
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
@@ -1268,17 +1262,17 @@ export default function StaffCalendar() {
     if (status === "in_house") {
       const check = canCheckIn(availData, r);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return false; }
-      if (check.warnings.length > 0 && !(await askConfirm(`Cảnh báo nhận phòng [CASE14FIX-20261213]:\n${check.warnings.join("\n")}\n\nNhân viên xác nhận cho khách nhận phòng?`, "Xác nhận nhận phòng"))) return false;
+      if (check.warnings.length > 0 && !(await askConfirm(`Cảnh báo nhận phòng:\n${check.warnings.join("\n")}\n\nNhân viên xác nhận cho khách nhận phòng?`, "Xác nhận nhận phòng"))) return false;
     } else if (status === "checked_out") {
       const splitBlock = splitCheckOutBlock(r, reservations, folioItems);
       if (splitBlock) { showToast(splitBlock, "error"); return false; }
       const early = earlyCheckoutInfo(r, todayStr);
-      if (early && !earlyChoice) { setEarlyReq({ reservation: r, info: early, extrasDue: adjustedExtrasDue(withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id), Math.max(1, nightsBetween(r.checkIn, early.actualCheckOut))), onChoose: (c) => void setStatus(id, status, c) }); return false; }
+      if (early && !earlyChoice) { setEarlyReq({ reservation: r, info: early, extrasDue: adjustedExtrasDue(withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id), Math.max(1, nightsBetween(r.checkIn, early.actualCheckOut))), extrasDueKeep: folioExtrasTotal(withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id)) + folioServiceVatTotal(withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id)), onChoose: (c) => void setStatus(id, status, c) }); return false; }
       const ownItems = withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id);
       const extrasDue = early && earlyChoice === "shorten" ? adjustedExtrasDue(ownItems, Math.max(1, nightsBetween(r.checkIn, early.actualCheckOut))) : folioExtrasTotal(ownItems) + folioServiceVatTotal(ownItems);
-      const check = canCheckOut(r, (early && earlyChoice === "shorten" ? early.newTotal : r.totalAmount) + extrasDue + roomExclusiveAmount(early && earlyChoice === "shorten" ? { ...r, checkOut: early.actualCheckOut, totalAmount: early.newTotal, nightlyRates: early.trimmedNightlyRates } : r) - r.paidAmount - (r.transferredAmount ?? 0), r.channelDue);
+      const check = await validateFreshCheckout(HOTEL_ID, r.id, early && earlyChoice === "shorten" ? { shorten: early } : undefined);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return false; }
-      const lateWarnings = lateCheckoutWarnings(r, latePolicy, reservations); const allWarnings = [...check.warnings, ...lateWarnings]; if (allWarnings.length > 0 && !(await askConfirm(`Cảnh báo trả phòng [CASE23FIX-20261213]:\n${allWarnings.join("\n")}\n\nNhân viên xác nhận cho khách trả phòng?`, "Xác nhận trả phòng"))) return false;
+      const lateWarnings = lateCheckoutWarnings(r, latePolicy, reservations); const allWarnings = [...check.warnings, ...lateWarnings]; if (allWarnings.length > 0 && !(await askConfirm(`Cảnh báo trả phòng:\n${allWarnings.join("\n")}\n\nNhân viên xác nhận cho khách trả phòng?`, "Xác nhận trả phòng"))) return false;
     } else if (status === "cancelled") {
       const check = canCancel(r);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return false; }
@@ -1454,83 +1448,6 @@ export default function StaffCalendar() {
 
   // Nhom hien tren lich (loc theo dropdown All Room Types)
   const gridGroups = typeFilter ? groups.filter((g) => g.typeId === typeFilter) : groups;
-  // CASE29FIX6-20261214: don dang hoat dong/sap den luon tach lan rieng.
-  // Don da tra trung nhau cung phong gom thanh 1 thanh mo +N (bam de chon),
-  // nen lich su TEST/da tra khong lam hang cao vo han va khong che don dang hoat dong.
-  const roomLanes = useMemo(() => {
-    const winStart = startDate;
-    const winEnd = addDays(startDate, days.length);
-    type CheckedGroup = { key: string; reservations: Reservation[]; from: string; to: string };
-    const out = new Map<string, { count: number; laneByKey: Map<string, number>; checkedGroups: CheckedGroup[]; collapsedIds: Set<string> }>();
-    for (const room of rooms) {
-      type Item = { key: string; from: string; to: string; prio: number };
-      const items: Item[] = [];
-      const checked: { reservation: Reservation; from: string; to: string }[] = [];
-      for (const r of reservations) {
-        if (!r.roomNumbers.includes(room.number) || ["cancelled", "no_show"].includes(r.status)) continue;
-        const assignmentStart = assignmentStarts.get(`${r.id}|${room.number}`); // CASE29FIX6-20261214
-        const assignmentEnd = assignmentEnds.get(`${r.id}|${room.number}`);
-        const displayFrom = assignmentStart ?? r.checkIn; // CASE29FIX6-20261214: khoang hien thi theo gan phong, khong theo ngay goc/kenh
-        const rawDisplayEnd = r.status === "checked_out"
-          ? [r.checkOut, r.actualCheckOutDate, assignmentEnd].filter(Boolean).sort()[0] as string
-          : r.checkOut;
-        // CASE29FIX6-20261214: tra cung ngay/du lieu gan phong cu lech van chiem dem hien thi dau tien.
-        const displayEnd = rawDisplayEnd > displayFrom ? rawDisplayEnd : addDays(displayFrom, 1);
-        if (displayEnd <= winStart || displayFrom >= winEnd) continue;
-        if (r.status === "checked_out") checked.push({ reservation: r, from: displayFrom, to: displayEnd });
-        else items.push({ key: `res:${r.id}`, from: displayFrom, to: displayEnd, prio: 0 });
-      }
-      // CASE29FIX6-20261214: gom theo cum lien thong cac dem hien thi chong nhau
-      // trong cung phong (union-find), bat ke ngay goc/kenh/gio tra som khac nhau.
-      const parent = checked.map((_, i) => i);
-      const findRoot = (x: number): number => parent[x] === x ? x : (parent[x] = findRoot(parent[x]));
-      for (let i = 0; i < checked.length; i++) {
-        for (let j = i + 1; j < checked.length; j++) {
-          const a = checked[i], b = checked[j];
-          if (a.from < b.to && b.from < a.to) {
-            const ra = findRoot(i), rb = findRoot(j);
-            if (ra !== rb) parent[rb] = ra;
-          }
-        }
-      }
-      const clusters = new Map<number, typeof checked>();
-      checked.forEach((entry, i) => {
-        const root = findRoot(i);
-        clusters.set(root, [...(clusters.get(root) ?? []), entry]);
-      });
-      const checkedGroups: CheckedGroup[] = [];
-      const collapsedIds = new Set<string>();
-      for (const cluster of clusters.values()) {
-        cluster.sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to) || a.reservation.id.localeCompare(b.reservation.id));
-        if (cluster.length === 1) {
-          const only = cluster[0];
-          items.push({ key: `res:${only.reservation.id}`, from: only.from, to: only.to, prio: 3 });
-        } else {
-          const group: CheckedGroup = {
-            key: `checked-group:${cluster.map((x) => x.reservation.id).sort().join("|")}`,
-            reservations: cluster.map((x) => x.reservation),
-            from: cluster.map((x) => x.from).sort()[0],
-            to: cluster.map((x) => x.to).sort().slice(-1)[0],
-          };
-          checkedGroups.push(group);
-          for (const x of cluster) collapsedIds.add(x.reservation.id);
-          items.push({ key: group.key, from: group.from, to: group.to, prio: 3 });
-        }
-      }
-      for (const b of blocks) if (b.roomNumber === room.number && addDays(b.to, 1) > winStart && b.from < winEnd) items.push({ key: `block:${b.id}`, from: b.from, to: addDays(b.to, 1), prio: 1 });
-      for (const h of holds) if (h.roomNumber === room.number && addDays(h.to, 1) > winStart && h.from < winEnd) items.push({ key: `hold:${h.id}`, from: h.from, to: addDays(h.to, 1), prio: 2 });
-      items.sort((a, b) => a.prio - b.prio || a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
-      const laneEnds: string[] = [];
-      const laneByKey = new Map<string, number>();
-      for (const it of items) {
-        let lane = laneEnds.findIndex((end) => end <= it.from);
-        if (lane < 0) { lane = laneEnds.length; laneEnds.push(it.to); } else laneEnds[lane] = it.to;
-        laneByKey.set(it.key, lane);
-      }
-      out.set(room.number, { count: Math.max(1, laneEnds.length), laneByKey, checkedGroups, collapsedIds });
-    }
-    return out;
-  }, [rooms, reservations, blocks, holds, assignmentEnds, assignmentStarts, startDate, days.length]);
   // O ngay kieu Cloudbeds: vien so don chua gan / thu + ngay / % cong suat
   // (dung chung cho dau lich va cuoi lich; keyPrefix tranh trung key)
   const dayHeaderCell = (d: string, i: number, keyPrefix: string) => {
@@ -1924,7 +1841,7 @@ export default function StaffCalendar() {
                     </div>
                   )}
                   {!collapsedTypes[g.typeId] && g.rooms.map((room) => (
-                    <div key={room.number} style={{ height: (roomLanes.get(room.number)?.count ?? 1) * 40 }} className="flex items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-3">
+                    <div key={room.number} style={{ height: 40 }} className="flex items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-3">
                       <div className="whitespace-nowrap text-sm font-medium text-ink">{room.number}</div>
                       <span className="shrink-0 text-danger">*</span>
                     </div>
@@ -2013,7 +1930,7 @@ export default function StaffCalendar() {
                                 setSpotAnchor({ x: e.clientX, y: e.clientY });
                               }
                             }}
-                            style={{ height: (roomLanes.get(room.number)?.count ?? 1) * 40 }}
+                            style={{ height: 40 }}
                             className={`relative border-b border-l border-[var(--nui-bg)] ${
                               assigningBooking &&
                               day >= assigningBooking.checkIn &&
@@ -2046,7 +1963,7 @@ export default function StaffCalendar() {
                                     title={`${b.kind === "out_of_order" ? "Phòng hỏng" : "Tạm đóng"} · ${b.from} → ${b.to} · ${b.reason} (bấm để xem / xoá)`}
                                     className={`absolute z-[5] flex cursor-pointer items-center overflow-hidden whitespace-nowrap px-3 text-[11px] font-medium text-white ${b.kind === "out_of_order" ? "bg-muted" : "bg-muted"}`}
                                     style={{
-                                      top: 4 + (roomLanes.get(room.number)?.laneByKey.get(`block:${b.id}`) ?? 0) * 40, height: 32,
+                                      top: 4, height: 32,
                                       left: startsMid ? "calc(50% + 1px)" : "2px",
                                       width: `calc(${spanCells * 100}% - ${startsMid ? 3 : 4}px)`,
                                       clipPath: "polygon(8px 0, calc(100% - 8px) 0, 100% 50%, calc(100% - 8px) 100%, 8px 100%, 0 50%)",
@@ -2075,7 +1992,7 @@ export default function StaffCalendar() {
                                     title={`Đang giữ cho ${h.guestName || "khách"} · ${h.from} → ${h.to} · hết hạn ${new Date(h.expiresAt).toLocaleString("vi-VN")} (bấm để tạo đơn / hủy giữ)`}
                                     className="absolute z-[6] flex cursor-pointer items-center overflow-hidden whitespace-nowrap border border-dashed border-warning bg-warning-soft px-3 text-[11px] font-medium text-warning"
                                     style={{
-                                      top: 4 + (roomLanes.get(room.number)?.laneByKey.get(`hold:${h.id}`) ?? 0) * 40, height: 32,
+                                      top: 4, height: 32,
                                       left: startsMid ? "calc(50% + 1px)" : "2px",
                                       width: `calc(${spanCells * 100}% - ${startsMid ? 3 : 4}px)`,
                                     }}
@@ -2084,39 +2001,12 @@ export default function StaffCalendar() {
                                   </div>
                                 );
                               })}
-                            {(roomLanes.get(room.number)?.checkedGroups ?? []).map((group) => {
-                              const startIdx = diffDays(startDate, group.from);
-                              const endIdx = diffDays(startDate, group.to);
-                              const visibleStart = Math.max(0, startIdx);
-                              const visibleEnd = Math.min(days.length, endIdx);
-                              if (visibleStart !== dayIndex || visibleEnd < visibleStart) return null;
-                              const startsMid = startIdx >= 0;
-                              const endsMid = endIdx < days.length;
-                              const spanCells = visibleEnd - visibleStart - (startsMid ? 0.5 : 0) + (endsMid ? 0.5 : 0);
-                              const representative = group.reservations[0];
-                              return (
-                                <ReservationBar
-                                  key={group.key + room.number}
-                                  reservation={representative}
-                                  collapsedCheckedOutCount={group.reservations.length - 1}
-                                  balanceOverride={0}
-                                  span={spanCells}
-                                  lane={roomLanes.get(room.number)?.laneByKey.get(group.key) ?? 0}
-                                  startHalf={startsMid}
-                                  draggable={false}
-                                  onDragStart={() => {}}
-                                  onClick={(e) => setCheckedOutChoices({ roomNumber: room.number, ids: group.reservations.map((x) => x.id), x: e.clientX, y: e.clientY })}
-                                />
-                              );
-                            })}
                             {reservations
-                              // CASE29FIX6-20261214: don da tra da gom thi khong ve thanh rieng nua.
-                              .filter((r) => r.roomNumbers.includes(room.number) && !["cancelled", "no_show"].includes(r.status) && !(roomLanes.get(room.number)?.collapsedIds.has(r.id)))
-                              .sort((a, b) => Number(ended(b)) - Number(ended(a)))
+                              // CALENDAR1LANE1-20261215: an lich su da tra; chi ve don dang o/sap den.
+                              .filter((r) => r.roomNumbers.includes(room.number) && !["cancelled", "no_show", "checked_out"].includes(r.status))
                               .map((r) => {
                                 const startIdx = diffDays(startDate, r.checkIn);
-                                const assignmentEnd = assignmentEnds.get(`${r.id}|${room.number}`); // CASE29FIX-20261214
-                                const displayCheckOut = r.status === "checked_out" ? [r.checkOut, r.actualCheckOutDate, assignmentEnd].filter(Boolean).sort()[0] as string : r.checkOut; // CASE29FIX4-20261214
+                                const displayCheckOut = r.checkOut;
                                 const endIdx = diffDays(startDate, displayCheckOut);
                                 const visibleStart = Math.max(0, startIdx);
                                 const visibleEnd = Math.min(days.length, endIdx);
@@ -2130,12 +2020,11 @@ export default function StaffCalendar() {
                                   <ReservationBar
                                     key={r.id + room.number}
                                     reservation={r}
-                                    earlyCheckoutLabel={isChannelEarlyCheckout(r) ? earlyCheckoutLabel(r) : undefined} // CASE29FIX-20261214
                                     balanceOverride={isCancelledOrNoShow(r) ? terminalFolioTotals(r, folioItems.filter((f) => f.reservationId === r.id)).balance : undefined}
                                     isGroup={!!r.groupId && reservations.filter((x) => x.groupId === r.groupId).length > 1}
                                     isSplit={!!r.splitStayId && reservations.some((x) => x.id !== r.id && x.splitStayId === r.splitStayId && x.status !== "cancelled" && x.status !== "no_show")}
                                     span={spanCells}
-                                    lane={roomLanes.get(room.number)?.laneByKey.get(`res:${r.id}`) ?? 0}
+                                    lane={0}
                                     locked={isLocked(r.id, room.number)}
                                     startHalf={startsMid}
                                     hasNotes={!!r.note || (notesCount[r.id] ?? 0) > 0}
@@ -2249,43 +2138,6 @@ export default function StaffCalendar() {
         </div>
       )}
 
-      {/* CASE29FIX6-20261214: chon 1 don trong thanh gom da tra. */}
-      {checkedOutChoices && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setCheckedOutChoices(null)} />
-          <div
-            className="fixed z-50 max-h-80 w-80 overflow-y-auto rounded-xl border border-line bg-surface p-2 shadow-xl"
-            style={{
-              left: Math.max(8, Math.min(checkedOutChoices.x, window.innerWidth - 328)),
-              top: Math.max(8, Math.min(checkedOutChoices.y + 8, window.innerHeight - 336)),
-            }}
-          >
-            <div className="px-2 py-1.5 text-xs font-bold uppercase tracking-wide text-muted">
-              Phòng {checkedOutChoices.roomNumber} · {checkedOutChoices.ids.length} đơn đã trả
-            </div>
-            {checkedOutChoices.ids.map((id) => {
-              const r = reservations.find((x) => x.id === id);
-              if (!r) return null;
-              // CASE29FIX7-20261214: ngay o nhu popup/chi tiet (checkIn -> checkOut);
-              // ngay bam tra phong som hon ngay di khong rut ngan ky o (14->14 sai).
-              // Tra som that thi nhan earlyCheckoutLabel ghi ngay thuc te (+ ngay kenh neu don kenh).
-              const earlyLabel = earlyCheckoutLabel(r);
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => { const anchor = { clientX: checkedOutChoices.x, clientY: checkedOutChoices.y }; setCheckedOutChoices(null); openPopup(id, anchor); }}
-                  className="block w-full rounded-lg px-2 py-2 text-left transition hover:bg-primary-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary active:brightness-95"
-                >
-                  <span className="block truncate text-sm font-semibold text-ink">{r.guestName}</span>
-                  <span className="block text-xs text-muted">{r.id} · {r.checkIn.split("-").reverse().join("/")} → {r.checkOut.split("-").reverse().join("/")} · {getChannelName(r.channelCode)}{earlyLabel ? ` · ${earlyLabel}` : ""}</span>
-                </button>
-              );
-            })}
-          </div>
-        </>
-      )}
-
       {/* ---------- booking popup (kieu Cloudbeds) ---------- */}
       {selected && (
         <BookingPopup
@@ -2317,7 +2169,7 @@ export default function StaffCalendar() {
           }}
         />
       )}
-      {earlyReq && <EarlyCheckoutDialog reservation={earlyReq.reservation} info={earlyReq.info} extrasDue={earlyReq.extrasDue} currency={currency} onCancel={() => setEarlyReq(null)} onChoose={(c) => { const f=earlyReq.onChoose; setEarlyReq(null); f(c); }} />}
+      {earlyReq && <EarlyCheckoutDialog reservation={earlyReq.reservation} info={earlyReq.info} extrasDue={earlyReq.extrasDue} extrasDueKeep={earlyReq.extrasDueKeep} folioItems={withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === earlyReq.reservation.id), earlyReq.reservation.id)} currency={currency} onCancel={() => setEarlyReq(null)} onChoose={(c) => { const f=earlyReq.onChoose; setEarlyReq(null); f(c); }} />}
       {confirmReq && (
         <ConfirmDialog
           message={confirmReq.message}

@@ -1,3 +1,5 @@
+// CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
+// CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
 // SPLIT1 — lib/audit-log.ts (nhat ky kiem tra, SQL 24)
 // Them action booking_split / booking_combined / room_moved (tach ky).
 // Viet 1 dong log vao bang audit_logs. Ham nay KHONG BAO GIO nem loi:
@@ -34,7 +36,9 @@ export type AuditAction =
   | "folio_date_edited" // sua ngay dich vu cua 1 dong folio (FOLIOTAB1)
   | "ar_transferred" // chuyen no kenh sang so phai thu
   | "ar_payment" // kenh tra tien cho khoan no trong so phai thu
-  | "ar_voided" // huy khoan no trong so phai thu
+  | "ar_voided" // huy/xoa khoan no trong so phai thu
+  | "guest_walked_out_unpaid" // CASE40FIX2-20261215: admin xac nhan khach bo di con no
+  | "ar_compensation_decision" // CASE40FIX2-20261215: quan ly quyet dinh boi thuong, khong tu tru luong
   | "night_audit_run" // chay kiem dem (NIGHTAUDIT1)
   | "tax_recalculated" // tinh lai thue cua don (FIN2) — chi doi dem chua chot
   | "booking_split" // tach ky o thanh 2 doan (SPLIT1)

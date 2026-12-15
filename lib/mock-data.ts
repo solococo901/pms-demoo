@@ -1,3 +1,6 @@
+// CASE40FIX3-20261215 — AR khach bo di theo tung Folio, bu so du thua, nhan khach ro rang.
+// CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
+// CASE38FIX-20261215 — nhan nguon kenh dong bo wizard/danh sach/chi tiet/in.
 // CASE29FIX-20261214 — tra som dong bo lich/gan phong/nhan don kenh.
 // SPLITFIX1 — FolioItem.transferId (ma cap dong chuyen tien tach ky).
 // ============================================================
@@ -481,7 +484,8 @@ export type Reservation = {
   splitStayId?: string | null; // tach ky (SPLIT1): cac doan cua 1 ky o chung split_stay_id (khac group_id)
   splitIndex?: number | null; // thu tu doan trong ky tach (1, 2, 3...)
   lockedRooms?: string[]; // phong dang khoa (khoa chan keo-tha tren Lich phong)
-  transferredAmount?: number; // tien kenh chua tra da chuyen sang so phai thu (AR)
+  transferredAmount?: number; // tong no da chuyen sang so phai thu (AR)
+  transferredChannelAmount?: number; // rieng phan no kenh trong transferredAmount
   writtenOffAmount?: number; // FOLIOFIX2 B3: phan no AR da xoa (khong doi nua) — van tru khoi so no folio nhu da chuyen
   extrasTotal?: number; // tong dich vu them trong folio (de tinh dung so con no khi tra phong)
   channelDue?: number; // phan tien phong kenh con no (sau khi tru tien kenh da tra + da chuyen)
@@ -864,7 +868,7 @@ export const DEFAULT_PAYMENT_METHODS: PaymentMethod[] = [
   { code: "cash", name: "Tiền mặt", kind: "custom", active: true, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 10 },
   { code: "bank_transfer_custom", name: "Bank Transfer", kind: "custom", active: true, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 20 },
   { code: "debit_card", name: "Thẻ ghi nợ", kind: "custom", active: true, displayPms: true, displayBooking: false, isDefault: true, sortOrder: 30 },
-  { code: "direct_bill", name: "Công nợ", kind: "custom", active: true, displayPms: true, displayBooking: false, isDefault: true, sortOrder: 40 },
+  { code: "direct_bill", name: "Công nợ", kind: "custom", active: false, displayPms: false, displayBooking: false, isDefault: true, sortOrder: 40 }, // CASE40FIX2-20261215: khong dung lam hinh thuc thu tien
   { code: "onepay", name: "Onepay", kind: "custom", active: true, displayPms: true, displayBooking: false, isDefault: true, sortOrder: 50 },
   { code: "ota_prepay", name: "OTA Prepay", kind: "custom", active: true, displayPms: true, displayBooking: false, isDefault: true, sortOrder: 60 },
   { code: "visa", name: "Visa", kind: "card_brand", active: true, displayPms: true, displayBooking: true, isDefault: true, sortOrder: 100 },
@@ -1285,8 +1289,21 @@ export type ArEntry = {
   debtorType: string; // 'channel' (v1 chi co kenh)
   debtorName: string; // channel_code, vd 'agoda'
   amount: number; // so no goc
-  paidAmount: number; // so kenh da tra cho khoan no nay
+  paidAmount: number; // so da tra cho khoan no nay
   status: "open" | "settled" | "void";
+  reason?: string; // CASE40FIX2-20261215: bien ban su co khach bo di
+  leftAt?: string;
+  shiftName?: string;
+  responsibleStaff?: string;
+  handoverTo?: string;
+  evidenceNote?: string;
+  collectionOwner?: string;
+  collectionDeadline?: string;
+  compensationDecision?: string; // pending_manager_decision | staff_compensates | hotel_absorbs | guest_still_liable
+  compensationNote?: string;
+  folioId?: string; // CASE40FIX3-20261215: Folio goc cua khoan no
+  folioName?: string;
+  writeoffReason?: string;
   createdAt: string;
   settledAt?: string;
 };
@@ -1309,6 +1326,24 @@ export const extraFeesPerNight = (plan: RatePlan, adults: number, children: numb
 // ---------- HELPERS ----------
 export const getChannelName = (code: string) =>
   CHANNELS.find((c) => c.code === code)?.name ?? code;
+
+// CASE38FIX-20261215: ma kenh gia -> ma nguon trong cay Sources.
+export const CHANNEL_SOURCE_CODE: Record<string, string> = {
+  website: "website", frontdesk: "front-desk", booking_com: "booking-com",
+  "booking-com": "booking-com", agoda: "agoda", expedia: "expedia",
+  airbnb: "airbnb", ctrip: "ctrip",
+};
+export const isOtaChannelCode = (code: string) =>
+  ["booking_com", "booking-com", "agoda", "expedia", "airbnb", "ctrip"].includes(code);
+// Don OTA luon hien ten kenh, ke ca source_id cu bi ghi lech (vd Le tan).
+export const bookingSourceLabel = (channelCode: string, sourceName?: string | null, channexBookingId?: string | null) => {
+  if (isOtaChannelCode(channelCode)) return `${getChannelName(channelCode)} (OTA)`;
+  if (sourceName) return sourceName;
+  if (channexBookingId) return `Kênh (${getChannelName(channelCode)})`;
+  if (channelCode === "website") return "Website";
+  if (channelCode === "frontdesk") return "Lễ tân";
+  return getChannelName(channelCode);
+};
 
 // Khoa dinh danh 1 khach = ten (bo khoang trang, chu thuong) + so dien thoai
 // (chi giu chu so) — phai giong het cong thuc o trang Khach hang.

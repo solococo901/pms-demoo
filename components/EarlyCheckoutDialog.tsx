@@ -1,9 +1,10 @@
 "use client";
+// CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
 // CASE24FIX-20261213 — hop tra som; giu tien tach dem thuc o + dem giu tien.
 import { useEffect } from "react";
-import type { Reservation } from "@/lib/mock-data";
+import type { FolioItem, Reservation } from "@/lib/mock-data";
 import { formatMoney } from "@/lib/money";
-import { roomExclusiveAmount } from "@/lib/booking-rules";
+import { folioExtrasTotal, folioServiceVatTotal, paymentBreakdown, roomExclusiveAmount, roomExclusiveAmountWithItems } from "@/lib/booking-rules";
 
 export type EarlyCheckoutChoice = "shorten" | "keep";
 export type EarlyCheckoutInfo = {
@@ -57,8 +58,8 @@ export function earlyCheckoutInfo(r: Reservation, today: string): EarlyCheckoutI
 
 const usedNightsLabel = (info: EarlyCheckoutInfo) => `${Object.keys(info.trimmedNightlyRates).length} đêm`;
 
-export default function EarlyCheckoutDialog({ reservation: r, info, extrasDue, currency, onChoose, onCancel }: {
-  reservation: Reservation; info: EarlyCheckoutInfo; extrasDue: number; currency?: string;
+export default function EarlyCheckoutDialog({ reservation: r, info, extrasDue, extrasDueKeep, folioItems, currency, onChoose, onCancel }: {
+  reservation: Reservation; info: EarlyCheckoutInfo; extrasDue: number; extrasDueKeep?: number; folioItems?: FolioItem[]; currency?: string;
   onChoose: (choice: EarlyCheckoutChoice) => void; onCancel: () => void;
 }) {
   useEffect(() => {
@@ -68,8 +69,14 @@ export default function EarlyCheckoutDialog({ reservation: r, info, extrasDue, c
   }, [onCancel]);
   // extrasDue = dich vu + VAT10 (man hinh truyen vao, cung cach tinh voi chan tra phong);
   // thue phong cong them tinh lai theo tong sau rut ngan / tong cu de 4 man hinh ra cung 1 so.
-  const balanceAfterShorten = info.newTotal + extrasDue + roomExclusiveAmount({ ...r, checkOut: info.actualCheckOut, totalAmount: info.newTotal, nightlyRates: info.trimmedNightlyRates }) - r.paidAmount - (r.transferredAmount ?? 0);
-  const balanceKeep = r.totalAmount + extrasDue + roomExclusiveAmount(r) - r.paidAmount - (r.transferredAmount ?? 0);
+  // No khach chuyen AR (du lieu cu) khong tru vao no quay; chi phan kenh.
+  const transferredChannel = r.transferredChannelAmount ?? 0;
+  const balanceAfterShorten = info.newTotal + extrasDue + roomExclusiveAmount({ ...r, checkOut: info.actualCheckOut, totalAmount: info.newTotal, nightlyRates: info.trimmedNightlyRates }) - r.paidAmount - transferredChannel;
+  const balanceKeep = r.totalAmount + (extrasDueKeep ?? extrasDue) + roomExclusiveAmount(r) - r.paidAmount - transferredChannel;
+  // Don kenh thu ho: chi phat sinh tai quay chan tra phong, tien phong
+  // kenh chua ve khong chan. Tinh dung paymentBreakdown nhu guard cuoi.
+  const ownItems = folioItems ?? [];
+  const deskDueKeep = paymentBreakdown(r, r.totalAmount + folioExtrasTotal(ownItems) + folioServiceVatTotal(ownItems) + roomExclusiveAmountWithItems(r, ownItems), ownItems, transferredChannel, transferredChannel).deskCollectible;
   const money = (v: number) => formatMoney(v, currency);
   return (
     <div className="fixed inset-0 z-[80] flex items-center justify-center bg-transparent p-4" onClick={onCancel}>
@@ -80,12 +87,13 @@ export default function EarlyCheckoutDialog({ reservation: r, info, extrasDue, c
           <p>Tổng tiền phòng cũ <b>{money(r.totalAmount)}</b>{info.isChannel ? "" : <> → nếu rút ngắn <b>{money(info.newTotal)}</b></>} · đã thu <b>{money(r.paidAmount)}</b>.</p>
           {!info.isChannel && <p>{balanceAfterShorten > 0 ? <>Sau rút ngắn còn nợ <b>{money(balanceAfterShorten)}</b>.</> : balanceAfterShorten < 0 ? <>Sau rút ngắn cần hoàn/trả lại khoảng <b>{money(-balanceAfterShorten)}</b> (ghi hoàn tiền trong Folio).</> : "Sau rút ngắn không còn nợ."}</p>}
           {info.isChannel && <p className="rounded-lg bg-warning-soft px-3 py-2 text-warning">Đơn kênh: giữ nguyên ngày và tổng tiền trên OTA. PMS chỉ check-out và mở lại tồn {info.unusedNights} đêm; hoàn tiền/hoa hồng xử lí trên OTA.</p>}
-          {!info.isChannel && <p className="text-muted">Giữ nguyên tiền: Folio ghi {money(info.newTotal)} tiền {usedNightsLabel(info)} thực ở + {money(info.retainedTotal)} doanh thu phòng {info.unusedNights} đêm chưa ở [CASE24FIX-20261213].{balanceKeep > 0 ? ` Khách còn nợ ${money(balanceKeep)}.` : ""}</p>}
+          {(info.isChannel ? deskDueKeep : Math.min(balanceAfterShorten, balanceKeep)) > 0 && <p className="rounded-lg bg-danger-soft px-3 py-2 font-semibold text-danger">Khách còn nợ tại quầy {money(info.isChannel ? deskDueKeep : Math.min(balanceAfterShorten, balanceKeep))} — thu đủ tiền mới trả phòng được, không có ngoại lệ.{info.isChannel && r.paymentCollector === "channel_collect" ? " Tiền phòng kênh thu hộ không chặn trả phòng." : ""}</p>}
+          {!info.isChannel && <p className="text-muted">Giữ nguyên tiền: Folio ghi {money(info.newTotal)} tiền {usedNightsLabel(info)} thực ở + {money(info.retainedTotal)} doanh thu phòng {info.unusedNights} đêm chưa ở.{balanceKeep > 0 ? ` Khách còn nợ ${money(balanceKeep)}.` : ""}</p>}
         </div>
         <div className="mt-5 flex flex-wrap justify-end gap-2">
           <button onClick={onCancel} className="cb-btn-ghost px-4 py-2 text-sm">Huỷ</button>
-          {!info.isChannel && <button onClick={() => onChoose("keep")} className="cb-btn-ghost px-4 py-2 text-sm">Giữ nguyên tiền và trả phòng</button>}
-          <button onClick={() => onChoose(info.isChannel ? "keep" : "shorten")} className="cb-btn-primary px-4 py-2 text-sm">
+          {!info.isChannel && <button disabled={balanceKeep > 0} onClick={() => onChoose("keep")} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Giữ nguyên tiền và trả phòng</button>}
+          <button disabled={(info.isChannel ? deskDueKeep : balanceAfterShorten) > 0} onClick={() => onChoose(info.isChannel ? "keep" : "shorten")} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">
             {info.isChannel ? "Check-out và mở lại tồn" : "Rút ngắn kỳ ở và trả phòng"}
           </button>
         </div>

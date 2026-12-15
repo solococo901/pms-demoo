@@ -1,4 +1,6 @@
 "use client";
+// CASE38FIX3-20261215 — helper theo han muc ben tra; sentinel chi trong comment.
+// CASE38FIX2-20261215 — nhan thu tien dung ben thu (OTA: kenh thu ho).
 // CASE16FIX-20261213 — don vua tao khong tinh ton 2 lan.
 // CASE11FIX-20261213 — kiem tra SDT + ngay sinh 1926-nay.
 // FIX33 — components/NewReservationWizard.tsx (Tao don 5 buoc); tong ket tao don: chua thue + VAT = tong.
@@ -16,6 +18,8 @@ import {
   addonProductCode,
   CHANNELS,
   CHANNEL_FORMULA,
+  CHANNEL_SOURCE_CODE,
+  isOtaChannelCode,
   DEFAULT_TAXES,
   defaultProductAssignments,
   FALLBACK_PRIMARY_SOURCES,
@@ -237,7 +241,7 @@ export default function NewReservationWizard({
             setGuestTaxId(ext.guestTaxId ?? "");
             setAdults(ext.adults || 2);
             setChildren(ext.children || 0);
-            setNote(`Gia hạn từ đơn ${ext.sourceBookingId} — đêm thêm bán trực tiếp (nguồn Lễ tân), không sửa đơn gốc.${ext.moveFromRoom ? ` Khách chuyển từ phòng ${ext.moveFromRoom} sang phòng ${ext.roomNumber} ngày ${fmtDate(ext.checkIn)}.` : ""} [CASE28FIX-20261214]`);
+            setNote(`Gia hạn từ đơn ${ext.sourceBookingId} — đêm thêm bán trực tiếp (nguồn Lễ tân), không sửa đơn gốc.${ext.moveFromRoom ? ` Khách chuyển từ phòng ${ext.moveFromRoom} sang phòng ${ext.roomNumber} ngày ${fmtDate(ext.checkIn)}.` : ""}`);
             setSearched(true);
             const room = ext.roomNumber ? rooms.find((r) => r.number === ext.roomNumber) : undefined;
             const plan = ratePlans.find((p) => p.id === ext.planId && p.roomTypeId === ext.roomTypeId) ?? standardPlanFor("frontdesk", ext.roomTypeId); // CASE28FIX-20261214
@@ -303,9 +307,8 @@ export default function NewReservationWizard({
           .from("reservation_sources")
           .select("id, code, name, kind, is_group")
           .eq("hotel_id", hotelId)
-          .eq("kind", "primary")
-          .order("sort_order");
-        const rows = ((data ?? []) as Record<string, unknown>[]).filter((r) => r.is_group !== true);
+          .order("sort_order"); // CASE38FIX-20261215: nap ca nguon OTA ben thu ba
+        const rows = ((data ?? []) as Record<string, unknown>[]).filter((r) => r.is_group !== true && !String(r.name ?? "").startsWith("Hình thức thu tiền:")); // CASE38FIX-20261215
         if (rows.length > 0) {
           const list = rows.map((r) => ({ id: String(r.id), code: String(r.code ?? ""), name: String(r.name ?? "") }));
           setPrimarySources(list);
@@ -323,8 +326,16 @@ export default function NewReservationWizard({
 
   // Nguon chon trong o (mac dinh theo seed PROP4) + id cua no (null neu
   // bang nguon chua co du lieu — luc do snapshot dung ban chup mac dinh).
-  const sourceOptions = primarySources.length > 0 ? primarySources : FALLBACK_PRIMARY_SOURCES;
-  const bookSourceId = primarySources.find((x) => x.code === bookSourceCode)?.id ?? null;
+  const primaryOnly = primarySources.filter((x) => ["website", "walk-in", "phone", "email", "front-desk"].includes(x.code));
+  const sourceOptions = primaryOnly.length > 0 ? primaryOnly : FALLBACK_PRIMARY_SOURCES;
+  // CASE38FIX-20261215: OTA/Website khoa nguon theo kenh; chi Le tan moi
+  // chon duoc nguon truc tiep (di bo/dien thoai/email/le tan).
+  const lockedSourceCode = source === "frontdesk" ? null : (CHANNEL_SOURCE_CODE[source] ?? source);
+  const effectiveSourceCode = lockedSourceCode ?? bookSourceCode;
+  const effectiveSourceName = isOtaChannelCode(source)
+    ? `${getChannelName(source)} (OTA)`
+    : (primarySources.find((x) => x.code === effectiveSourceCode)?.name ?? sourceOptions.find((x) => x.code === effectiveSourceCode)?.name ?? getChannelName(source));
+  const bookSourceId = primarySources.find((x) => x.code === effectiveSourceCode)?.id ?? null;
   // Anh chup thue tien phong cho don moi: theo nguon da chon; bang thue
   // chua tai duoc (chua chay SQL) thi dung ban chup mac dinh VAT8.
   const bookingSnapshot = () =>
@@ -784,7 +795,7 @@ export default function NewReservationWizard({
             {addOnsAll > 0 && (<div className="flex justify-between"><span className="text-muted">Dịch vụ thêm (chưa thuế)</span><b className="text-ink">{money(addOnsAll)}</b></div>)}
             {addOnsAllVat > 0 && (<div className="flex justify-between"><span className="text-muted">VAT 10% (dịch vụ)</span><b className="text-ink">{money(addOnsAllVat)}</b></div>)}
             <div className="flex justify-between border-t border-line pt-1.5"><span className="text-muted">Tổng tiền</span><b className="text-ink">{money(grandTotal)}</b></div>
-            <div className="flex justify-between"><span className="text-muted">Đã thu</span><b className="text-ink">{formatMoney(0, currency)} — thu tại quầy</b></div>
+            <div className="flex justify-between"><span className="text-muted">Đã thu</span><b className="text-ink">{formatMoney(0, currency)} — {isOtaChannelCode(source) ? `${getChannelName(source)} thu hộ tiền phòng; quầy chỉ thu dịch vụ phát sinh` : "thu tại quầy"}</b></div>
           </div>
           <div className="mt-5 flex flex-wrap justify-center gap-2">
             <Link href={`/${hotelId}/reservations`} className="cb-btn-ghost px-4 py-2.5 text-sm">
@@ -849,8 +860,7 @@ export default function NewReservationWizard({
                 setSource(v);
                 // Doi kenh truc tiep thi nguon theo: website -> Website,
                 // frontdesk -> Le tan (kenh OTA giu nguyen nguon dang chon).
-                if (v === "website" && sourceOptions.some((o) => o.code === "website")) setBookSourceCode("website");
-                if (v === "frontdesk" && sourceOptions.some((o) => o.code === "front-desk")) setBookSourceCode("front-desk");
+                setBookSourceCode(CHANNEL_SOURCE_CODE[v] ?? "front-desk"); // CASE38FIX-20261215
                 setSearched(false);
                 clearCartForNewSearch();
               }}
@@ -866,16 +876,21 @@ export default function NewReservationWizard({
           <label className="text-sm text-ink">
             Nguồn đặt phòng
             <select
-              value={bookSourceCode}
+              value={effectiveSourceCode}
+              disabled={lockedSourceCode !== null}
               onChange={(e) => setBookSourceCode(e.target.value)}
-              className={`${inputCls} mt-1 block w-44`}
+              className={`${inputCls} mt-1 block w-44 disabled:opacity-70`}
+              title={lockedSourceCode !== null ? "Nguồn tự theo kênh đã chọn" : undefined}
             >
-              {sourceOptions.map((o) => (
-                <option key={o.code} value={o.code}>
-                  {o.name}
-                </option>
-              ))}
+              {lockedSourceCode !== null
+                ? <option value={effectiveSourceCode}>{effectiveSourceName}</option>
+                : sourceOptions.map((o) => (
+                    <option key={o.code} value={o.code}>
+                      {o.name}
+                    </option>
+                  ))}
             </select>
+            {lockedSourceCode !== null && <span className="mt-1 block text-xs text-muted">Nguồn tự theo kênh — không chọn lệch được.</span>}
           </label>
           <div className="text-sm text-ink">
             Loại đặt
@@ -957,7 +972,7 @@ export default function NewReservationWizard({
             <IconSearch className="h-4 w-4" /> SEARCH
           </button>
           <span className="pb-2 text-xs text-muted">
-            Nguồn đơn quyết định giá theo kênh và bên thu tiền: kênh OTA do kênh thu hộ, Lễ tân / Website do khách sạn tự thu.
+            Kênh quyết định giá, nguồn đặt phòng và bên thu tiền: OTA do kênh thu hộ tiền phòng (quầy chỉ thu dịch vụ phát sinh), Lễ tân / Website do khách sạn tự thu.
           </span>
         </div>
       )}
@@ -1177,7 +1192,7 @@ export default function NewReservationWizard({
             <div className="cb-card space-y-4 p-5 text-sm">
               <h2 className="text-base font-bold text-ink">Details — xác nhận thông tin từng phòng</h2>
               <p className="text-muted">
-                {cart.length} phòng · {fmtDate(checkIn)} → {fmtDate(checkOut)} · {nights} đêm · nguồn {getChannelName(source)}{extendSource ? ` · Gia hạn từ đơn ${extendSource.sourceBookingId}, đơn gốc giữ nguyên${extendSource.moveFromRoom ? `, khách chuyển phòng ${extendSource.moveFromRoom} → ${extendSource.roomNumber}` : ""} [CASE28FIX-20261214]` : ""}
+                {cart.length} phòng · {fmtDate(checkIn)} → {fmtDate(checkOut)} · {nights} đêm · nguồn {getChannelName(source)}{extendSource ? ` · Gia hạn từ đơn ${extendSource.sourceBookingId}, đơn gốc giữ nguyên${extendSource.moveFromRoom ? `, khách chuyển phòng ${extendSource.moveFromRoom} → ${extendSource.roomNumber}` : ""}` : ""}
               </p>
               {cart.map((item) => {
                 const t = roomTypes.find((x) => x.id === item.roomTypeId);
@@ -1408,7 +1423,7 @@ export default function NewReservationWizard({
                 <div className="flex justify-between"><span>Dịch vụ thêm (áp dụng cho mỗi phòng)</span><span className="font-medium">{money(addOnsAll)}</span></div>
                 {addOnsAllVat > 0 && (<div className="flex justify-between"><span>VAT 10% (dịch vụ)</span><span className="font-medium">{money(addOnsAllVat)}</span></div>)}
                 <div className="flex justify-between border-t border-line pt-2 font-bold"><span>Tổng cộng</span><span>{money(grandTotal)}</span></div>
-                <div className="text-xs text-muted">Chưa thu tiền — thu tại quầy hoặc ở bước Payment (sẽ chèn sau).</div>
+                <div className="text-xs text-muted">{isOtaChannelCode(source) ? `Chưa ghi nhận tiền kênh — ${getChannelName(source)} thu hộ tiền phòng; quầy chỉ thu dịch vụ phát sinh.` : "Chưa thu tiền — thu tại quầy hoặc ở bước Payment (sẽ chèn sau)."}</div>
               </div>
               <div className="flex gap-2">
                 <button onClick={() => goTo(3)} className="cb-btn-ghost px-4 py-2.5 text-sm">← Quay lại</button>

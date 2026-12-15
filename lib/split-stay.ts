@@ -1,3 +1,5 @@
+// CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
+// CASE37FIX-20261215 — tien phong cho ghi khong khoa gia tach ky.
 // CASE24FIX-20261213 — so du doan gom thue cong them tren doanh thu phong.
 // CASE35FIX5-20261215 — Cloudbeds OTA: don kenh khong doi loai/tach trong PMS.
 // CASE35FIX4-20261215 — Base/OTA only: doan sau theo goi cung kenh/loai; dang o khoa goi.
@@ -16,6 +18,7 @@ import {
   folioServiceVatTotal,
   liveFolioItems,
   netPaidBySource,
+  paymentBreakdown,
   nightsBetween,
   priceBreakdown,
   roomExclusiveAmountWithItems,
@@ -95,7 +98,7 @@ function bookedNightlyRoomPrices(opts: {
   const current = priceBreakdown(plan, opts.allPlans, booking.checkIn, booking.checkOut, booking.adults ?? booking.guests, booking.children ?? 0, opts.overrides, opts.baseRatePeriods, opts.currency);
   const posted = new Map<string, number>();
   for (const f of liveFolioItems(opts.folioItems ?? []))
-    if (f.reservationId === booking.id && f.kind === "room" && !f.method)
+    if (f.reservationId === booking.id && f.kind === "room" && f.postedAt && !f.method) // CASE37FIX-20261215
       posted.set(f.date, (posted.get(f.date) ?? 0) + f.amount);
   const known = new Map<string, number>();
   for (const d of dates) {
@@ -257,7 +260,7 @@ export function validateSplit(input: SplitInput): RuleResult & { pricing?: Split
   if (isTrueChannelBooking(booking)) {
     const typeErr = channelRoomTypeChangeError(booking, input.newRoomTypeId);
     if (!typeErr.ok) return typeErr;
-    return fail(`Đơn kênh không tách kỳ trong PMS được. Hãy sửa kỳ ở/loại phòng trên extranet OTA hoặc để khách sửa trên cổng khách của kênh, rồi kéo revision về PMS; giá lấy theo revision của kênh. Trong PMS chỉ gán/đổi phòng vật lý cùng loại phòng. [CASE35FIX5-20261215]`);
+    return fail(`Đơn kênh không tách kỳ trong PMS được. Hãy sửa kỳ ở/loại phòng trên extranet OTA hoặc để khách sửa trên cổng khách của kênh, rồi kéo revision về PMS; giá lấy theo revision của kênh. Trong PMS chỉ gán/đổi phòng vật lý cùng loại phòng.`);
   }
   if (booking.roomNumbers.length > 1)
     return fail("Đơn nhiều phòng chưa tách kỳ được — mỗi phòng cần là 1 đơn riêng rồi tách từng đơn.");
@@ -294,9 +297,9 @@ export function validateSplit(input: SplitInput): RuleResult & { pricing?: Split
   // phong, tinh rieng khoang ngay doan sau. Dang o: khoa goi, tach
   // chi de doi loai phong; giam/phat sinh dung Folio.
   if (input.newPlan.channelCode !== input.plan.channelCode || input.newPlan.roomTypeId !== input.newRoomTypeId)
-    return fail("Gói đoạn 2 không áp dụng cho kênh/loại phòng đã chọn — chọn lại gói đoạn 2. [CASE35FIX5-20261215]");
+    return fail("Gói đoạn 2 không áp dụng cho kênh/loại phòng đã chọn — chọn lại gói đoạn 2.");
   if (booking.status === "in_house" && input.newRoomTypeId === booking.roomTypeId)
-    return fail("Gói giá đã khoá sau khi nhận phòng — tách kỳ chỉ để đổi phòng/loại phòng, không đổi gói giá. Giảm giá dùng Điều chỉnh (Adjustment), phát sinh dùng Thêm sản phẩm/dịch vụ và Thu tiền (Add Payment) trong Folio. [CASE35FIX5-20261215]");
+    return fail("Gói giá đã khoá sau khi nhận phòng — tách kỳ chỉ để đổi phòng/loại phòng, không đổi gói giá. Giảm giá dùng Điều chỉnh (Adjustment), phát sinh dùng Thêm sản phẩm/dịch vụ và Thu tiền (Add Payment) trong Folio.");
   if (minLeft < 1)
     return fail(`Loại phòng ${newType.name} đã hết đêm ${worstDate ? fmtDateShort(worstDate) : ""} — không tách sang loại này được.`);
   const arrErr = arrivalError(input.restrictions, input.newPlan.id, splitDate);
@@ -630,10 +633,17 @@ export function splitCheckOutBlock(booking: Reservation, all: Reservation[], fol
   if (segs.length <= 1) return null;
   if (nextSegment(booking, all))
     return "Khách còn đoạn ở tiếp theo (tách kỳ) — vào trang chi tiết đơn để Chuyển phòng, không trả phòng ở đây.";
-  const combined = combinedBalanceDue(segs, folioItems);
-  const own = segmentBalanceDue(booking, folioItems);
+  // Chi no khach tai quay ca ky moi day sang chi tiet thu tien; tien
+  // phong kenh thu ho khong chan, no khach chuyen AR cu khong tru.
+  const deskDueOf = (seg: Reservation) => {
+    const items = folioItems.filter((f) => f.reservationId === seg.id);
+    const totalDue = seg.totalAmount + folioExtrasTotal(items) + folioServiceVatTotal(items) + roomExclusiveAmountWithItems(seg, items);
+    return paymentBreakdown(seg, totalDue, items, seg.transferredChannelAmount ?? 0, seg.transferredChannelAmount ?? 0).deskCollectible;
+  };
+  const combined = segs.reduce((sum, seg) => sum + deskDueOf(seg), 0);
+  const own = deskDueOf(booking);
   if (combined > 0 && combined > own)
-    return `Kỳ ở tách đoạn còn nợ ${fmtMoney(combined)} (gồm đoạn khác) — vào trang chi tiết đơn để thu tiền và trả phòng.`;
+    return `Kỳ ở tách đoạn khách còn nợ tại quầy ${fmtMoney(combined)} (gồm đoạn khác) — vào trang chi tiết đơn để thu đủ tiền rồi trả phòng, không có ngoại lệ.`;
   return null;
 }
 

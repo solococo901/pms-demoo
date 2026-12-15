@@ -1,4 +1,5 @@
 "use client";
+// CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
 // AUDIT8 — app/[hotelId]/audit/page.tsx (Nhat ky thao tac)
 // Them nhan "Kéo đơn từ kênh" cho action booking_pulled (keo don Channex ve).
 // Xem toan bo nhat ky thao tac cua khach san, loc theo nguoi lam / loai viec / ngay.
@@ -41,7 +42,9 @@ const ACTION_LABELS: Record<string, string> = {
   folio_date_edited: "Sửa ngày dịch vụ",
   ar_transferred: "Chuyển phải thu",
   ar_payment: "Kênh trả nợ",
-  ar_voided: "Hủy khoản nợ",
+  ar_voided: "Xoá khoản nợ",
+  guest_walked_out_unpaid: "Khách bỏ đi còn nợ", // CASE40FIX2-20261215
+  ar_compensation_decision: "Quyết định bồi thường nợ khách",
   night_audit_run: "Kiểm đêm",
 };
 

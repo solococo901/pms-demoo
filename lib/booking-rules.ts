@@ -1,3 +1,7 @@
+// CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
+// CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
+// CASE38FIX2-20261215 — cap tien kenh/quay khong vuot so con no.
+// CASE37FIX-20261215 — dong tien phong cho ghi khong tinh nhu da chot thue.
 // CASE28FIX-20261214 — gia han phong khac cung loai + don kenh tach don truc tiep.
 // CASE27FIX2-20261214 — don dang o keo doi phong cung ngay khong bi chan ngay den qua khu.
 // CASE20FIX2-20261213 — gia han trung phong vat ly: kiem tra truc tiep DB truoc khi ghi.
@@ -358,7 +362,7 @@ export function roomFits(
   // CASE18FIX-20261213: phong Ngung ban (Buong phong) khong gan/keo/
   // doi duoc — chan o luat dung chung cho moi cua vao.
   if (room.housekeepingStatus === "out_of_order")
-    return fail(`Phòng ${room.number} đang Ngừng bán — mở bán lại ở trang Buồng phòng hoặc chọn phòng khác. [CASE18FIX-20261213]`);
+    return fail(`Phòng ${room.number} đang Ngừng bán — mở bán lại ở trang Buồng phòng hoặc chọn phòng khác.`);
   const dates = stayDates(checkIn, checkOut);
   for (const d of dates) {
     const blk = roomBlockOn(data.blocks, room.number, d, "out_of_order");
@@ -487,7 +491,7 @@ export function isTrueChannelBooking(booking: Reservation): boolean {
 export function channelRoomTypeChangeError(booking: Reservation, newRoomTypeId: string): RuleResult {
   if (!isTrueChannelBooking(booking) || newRoomTypeId === booking.roomTypeId) return pass();
   const label = getChannelName(booking.channelCode);
-  return fail(`Đơn kênh ${label} không đổi loại phòng trong PMS được. Hãy sửa loại phòng trên extranet ${label} hoặc để khách sửa trên cổng khách của ${label}, rồi kéo revision về PMS; giá lấy theo revision của kênh. Trong PMS chỉ gán/đổi phòng vật lý cùng loại phòng. [CASE35FIX5-20261215]`);
+  return fail(`Đơn kênh ${label} không đổi loại phòng trong PMS được. Hãy sửa loại phòng trên extranet ${label} hoặc để khách sửa trên cổng khách của ${label}, rồi kéo revision về PMS; giá lấy theo revision của kênh. Trong PMS chỉ gán/đổi phòng vật lý cùng loại phòng.`);
 }
 export function channelSameNights(booking: Reservation, newCheckIn: string, newCheckOut: string): boolean {
   return isTrueChannelBooking(booking) && nightsBetween(booking.checkIn, booking.checkOut) === nightsBetween(newCheckIn, newCheckOut) && nightsBetween(newCheckIn, newCheckOut) > 0;
@@ -730,14 +734,14 @@ export function validateEdit(
     const warnings = [...checked.warnings];
     for (const n of input.booking.roomNumbers) {
       const room = dataWithoutSelf.rooms.find((rm) => rm.number === n);
-      if (!room) return { ...fail(`Không tìm thấy phòng ${n} đã gán cho đơn — tải lại trang rồi sửa. [CASE20FIX-20261213]`), breakdown: checked.breakdown };
+      if (!room) return { ...fail(`Không tìm thấy phòng ${n} đã gán cho đơn — tải lại trang rồi sửa.`), breakdown: checked.breakdown };
       const fits = roomFits(dataWithoutSelf, room, input.roomTypeId, input.checkIn, input.checkOut, input.booking.id);
-      if (!fits.ok) return { ...fail(`${fits.error ?? `Phòng ${n} không dùng được các đêm mới.`} [CASE20FIX-20261213]`), breakdown: checked.breakdown };
+      if (!fits.ok) return { ...fail(`${fits.error ?? `Phòng ${n} không dùng được các đêm mới.`}`), breakdown: checked.breakdown };
       warnings.push(...fits.warnings);
       if (isLongStay && input.checkIn !== input.booking.checkIn) {
         const bufferDay = longStayBufferDay(input.checkIn);
         const buffer = roomFits(dataWithoutSelf, room, input.roomTypeId, bufferDay, input.checkIn, input.booking.id);
-        if (!buffer.ok) return { ...fail(`Đơn dài hạn cần phòng ${n} trống 1 ngày trước khi nhận (${fmtDateShort(bufferDay)}) — ${buffer.error ?? ""} [CASE20FIX-20261213]`), breakdown: checked.breakdown };
+        if (!buffer.ok) return { ...fail(`Đơn dài hạn cần phòng ${n} trống 1 ngày trước khi nhận (${fmtDateShort(bufferDay)}) — ${buffer.error ?? ""}`), breakdown: checked.breakdown };
       }
     }
     return { ...checked, warnings: [...new Set(warnings)] };
@@ -809,16 +813,16 @@ export async function assignedRoomConflictError(
     const roomNumber = String(rawRoom).trim();
     const { data: links, error: linkErr } = await supabase
       .from("reservation_rooms").select("reservation_id, room_number").eq("room_number", roomNumber);
-    if (linkErr) return `Không kiểm tra được phòng ${roomNumber} trên dữ liệu mới nhất (${linkErr.message}) — chưa gia hạn để tránh trùng phòng. [CASE20FIX2-20261213]`;
+    if (linkErr) return `Không kiểm tra được phòng ${roomNumber} trên dữ liệu mới nhất (${linkErr.message}) — chưa gia hạn để tránh trùng phòng.`;
     const ids = [...new Set((links ?? []).map((x: any) => String(x.reservation_id)).filter((id: string) => id !== bookingId))];
     if (ids.length === 0) continue;
     const { data: others, error: resErr } = await supabase
       .from("reservations").select("id, guest_name, check_in, check_out, status")
       .eq("hotel_id", hotelId).in("id", ids)
       .lt("check_in", toDate).gt("check_out", fromDate);
-    if (resErr) return `Không kiểm tra được đơn đang giữ phòng ${roomNumber} (${resErr.message}) — chưa gia hạn để tránh trùng phòng. [CASE20FIX2-20261213]`;
+    if (resErr) return `Không kiểm tra được đơn đang giữ phòng ${roomNumber} (${resErr.message}) — chưa gia hạn để tránh trùng phòng.`;
     const hit = (others ?? []).find((o: any) => !["cancelled", "no_show", "checked_out"].includes(String(o.status).toLowerCase()));
-    if (hit) return `Phòng ${roomNumber} đã có khách ${hit.guest_name} (${fmtDateShort(String(hit.check_in).slice(0,10))} → ${fmtDateShort(String(hit.check_out).slice(0,10))}) — không gia hạn vào các đêm thêm được. [CASE20FIX2-20261213]`;
+    if (hit) return `Phòng ${roomNumber} đã có khách ${hit.guest_name} (${fmtDateShort(String(hit.check_in).slice(0,10))} → ${fmtDateShort(String(hit.check_out).slice(0,10))}) — không gia hạn vào các đêm thêm được.`;
   }
   return null;
 }
@@ -858,7 +862,7 @@ export function validateExtend(
     return fail("Ngày đi mới phải sau ngày đi hiện tại.");
   // CASE20FIX-20261213: goi gia phai dung loai phong cua don.
   if (plan.roomTypeId !== booking.roomTypeId)
-    return fail("Gói giá không thuộc loại phòng của đơn — không gia hạn được. [CASE20FIX-20261213]");
+    return fail("Gói giá không thuộc loại phòng của đơn — không gia hạn được.");
   const breakdown = priceBreakdown(
     plan,
     allPlans,
@@ -881,7 +885,7 @@ export function validateExtend(
   const depErr = departureError(restrictions, plan.id, newCheckOut);
   if (depErr) return fail(depErr);
   if (breakdown.grandTotal <= 0)
-    return fail("Tiền các đêm thêm đang là 0₫ — kiểm tra lại giá ở Lịch giá rồi gia hạn. [CASE20FIX-20261213]");
+    return fail("Tiền các đêm thêm đang là 0₫ — kiểm tra lại giá ở Lịch giá rồi gia hạn.");
   // CASE20FIX-20261213: dem them phai qua CA 2 lop — ton loai phong
   // (gom dong ban theo kenh, don chua gan, giu phong, phong hong/ngung
   // ban) VA tung phong vat ly da gan (trung don khac/chan phong/hold).
@@ -892,7 +896,7 @@ export function validateExtend(
   const { minLeft, worstDate } = roomsLeftRange(data, booking.roomTypeId, booking.checkOut, newCheckOut, effectiveChannel);
   if (minLeft < needed)
     return fail(
-      `Loại phòng này đã hết đêm ${worstDate ? fmtDateShort(worstDate) : ""} — không gia hạn được. [CASE20FIX-20261213]`,
+      `Loại phòng này đã hết đêm ${worstDate ? fmtDateShort(worstDate) : ""} — không gia hạn được.`,
     );
   const warnings: string[] = [];
   // CASE20FIX2-20261213: quet trung phong truc tiep, chuan hoa so phong/ngay/trang thai.
@@ -902,16 +906,16 @@ export function validateExtend(
       !["cancelled", "no_show", "checked_out"].includes(String(o.status).toLowerCase()) &&
       o.roomNumbers.some((x) => String(x).trim() === n) &&
       String(o.checkIn).slice(0, 10) < newCheckOut && booking.checkOut < String(o.checkOut).slice(0, 10));
-    if (hit) return { ...fail(`Phòng ${n} đã có khách ${hit.guestName} (${fmtDateShort(String(hit.checkIn).slice(0,10))} → ${fmtDateShort(String(hit.checkOut).slice(0,10))}) — không gia hạn vào các đêm thêm được. [CASE20FIX2-20261213]`), blockers: [hit], alternateRooms: extendAlternateRooms(data, booking, newCheckOut) };
+    if (hit) return { ...fail(`Phòng ${n} đã có khách ${hit.guestName} (${fmtDateShort(String(hit.checkIn).slice(0,10))} → ${fmtDateShort(String(hit.checkOut).slice(0,10))}) — không gia hạn vào các đêm thêm được.`), blockers: [hit], alternateRooms: extendAlternateRooms(data, booking, newCheckOut) };
   }
   for (const n of targetRooms) {
     const room = data.rooms.find((rm) => String(rm.number).trim() === String(n).trim());
     if (!room)
-      return { ...fail(`Không tìm thấy phòng ${n} đã gán cho đơn — tải lại trang rồi gia hạn. [CASE20FIX-20261213]`), blockers: [] };
+      return { ...fail(`Không tìm thấy phòng ${n} đã gán cho đơn — tải lại trang rồi gia hạn.`), blockers: [] };
     const fits = roomFits(data, room, booking.roomTypeId, booking.checkOut, newCheckOut, booking.id);
     if (!fits.ok)
       return {
-        ...fail(`${fits.error ?? `Phòng ${n} không dùng được các đêm thêm.`} [CASE20FIX-20261213]`),
+        ...fail(`${fits.error ?? `Phòng ${n} không dùng được các đêm thêm.`}`),
         blockers: blockingReservations(data, n, booking.checkOut, newCheckOut, booking.id), alternateRooms: extendAlternateRooms(data, booking, newCheckOut),
       };
     warnings.push(...fits.warnings);
@@ -938,7 +942,7 @@ export function canCheckIn(
   const pad = (v: number) => String(v).padStart(2, "0");
   const today = opts?.today ?? `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
   if (booking.checkIn > today)
-    return fail(`Chưa tới ngày nhận phòng (${fmtDateShort(booking.checkIn)}) — không nhận phòng hôm nay được. Nếu khách đến sớm và ở thêm đêm nay, sửa ngày đến về hôm nay/thêm đêm và tính tiền trước, rồi nhận phòng. [CASE13FIX-20261213]`);
+    return fail(`Chưa tới ngày nhận phòng (${fmtDateShort(booking.checkIn)}) — không nhận phòng hôm nay được. Nếu khách đến sớm và ở thêm đêm nay, sửa ngày đến về hôm nay/thêm đêm và tính tiền trước, rồi nhận phòng.`);
   const nb = splitNeighborsOf(booking, opts?.all ?? data.reservations);
   if (booking.splitStayId && nb.prev && nb.prev.status !== "checked_out" && !opts?.viaSplitMove)
     return fail("Đoạn này không phải đoạn đầu của kỳ tách — khách chỉ nhận phòng đoạn này qua nút Chuyển phòng ở trang chi tiết đơn, không nhận riêng ở đây.");
@@ -978,24 +982,25 @@ export function canCheckIn(
   return pass(warnings);
 }
 
-/** Tra phong: chi don dang o. Con no: chan — thu tien truoc khi tra phong. Rieng don kenh thu ho: tien do kenh no khach san, khach khong no gi o quay nen khong chan. */
+/** Tra phong: chi don dang o. CASE39FIX3: khach con no tai quay thi chan
+    tuyet doi, khong ngoai le chuyen phai thu. Rieng tien phong kenh thu ho
+    la khoan kenh no khach san, khong phai no khach nen khong chan; phat
+    sinh khach dung them tai quay van chan nhu thuong. */
 export function canCheckOut(booking: Reservation, balance?: number, channelDue?: number, all?: Reservation[]): RuleResult {
   if (booking.status !== "in_house") return fail("Chỉ trả phòng được đơn đang ở.");
   if (all && splitNeighborsOf(booking, all).next)
     return fail("Khách còn đoạn ở tiếp theo (tách kỳ) — vào trang chi tiết đơn để Chuyển phòng, không trả phòng ở đây.");
-  const due = balance ?? (booking.totalAmount - booking.paidAmount - (booking.transferredAmount ?? 0));
+  // Chi phan da chuyen phai thu cua KENH moi tru; no khach da chuyen AR
+  // (du lieu cu) khong mo duoc cua tra phong.
+  const due = balance ?? (booking.totalAmount - booking.paidAmount - (booking.transferredChannelAmount ?? 0));
   if (due <= 0) return pass();
   if (booking.paymentCollector !== "channel_collect")
-    return fail(`Khách còn nợ ${due.toLocaleString("vi-VN")}₫ — thu tiền trước khi trả phòng.`);
-  // Don kenh thu ho: tach ro no kenh (tien phong) / no khach (dich vu them) de bao dung viec can lam.
+    return fail(`Khách còn nợ tại quầy ${due.toLocaleString("vi-VN")}₫ — thu đủ tiền mới trả phòng được, không có ngoại lệ.`);
   const chDue = Math.max(0, channelDue ?? due);
   const guestDue = Math.max(0, due - chDue);
-  const vnd = (n: number) => `${n.toLocaleString("vi-VN")}₫`;
-  if (chDue > 0 && guestDue > 0)
-    return fail(`Kênh còn nợ ${vnd(chDue)} tiền phòng, khách còn nợ ${vnd(guestDue)} tiền dịch vụ — ghi tiền kênh trả / chuyển sang phải thu và thu tiền dịch vụ trước khi trả phòng.`);
   if (guestDue > 0)
-    return fail(`Khách còn nợ ${vnd(guestDue)} tiền dịch vụ — thu tiền trước khi trả phòng.`);
-  return fail(`Kênh còn nợ ${vnd(chDue)} — ghi tiền kênh trả hoặc chuyển sang phải thu trước khi trả phòng.`);
+    return fail(`Khách còn nợ ${guestDue.toLocaleString("vi-VN")}₫ tiền dịch vụ/phát sinh tại quầy — thu đủ tiền mới trả phòng được, không có ngoại lệ. Tiền phòng kênh thu hộ không chặn trả phòng.`);
+  return pass();
 }
 
 // So hoa don tu tang theo khach san: HD-0001, HD-0002... (INVOICE1)
@@ -1188,7 +1193,7 @@ export function computeTaxLines(opts: {
   const excRate = roomExclusiveVatRateOf(opts.booking);
   const storedRoom = new Map<string, FolioItem>();
   for (const f of liveFolioItems(opts.items))
-    if (f.kind === "room" && !storedRoom.has(f.date)) storedRoom.set(f.date, f);
+    if (f.kind === "room" && f.postedAt && !storedRoom.has(f.date)) storedRoom.set(f.date, f); // CASE37FIX-20261215
   let vatInclusive = 0;
   let roomExclusive = 0;
   let roomTotal = 0;
@@ -1240,7 +1245,7 @@ export function computeInvoiceVat(opts: {
   const incRate = roomVatRateOf(opts.booking);
   const storedRoom = new Map<string, FolioItem>();
   for (const f of liveFolioItems(opts.selectedItems))
-    if (f.kind === "room" && !storedRoom.has(f.date)) storedRoom.set(f.date, f);
+    if (f.kind === "room" && f.postedAt && !storedRoom.has(f.date)) storedRoom.set(f.date, f); // CASE37FIX-20261215
   let vat8 = 0;
   for (const n of opts.selectedRoomNights) {
     if (n.price == null) continue;
@@ -1372,15 +1377,150 @@ export function roomExclusiveAmount(booking: Reservation): number {
  */
 export function counterPaidAmount(items: FolioItem[]): number {
   const live = liveFolioItems(items);
-  const paid = live.filter((f) => f.kind === "payment" && !f.label.startsWith("Kênh trả tiền")).reduce((a, f) => a + f.amount, 0);
-  const refunded = live.filter((f) => f.kind === "refund" && !f.label.startsWith("Kênh trả tiền")).reduce((a, f) => a + f.amount, 0);
+  const paid = live.filter((f) => f.kind === "payment" && f.method !== "direct_bill" && !f.label.startsWith("Kênh trả tiền")).reduce((a, f) => a + f.amount, 0); // CASE40FIX2-20261215
+  const refunded = live.filter((f) => f.kind === "refund" && f.method !== "direct_bill" && !f.label.startsWith("Kênh trả tiền")).reduce((a, f) => a + f.amount, 0);
   return Math.max(0, paid + refunded);
 }
 
+export type PaymentBreakdown = {
+  channelPaid: number; counterPaid: number; unattributedPaid: number;
+  channelRoomDue: number; deskDue: number;
+  channelCollectible: number; deskCollectible: number;
+};
+/** CASE38FIX-20261215: tach tien kenh/tien quay; quay chi thu phat sinh,
+    khong thu lai tien phong kenh da thu ho. */
+export function paymentBreakdown(booking: Reservation, totalDue: number, items: FolioItem[], transferred = 0, transferredChannel = transferred): PaymentBreakdown {
+  // CASE40FIX2-20261215: "Cong no" khong phai tien da thu, ke ca dong cu.
+  const directBillNet = liveFolioItems(items).filter((f) => f.method === "direct_bill" && (f.kind === "payment" || f.kind === "refund")).reduce((a, f) => a + f.amount, 0);
+  const effectivePaid = Math.max(0, booking.paidAmount - Math.max(0, directBillNet));
+  const source = netPaidBySource(items, effectivePaid);
+  const channelPaid = source.channel + source.unattributed;
+  const balance = Math.max(0, totalDue - effectivePaid - transferred);
+  if (booking.paymentCollector !== "channel_collect" || isCancelledOrNoShow(booking)) {
+    const deskDue = Math.max(0, totalDue - source.counter - transferred);
+    return { channelPaid, counterPaid: source.counter, unattributedPaid: source.unattributed, channelRoomDue: 0, deskDue, channelCollectible: 0, deskCollectible: Math.min(balance, deskDue) };
+  }
+  const channelRoomGross = Math.min(Math.max(0, totalDue), Math.max(0, booking.totalAmount + folioRoomRevenueTotal(items))); // CASE38FIX2-20261215
+  const deskCharges = Math.max(0, totalDue - channelRoomGross);
+  const rawChannelDue = Math.max(0, channelRoomGross - channelPaid - Math.max(0, transferredChannel));
+  const rawDeskDue = Math.max(0, deskCharges - source.counter - Math.max(0, transferred - transferredChannel));
+  // Cap tong 2 phan dung so con no: du lieu cu lech nguon tien khong duoc
+  // lam tong thu duoc vuot balance (chia ti le neu ca hai cung vuot).
+  const rawDue = rawChannelDue + rawDeskDue;
+  const channelRoomDue = rawDue > balance && rawDue > 0 ? Math.round((balance * rawChannelDue) / rawDue) : rawChannelDue;
+  const deskDue = rawDue > balance ? Math.max(0, balance - channelRoomDue) : rawDeskDue;
+  return {
+    channelPaid, counterPaid: source.counter, unattributedPaid: source.unattributed,
+    channelRoomDue, deskDue,
+    channelCollectible: Math.min(balance, channelRoomDue),
+    deskCollectible: Math.min(balance - Math.min(balance, channelRoomDue), deskDue),
+  };
+}
+
+export type FreshCheckoutGuard = RuleResult & { deskDue: number; channelDue: number; balance: number };
+/** CASE39FIX3-20261215: doc lai don/Folio/AR ngay truoc khi tra phong.
+    Du lieu tren man hinh co the cu (tab khac vua them dich vu/thu tien).
+    Chi no khach tai quay chan (tuyet doi, ke ca no khach da chuyen AR
+    tu du lieu cu); tien phong kenh thu ho chua ve khong chan. */
+export async function validateFreshCheckout(
+  hotelId: string,
+  reservationId: string,
+  opts?: { shorten?: { actualCheckOut: string; newTotal: number; trimmedNightlyRates: Record<string, number> }; walkOut?: boolean },
+): Promise<FreshCheckoutGuard> {
+  const blocked = (error: string, deskDue = 0, channelDue = 0): FreshCheckoutGuard =>
+    ({ ok: false, error, warnings: [], deskDue, channelDue, balance: deskDue + channelDue });
+  const { data: row, error: rowErr } = await supabase.from("reservations").select("*")
+    .eq("id", reservationId).eq("hotel_id", hotelId).maybeSingle();
+  if (rowErr) return blocked("Chưa kiểm tra được số nợ mới nhất — chưa trả phòng. " + rowErr.message);
+  if (!row) return blocked("Không tìm thấy đơn mới nhất — tải lại trang rồi thử lại.");
+  if (row.status !== "in_house") return blocked("Đơn không còn ở trạng thái đang ở — tải lại trang rồi kiểm tra.");
+  if (opts?.shorten && (opts.shorten.actualCheckOut >= String(row.check_out).slice(0, 10)))
+    return blocked("Ngày trả phòng đã thay đổi — tải lại trang rồi trả phòng lại để tính đúng tiền.");
+
+  let rows: Record<string, any>[] = [row];
+  if (row.split_stay_id) {
+    const { data, error } = await supabase.from("reservations").select("*")
+      .eq("hotel_id", hotelId).eq("split_stay_id", row.split_stay_id)
+      .order("split_index", { ascending: true });
+    if (error) return blocked("Chưa kiểm tra được các đoạn tách kỳ — chưa trả phòng. " + error.message);
+    rows = (data ?? []).filter((r: any) => !["cancelled", "no_show"].includes(r.status));
+    const idx = rows.findIndex((r) => r.id === reservationId);
+    if (idx < 0) return blocked("Không tìm thấy đoạn đang ở trong kỳ tách — tải lại trang.");
+    if (idx < rows.length - 1)
+      return blocked("Khách còn đoạn ở tiếp theo (tách kỳ) — dùng nút Chuyển phòng ở chi tiết đơn, không trả phòng ở đây.");
+  }
+  const ids = rows.map((r) => String(r.id));
+  const [folioRes, arRes] = await Promise.all([
+    fetchAllPages((from, to) => supabase.from("folio_items").select("*").in("reservation_id", ids)
+      .order("id", { ascending: true }).range(from, to)),
+    fetchAllPages((from, to) => supabase.from("ar_entries").select("reservation_id, amount, debtor_type")
+      .eq("hotel_id", hotelId).in("reservation_id", ids).order("id", { ascending: true }).range(from, to)),
+  ]);
+  if (folioRes.error) return blocked("Chưa kiểm tra được Folio mới nhất — chưa trả phòng. " + ((folioRes.error as { message?: string }).message ?? ""));
+  if (arRes.error) return blocked("Chưa kiểm tra được sổ phải thu mới nhất — chưa trả phòng. " + ((arRes.error as { message?: string }).message ?? ""));
+
+  const items: FolioItem[] = folioRes.data.map((f: any) => ({
+    id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label,
+    amount: Number(f.amount), method: f.method ?? undefined, voided: f.voided ?? undefined,
+    kind: f.kind ?? undefined, note: f.note ?? undefined, quantity: f.quantity ?? undefined,
+    folioId: f.folio_id ?? undefined, invoiceId: f.invoice_id ?? undefined,
+    createdAt: f.created_at ?? undefined, postedAt: f.posted_at ?? undefined,
+    taxAmount: f.tax_amount != null ? Number(f.tax_amount) : undefined, taxCode: f.tax_code ?? undefined,
+    transferId: f.transfer_id ?? undefined, pendingMoves: f.pending_moves ?? undefined,
+  })).filter((f) => !f.id.startsWith(`fi-early-keep-${f.reservationId}-`));
+  const transferredById = new Map<string, number>();
+  const transferredChannelById = new Map<string, number>();
+  for (const a of arRes.data as any[]) {
+    transferredById.set(String(a.reservation_id), (transferredById.get(String(a.reservation_id)) ?? 0) + Number(a.amount));
+    if (a.debtor_type === "channel") transferredChannelById.set(String(a.reservation_id), (transferredChannelById.get(String(a.reservation_id)) ?? 0) + Number(a.amount));
+  }
+
+  const adjusted = (list: FolioItem[], usedNights: number) => list.map((f) => {
+    const matches = [...f.label.matchAll(/(\d+)\s*(?:đêm|dem|nights?)/gi)];
+    const n = matches.length ? Number(matches[matches.length - 1][1]) : null;
+    if (f.voided || f.method || f.kind === "room" || f.kind === "adjustment" || f.invoiceId || n === null || n <= usedNights || f.amount <= 0) return f;
+    return { ...f, amount: Math.round(f.amount * usedNights / n), taxAmount: f.taxAmount ? Math.round(f.taxAmount * usedNights / n) : f.taxAmount };
+  });
+
+  let deskDue = 0;
+  let channelDue = 0;
+  for (const r of rows) {
+    const own = items.filter((f) => f.reservationId === r.id);
+    const shorten = r.id === reservationId ? opts?.shorten : undefined;
+    const booking: Reservation = {
+      id: r.id, guestName: r.guest_name, guestPhone: r.guest_phone ?? "",
+      channelCode: r.channel_code, channexBookingId: r.channex_booking_id ?? undefined,
+      paymentCollector: r.payment_collector, roomNumbers: [], roomTypeId: r.room_type_id,
+      ratePlanId: r.rate_plan_id ?? "", checkIn: String(r.check_in).slice(0, 10),
+      checkOut: shorten?.actualCheckOut ?? String(r.check_out).slice(0, 10),
+      guests: (r.adults ?? 0) + (r.children ?? 0), adults: r.adults, children: r.children,
+      totalAmount: shorten?.newTotal ?? Number(r.total_amount ?? 0),
+      nightlyRates: shorten?.trimmedNightlyRates ?? r.nightly_rates ?? undefined,
+      paidAmount: Number(r.paid_amount ?? 0), status: r.status,
+      createdAt: String(r.booked_at ?? "").slice(0, 10), taxSnapshot: r.tax_snapshot ?? undefined,
+      splitStayId: r.split_stay_id ?? undefined, splitIndex: r.split_index ?? undefined,
+      transferredAmount: transferredById.get(String(r.id)) ?? 0,
+      transferredChannelAmount: transferredChannelById.get(String(r.id)) ?? 0,
+    };
+    const usedNights = Math.max(1, nightsBetween(booking.checkIn, booking.checkOut));
+    const dueItems = shorten ? adjusted(own, usedNights) : own;
+    const totalDue = booking.totalAmount + folioExtrasTotal(dueItems) + folioServiceVatTotal(dueItems)
+      + roomExclusiveAmountWithItems(booking, dueItems);
+    // Truyen transferred = phan cua kenh: no khach chuyen AR khong tru vao no quay.
+    const part = paymentBreakdown(booking, totalDue, dueItems, booking.transferredChannelAmount ?? 0, booking.transferredChannelAmount ?? 0);
+    deskDue += part.deskCollectible;
+    channelDue += part.channelCollectible;
+  }
+  const vnd = (n: number) => `${Math.round(n).toLocaleString("vi-VN")}₫`;
+  if (deskDue > 0 && !opts?.walkOut)
+    return blocked(`Khách còn nợ tại quầy ${vnd(deskDue)} — thu đủ tiền mới trả phòng được, không có ngoại lệ${channelDue > 0 ? ` (tiền phòng kênh thu hộ còn thiếu ${vnd(channelDue)} không chặn trả phòng)` : ""}.`, deskDue, channelDue);
+  return { ok: true, warnings: [], deskDue, channelDue, balance: deskDue };
+}
+
 /**
- * So tien chuyen sang phai thu duoc (kieu Cloudbeds): phan tien phong
- * kenh chua tra, khong vuot so con no tren folio. Chi don kenh thu ho;
- * tien dich vu khach dung them khong chuyen (khach tra o quay).
+ * So tien chuyen sang phai thu duoc: CHI phan tien phong kenh chua tra.
+ * No khach tai quay khong bao gio chuyen duoc (CASE39FIX3) — khach phai
+ * tra du moi tra phong.
  */
 export function transferableAmount(booking: Reservation, items: FolioItem[], transferred: number): number {
   if (booking.paymentCollector !== "channel_collect") return 0;
@@ -1427,7 +1567,7 @@ export function validateAssign(
   const channelTypeErr = channelRoomTypeChangeError(booking, typeId ?? room.roomTypeId); // CASE35FIX5-20261215
   if (!channelTypeErr.ok) return channelTypeErr;
   if (room.roomTypeId !== (typeId ?? booking.roomTypeId))
-    return fail(`Phòng ${roomNumber} không thuộc loại phòng đã chọn — chọn phòng cùng loại của đơn. [CASE35FIX5-20261215]`);
+    return fail(`Phòng ${roomNumber} không thuộc loại phòng đã chọn — chọn phòng cùng loại của đơn.`);
   const fits = roomFits(data, room, typeId ?? booking.roomTypeId, booking.checkIn, booking.checkOut, booking.id);
   if (!fits.ok) return fits;
   // CASE27FIX-20261214: khach da nhan phong thi ngay trong truoc khi
@@ -1444,7 +1584,7 @@ export function validateAssign(
   const alreadyInType = booking.roomNumbers.filter((n) => data.rooms.find((rm) => rm.number === n)?.roomTypeId === effType).length;
   const left = roomsLeftRange(dataWithoutSelf, effType, booking.checkIn, booking.checkOut, booking.channelCode);
   if (left.minLeft < alreadyInType + 1)
-    return fail(`Loại phòng này đã hết đêm ${left.worstDate ? fmtDateShort(left.worstDate) : ""} — không gán thêm phòng ${room.number} được. [CASE20FIX-20261213]`);
+    return fail(`Loại phòng này đã hết đêm ${left.worstDate ? fmtDateShort(left.worstDate) : ""} — không gán thêm phòng ${room.number} được.`);
   return fits;
 }
 
@@ -1538,7 +1678,7 @@ export function validateDrop(
     for (const [typeId, needed] of neededByType) {
       const left = roomsLeftRange(dataWithoutSelf, typeId, newCheckIn, newCheckOut, booking.channelCode);
       if (left.minLeft < needed)
-        return fail(`Loại phòng này đã hết đêm ${left.worstDate ? fmtDateShort(left.worstDate) : ""} — không chuyển/gia hạn vào phòng ${targetRoomNumber} được. [CASE20FIX-20261213]`);
+        return fail(`Loại phòng này đã hết đêm ${left.worstDate ? fmtDateShort(left.worstDate) : ""} — không chuyển/gia hạn vào phòng ${targetRoomNumber} được.`);
     }
   }
   // Don dai han (chi doan dau neu tach ky): phong dich phai trong ngay truoc khi nhan.
@@ -1604,7 +1744,7 @@ export function validateHold(
   const room = data.rooms.find((r) => r.number === roomNumber);
   if (!room) return fail("Chưa chọn phòng.");
   if (room.housekeepingStatus === "out_of_order")
-    return fail(`Phòng ${room.number} đang Ngừng bán — không giữ được. [CASE18FIX-20261213]`);
+    return fail(`Phòng ${room.number} đang Ngừng bán — không giữ được.`);
   if (!from || !to || to < from) return fail("Ngày giữ chưa đúng (ngày cuối phải sau ngày đầu).");
   for (const d of stayDates(from, to)) {
     const blk = roomBlockOn(data.blocks, room.number, d, "out_of_order");

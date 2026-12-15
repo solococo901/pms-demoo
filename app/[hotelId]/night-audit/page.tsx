@@ -1,5 +1,6 @@
 "use client";
 
+// CASE37FIX-20261215 — bang can doi chi tinh tien phong da ghi so.
 // NIGHTAUDIT1 — app/[hotelId]/night-audit/page.tsx (Kiem dem)
 // Chot ngay lam viec kieu Cloudbeds: 1 lan/ngay, ghi tien phong
 // dem do cho don dang o thanh dong folio luu that, roi sang ngay
@@ -191,7 +192,7 @@ export default function NightAuditPage() {
     (async () => {
       const { data } = await supabase
         .from("folio_items")
-        .select("id, reservation_id, date, label, amount, method, kind, voided")
+        .select("id, reservation_id, date, label, amount, method, kind, voided, posted_at")
         .eq("hotel_id", HOTEL_ID)
         .eq("date", tbDate);
       setTbItems(
@@ -203,7 +204,7 @@ export default function NightAuditPage() {
           amount: Number(f.amount ?? 0),
           method: (f.method as string | null) ?? undefined,
           voided: (f.voided as boolean | null) ?? undefined,
-          kind: f.kind as FolioItem["kind"],
+          kind: f.kind as FolioItem["kind"], postedAt: (f.posted_at as string | null) ?? undefined, // CASE37FIX-20261215
         })),
       );
     })();
@@ -233,7 +234,7 @@ export default function NightAuditPage() {
     role === "admin" && !running && !loading && bdLoaded && !alreadyClosedToday;
 
   const tbRoom = tbItems
-    .filter((f) => !f.voided && f.kind === "room")
+    .filter((f) => !f.voided && f.kind === "room" && !!f.postedAt) // CASE37FIX-20261215
     .reduce((a, f) => a + f.amount, 0);
   const tbServices = tbItems
     .filter(

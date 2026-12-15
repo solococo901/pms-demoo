@@ -1,4 +1,5 @@
 "use client";
+// CASE40FIX2-20261215 — khong hien Cong no nhu hinh thuc thanh toan.
 // CASE11FIX-20261213 — kiem tra SDT dat online.
 // LOGINHOME2 — link danh sach khach san ve /hotels. Nen SPLITFIX1 — loader phan trang ORDER BY on dinh (ca kiem tra lai luc xac nhan).
 // ============================================================
@@ -117,7 +118,7 @@ export default function BookingPage() {
 
   // FIN1 — phuong thuc hien cho khach dat online + thong tin chuyen khoan.
   // Tat "Accept credit cards" o Finance thi an het hang the.
-  const bookingMethods = payMethods.filter((m) => m.active && m.displayBooking && (acceptCards || m.kind !== "card_brand"));
+  const bookingMethods = payMethods.filter((m) => m.code !== "direct_bill" && m.name.trim().toLowerCase() !== "công nợ" && m.active && m.displayBooking && (acceptCards || m.kind !== "card_brand")); // CASE40FIX2-20261215
   const bankTransferOn = payMethods.some((m) => m.kind === "bank_transfer" && m.active && m.displayBooking);
 
   // Ngay hom nay that theo gio dia phuong (tinh o client, sau

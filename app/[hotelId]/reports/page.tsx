@@ -1,4 +1,5 @@
 "use client";
+// CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
 // CASE24FIX-20261213 — doanh thu phong Folio tinh 1 lan theo ngay ghi dong.
 // SPLITFIX1 — loader phan trang + doc split fields.
 // REPORTS6 — app/[hotelId]/reports/page.tsx (Bao cao, gon lai)
@@ -72,6 +73,7 @@ export default function ReportsPage() {
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
   const [reservations, setReservations] = useState<DbReservation[] | null>(null);
   const [folioItems, setFolioItems] = useState<FolioItem[]>([]); // CASE6FIX-20261213
+  const [arEntries, setArEntries] = useState<{ reservationId: string; debtorType: string; amount: number; paidAmount: number; status: string }[]>([]); // CASE40FIX2-20261215
   const [roomsByReservation, setRoomsByReservation] = useState<Record<string, number>>({});
   const [roomsListByReservation, setRoomsListByReservation] = useState<Record<string, string[]>>({});
   const [opsDate, setOpsDate] = useState(() => localToday());
@@ -82,11 +84,12 @@ export default function ReportsPage() {
 
   useEffect(() => {
     (async () => {
-      const [res, rr, rooms, folio] = await Promise.all([
+      const [res, rr, rooms, folio, ar] = await Promise.all([
         fetchAllPages((from, to) => supabase.from("reservations").select("id, guest_name, guest_phone, channel_code, check_in, check_out, total_amount, paid_amount, status, split_stay_id, split_index, channex_booking_id, payment_collector, group_id").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
         supabase.from("rooms").select("id").eq("hotel_id", HOTEL_ID),
         fetchAllPages((from, to) => supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("ar_entries").select("reservation_id, debtor_type, amount, paid_amount, status").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
       ]);
       if (res.error || rr.error || rooms.error) {
         setError(((res.error ?? rr.error ?? rooms.error) as { message?: string } | null)?.message ?? "Không đọc được dữ liệu");
@@ -103,6 +106,7 @@ export default function ReportsPage() {
       setRoomCount(rooms.data?.length ?? 0);
       const list = (res.data ?? []) as DbReservation[];
       setReservations(list);
+      setArEntries(((ar.data ?? []) as any[]).map((e) => ({ reservationId: e.reservation_id, debtorType: e.debtor_type, amount: Number(e.amount), paidAmount: Number(e.paid_amount), status: e.status })));
       setFolioItems(((folio.data ?? []) as any[]).map((f) => ({ id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined, voided: f.voided ?? undefined, kind: f.kind ?? undefined, postedAt: f.posted_at ?? undefined, taxAmount: f.tax_amount ?? undefined, taxCode: f.tax_code ?? undefined })));
       // Mac dinh: khoang ngay = toan bo du lieu (don hop le dau tien -> don cuoi cung).
       const vv = list.filter((r) => !["cancelled", "no_show"].includes(r.status));
@@ -256,7 +260,7 @@ export default function ReportsPage() {
       cancelled: all.filter((r) => r.status === "cancelled" && inRange(r)).length,
       noShow: all.filter((r) => r.status === "no_show" && inRange(r)).length,
       occupancy: dayAvgOcc,
-      outstanding: rangeValid.reduce((a, r) => a + Math.max(r.total_amount + roomRevenueOf(r.id) - r.paid_amount, 0), 0) + terminalRows.filter((r) => inRange(r)).reduce((a, r) => a + Math.max(terminalOf(r).balance, 0), 0),
+      outstanding: rangeValid.reduce((a, r) => a + Math.max(r.total_amount + roomRevenueOf(r.id) - r.paid_amount - arEntries.filter((e) => e.reservationId === r.id).reduce((x, e) => x + e.amount, 0), 0), 0) + terminalRows.filter((r) => inRange(r)).reduce((a, r) => a + Math.max(terminalOf(r).balance, 0), 0),
       net: chTotal.net,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -266,7 +270,10 @@ export default function ReportsPage() {
   const arrivalsToday = valid.filter((r) => r.check_in === opsDate);
   const departuresToday = valid.filter((r) => r.check_out === opsDate);
   const roomsOf = (r: DbReservation) => (roomsListByReservation[r.id] ?? []).join(", ") || "chưa xếp phòng";
-  const balanceOf = (r: DbReservation) => ["cancelled", "no_show"].includes(r.status) ? Math.max(terminalOf(r).balance, 0) : Math.max(r.total_amount + roomRevenueOf(r.id) - r.paid_amount, 0);
+  const arTransferredOf = (id: string) => arEntries.filter((e) => e.reservationId === id).reduce((a, e) => a + e.amount, 0);
+  const guestDebtOpen = arEntries.filter((e) => e.debtorType === "guest" && e.status === "open").reduce((a, e) => a + Math.max(0, e.amount - e.paidAmount), 0);
+  const channelDebtOpen = arEntries.filter((e) => e.debtorType !== "guest" && e.status === "open").reduce((a, e) => a + Math.max(0, e.amount - e.paidAmount), 0);
+  const balanceOf = (r: DbReservation) => ["cancelled", "no_show"].includes(r.status) ? Math.max(terminalOf(r).balance, 0) : Math.max(r.total_amount + roomRevenueOf(r.id) - r.paid_amount - arTransferredOf(r.id), 0); // CASE40FIX2-20261215
   // Nhan trang thai tieng Viet: status doc tu DB la chuoi thuong nen phai ep
   // ve kieu ReservationStatus truoc khi tra trong bang STATUS_LABELS.
   const statusLabel = (s: string) => STATUS_LABELS[s as ReservationStatus] ?? s;
@@ -376,6 +383,8 @@ export default function ReportsPage() {
           <div className="flex justify-between gap-2"><span className="text-muted">Đơn đã huỷ</span><b>{mgr.cancelled}</b></div>
           <div className="flex justify-between gap-2"><span className="text-muted">Khách không đến</span><b>{mgr.noShow}</b></div>
           <div className="flex justify-between gap-2"><span className="text-muted">Tiền chưa thu</span><b>{fmt(mgr.outstanding)}₫</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Nợ khách bỏ đi (AR)</span><b className={guestDebtOpen > 0 ? "text-danger" : ""}>{fmt(guestDebtOpen)}₫</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Nợ kênh OTA (AR)</span><b>{fmt(channelDebtOpen)}₫</b></div>
           <div className="flex justify-between gap-2"><span className="text-muted">Thực nhận sau hoa hồng</span><b>{fmt(mgr.net)}₫</b></div>
         </div>
       </div>
