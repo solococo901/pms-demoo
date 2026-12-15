@@ -1,3 +1,4 @@
+// REG40FIX-20261216 — tru giu phong con han khoi ton Channex, tranh ban lo.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh + map split fields.
 // ============================================================
 // CHANNEX COMPUTE — lib/channex-compute.ts
@@ -67,7 +68,7 @@ export async function computeChannexValues(
   const uniqueDates = [...new Set(dates)].sort();
   if (uniqueDates.length === 0) return { availability: [], restrictions: [] };
 
-  const [typesRes, roomsRes, resRes, rrRes, blocksRes, invRes, plansRes, baseRes, hotelRes] =
+  const [typesRes, roomsRes, resRes, rrRes, blocksRes, invRes, plansRes, baseRes, hotelRes, holdsRes] =
     await Promise.all([
       supabase.from("room_types").select("id, channex_id, active").eq("hotel_id", hotelId),
       supabase.from("rooms").select("number, room_type_id, housekeeping_status").eq("hotel_id", hotelId),
@@ -93,8 +94,9 @@ export async function computeChannexValues(
       supabase.from("rate_plans").select("*").eq("hotel_id", hotelId),
       supabase.from("base_rate_periods").select("*").eq("hotel_id", hotelId),
       supabase.from("hotels").select("currency").eq("id", hotelId).single(),
+      fetchAllPages((from, to) => supabase.from("room_holds").select("room_number, from_date, to_date, status, expires_at").eq("hotel_id", hotelId).order("id").range(from, to)),
     ]);
-  const loadErr = typesRes.error ?? roomsRes.error ?? resRes.error ?? plansRes.error ?? baseRes.error;
+  const loadErr = typesRes.error ?? roomsRes.error ?? resRes.error ?? plansRes.error ?? baseRes.error ?? holdsRes.error;
   if (loadErr) throw new Error((loadErr as { message: string }).message);
   // Tien te de lam tron gia theo % gui len Channex: VND tron nghin, USD giu
   // 2 so le. Khong doc duoc thi mac dinh VND (giong cu); Test Property mac dinh USD.
@@ -201,10 +203,11 @@ export async function computeChannexValues(
           used += assigned.filter((n) => typeByRoom.get(n) === t.id).length;
         } else if (r.room_type_id === t.id) used += 1;
       }
+      const held = rooms.filter((r) => r.room_type_id === t.id && (holdsRes.data ?? []).some((h: any) => h.status === "active" && new Date(h.expires_at).getTime() > Date.now() && h.room_number === r.number && h.from_date <= date && date <= h.to_date)).length; // REG40FIX-20261216
       availability.push({
         room_type_id: channexTypeId.get(t.id)!,
         date,
-        availability: Math.max(0, sellable - used),
+        availability: Math.max(0, sellable - held - used),
       });
     }
   }

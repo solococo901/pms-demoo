@@ -1,4 +1,5 @@
 "use client";
+// REG40FIX-20261216 — ton am hien "Thua N don" kem nguyen nhan chua gan.
 // CALENDAR1LANE1-20261215 — moi phong vat ly 1 lan; an thanh lich su da tra, giu chan chong phong.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
 // CASE35FIX5-20261215 — Cloudbeds OTA: chan keo/gan don kenh sang loai khac.
@@ -30,6 +31,7 @@ import EarlyCheckoutDialog, { earlyCheckoutInfo, type EarlyCheckoutChoice, type 
 import { adjustedExtrasDue, syncAssignmentCheckout, adjustedServiceItems, applyShortenServiceAdjustment, deleteRetainedEarlyCheckoutLines, insertRetainedEarlyCheckoutLines, isRetainedEarlyCheckoutItem, rollbackRetainedEarlyCheckoutLines, withoutRetainedEarlyCheckoutItems } from "@/lib/early-checkout-services"; // CASE24FIX-20261213
 
 import {
+  availabilityBreakdown,
   canCancel,
   canCheckIn,
   validateFreshCheckout,
@@ -1373,26 +1375,13 @@ export default function StaffCalendar() {
 
   // rooms left per type per visible day (shared pool logic —
   // same formula as the rates grid and Channex compute)
-  const leftByType = useMemo(() => {
-    const roomTypeOf = (num: string) => rooms.find((r) => r.number === num)?.roomTypeId;
-    const map: Record<string, number[]> = {};
-    for (const g of groups) {
-      map[g.typeId] = days.map((day) => {
-        const sellable = g.rooms.filter(
-          // CASE18FIX-20261213
-          (r) => r.housekeepingStatus !== "out_of_order" && !roomBlockOn(blocks, r.number, day, "out_of_order")
-        ).length;
-        let used = 0;
-        for (const r of activeRes) {
-          if (!(r.checkIn <= day && day < r.checkOut)) continue;
-          const inType = r.roomNumbers.filter((n) => roomTypeOf(n) === g.typeId).length;
-          used += inType > 0 ? inType : r.roomNumbers.length === 0 && r.roomTypeId === g.typeId ? 1 : 0;
-        }
-        return sellable - used;
-      });
-    }
+  const availabilityByType = useMemo(() => {
+    const map: Record<string, ReturnType<typeof availabilityBreakdown>[]> = {};
+    for (const g of groups) map[g.typeId] = days.map((day) => availabilityBreakdown(availData, g.typeId, day));
     return map;
-  }, [groups, days, blocks, activeRes, rooms]);
+  }, [groups, days, availData]);
+  const leftByType = useMemo(() => Object.fromEntries(Object.entries(availabilityByType).map(([id, rows]) => [id, rows.map((x) => x.left)])), [availabilityByType]);
+  const overbookedCells = useMemo(() => groups.flatMap((g) => days.map((day, i) => ({ typeName: g.name, day, detail: availabilityByType[g.typeId]?.[i] })).filter((x) => (x.detail?.overbooked ?? 0) > 0)), [groups, days, availabilityByType]);
 
   // Dong ban theo loai phong + ngay (tu inventory_blocks) — chi de HIEN tren luoi,
   // khong doi cach tinh phong trong (le tan van ban truc tiep duoc).
@@ -1480,6 +1469,12 @@ export default function StaffCalendar() {
   return (
     <div className="relative">
       {dbError && <p className="mb-3 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">Lỗi cơ sở dữ liệu: {dbError}</p>}
+      {overbookedCells.length > 0 && (
+        <div className="mb-3 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">
+          <b>Bán lố trong khung lịch:</b> {overbookedCells.slice(0, 4).map((x) => `${x.typeName} ${x.day.split("-").reverse().join("/")} thừa ${x.detail?.overbooked} đơn (bán được ${x.detail?.sellable}, đã gán ${x.detail?.assignedUsed}, chưa gán ${x.detail?.unassignedUsed}${x.detail?.held ? `, giữ phòng ${x.detail.held}` : ""})`).join(" · ")}
+          {overbookedCells.length > 4 ? ` · còn ${overbookedCells.length - 4} ô nữa` : ""}. Đơn Channex chưa gán vẫn giữ tồn nên số âm là thừa đơn thật; Channex nhận tồn 0 và PMS chặn bán thêm. Gán phòng nếu còn phòng thật, hoặc huỷ/xử lí đơn trùng trên kênh rồi kéo revision về.
+        </div>
+      )}
 
       {/* Khung lich kieu Cloudbeds: thanh cong cu nam tren 3 hang dau cua luoi */}
       <div className="bg-surface">
@@ -1877,10 +1872,11 @@ export default function StaffCalendar() {
                   <div key={g.typeId} className="contents">
                     {days.map((d, i) => {
                       const left = leftByType[g.typeId]?.[i] ?? 0;
+                      const detail = availabilityByType[g.typeId]?.[i];
                       return (
-                        <div key={d} className={`flex h-10 flex-col items-center justify-center border-b border-l border-[var(--nui-bg)] px-1 text-center leading-tight ${d === assignDate ? "bg-warning-soft" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}>
-                          <div className="text-xs font-bold text-ink">
-                            {left}
+                        <div key={d} title={detail ? `Bán được ${detail.sellable} · đã gán ${detail.assignedUsed} · chưa gán ${detail.unassignedUsed}${detail.held ? ` · giữ phòng ${detail.held}` : ""}${detail.overbooked ? ` · THỪA ${detail.overbooked} đơn` : ""}` : undefined} className={`flex h-10 flex-col items-center justify-center border-b border-l border-[var(--nui-bg)] px-1 text-center leading-tight ${left < 0 ? "bg-danger-soft" : d === assignDate ? "bg-warning-soft" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}>
+                          <div className={`text-xs font-bold ${left < 0 ? "text-danger" : "text-ink"}`}>
+                            {left < 0 ? `Thừa ${-left}` : left}
                           </div>
                           <div className="text-[10px] text-muted">{fmtPrice(rack[g.typeId]?.[d])}</div>
                         </div>

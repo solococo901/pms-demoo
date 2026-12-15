@@ -1,4 +1,5 @@
 "use client";
+// REG40FIX-20261216 — ton am hien "Thua N" dong bo lich, khong kep ve 0.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
 // CASE29FIX-20261214 — tra som dong bo lich/gan phong/nhan don kenh.
 // EARLYOUT1 — app/[hotelId]/dashboard/page.tsx (Tong quan)
@@ -25,6 +26,7 @@ import {
 import { STATUS_LABELS } from "@/components/ReservationBar";
 import { IconCalendar } from "@/components/icons";
 import {
+  availabilityBreakdown,
   canCheckIn,
   validateFreshCheckout,
   channelDueAmount,
@@ -526,22 +528,10 @@ function DashboardPage() {
     rooms.filter((r) => r.housekeepingStatus === "out_of_order").forEach((r) => set.add(r.number));
     return set;
   };
-  // Rooms left to sell for one night, optionally for one room type.
-  // Rule (goi Ton phong): OOO tru khoi ton, OOS khong tru.
+  // REG40FIX-20261216: cung phep dem voi Lich phong/Lich gia; am = thua don.
   const roomsLeftOn = (day: string, typeId?: string) => {
-    const ooo = oooRoomsOn(day);
-    const typeRooms = rooms.filter((rm) => !typeId || rm.roomTypeId === typeId);
-    const sellable = typeRooms.filter((rm) => !ooo.has(rm.number)).length;
-    let occupied = 0;
-    reservations
-      .filter((r) => covers(r, day) && (!typeId || r.roomTypeId === typeId))
-      .forEach((r) => {
-        const assigned = r.roomNumbers.filter(
-          (n) => !typeId || roomTypeOf.get(n) === typeId
-        ).length;
-        occupied += Math.max(assigned, r.roomNumbers.length === 0 ? 1 : 0);
-      });
-    return Math.max(sellable - occupied, 0);
+    if (typeId) return availabilityBreakdown(availData, typeId, day).left;
+    return [...new Set(rooms.map((r) => r.roomTypeId))].reduce((sum, tid) => sum + availabilityBreakdown(availData, tid, day).left, 0);
   };
 
   // ---------- occupancy donut (selected date) ----------
@@ -1099,7 +1089,7 @@ function DashboardPage() {
                   {availDays.map((d) => (
                     <td key={d} className="px-1 py-1 text-center">
                       <span className="rounded-full border border-line px-2 py-0.5 text-xs">
-                        {roomsLeftOn(d)}
+                        {roomsLeftOn(d) < 0 ? `Thừa ${-roomsLeftOn(d)}` : roomsLeftOn(d)}
                       </span>
                     </td>
                   ))}
@@ -1113,8 +1103,8 @@ function DashboardPage() {
                       const left = roomsLeftOn(d, t);
                       return (
                         <td key={d} className="px-1 py-2 text-center">
-                          <span className={`inline-block min-w-[28px] rounded-full px-2 py-0.5 text-xs ${left === 0 ? "bg-danger-soft text-danger" : "text-ink"}`}>
-                            {left}
+                          <span title={left < 0 ? "Thừa đơn: đơn chưa gán (kể cả Channex) vẫn giữ tồn; Channex nhận tồn 0 và PMS chặn bán thêm." : undefined} className={`inline-block min-w-[28px] rounded-full px-2 py-0.5 text-xs ${left <= 0 ? "bg-danger-soft text-danger" : "text-ink"}`}>
+                            {left < 0 ? `Thừa ${-left}` : left}
                           </span>
                         </td>
                       );

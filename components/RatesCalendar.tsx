@@ -1,4 +1,5 @@
 "use client";
+// REG40FIX-20261216 — % kenh <=-100 bi chan, nhan am dung, ton thua ro rang.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh + map split fields.
 // RATES19 — components/RatesCalendar.tsx (Lich gia kieu ezCloud)
 // RATEWEB1 — kenh mac dinh la Website (truoc la Agoda/Airbnb con sot tu luc test).
@@ -27,6 +28,7 @@ import {
   type Reservation,
   type Room,
   type RoomBlock,
+  type RoomHold,
   type RoomType,
 } from "@/lib/mock-data";
 import { supabase } from "@/lib/supabase";
@@ -35,6 +37,7 @@ import { writeAuditLog } from "@/lib/audit-log";
 import { currentHotelId } from "@/lib/current-hotel";
 import { useParams } from "next/navigation";
 import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
+import { availabilityBreakdown, type AvailabilityBreakdown } from "@/lib/booking-rules"; // REG40FIX-20261216
 import { DatePicker, DateRangePicker } from "@/components/DatePicker";
 import { IconEdit, IconZap } from "@/components/icons";
 
@@ -51,6 +54,8 @@ const dayParts = (d: string) => {
   return { wd: WEEKDAYS[date.getDay()], label: `${date.getDate()}/${date.getMonth() + 1}`, dow: date.getDay() };
 };
 const fmt = (n: number) => n.toLocaleString("vi-VN");
+const signedPct = (pct: number) => `${pct > 0 ? "+" : ""}${pct}%`; // REG40FIX-20261216
+const markupErrorText = (pct: number) => !Number.isFinite(pct) ? "Nhập % là số." : pct <= -100 ? "% phải lớn hơn -100% (nếu không giá kênh sẽ bằng 0 hoặc âm)." : "";
 
 // Nhap gia: "456.23" chi lay phan nguyen 456; dau "." sau 3 chu so van la phan cach nghin (1.050.000).
 const parsePriceInput = (raw: string) => {
@@ -95,6 +100,7 @@ export default function RatesCalendar() {
   const [roomsDb, setRoomsDb] = useState<Room[]>([]);
   const [reservationsDb, setReservationsDb] = useState<Reservation[]>([]);
   const [roomBlocksDb, setRoomBlocksDb] = useState<RoomBlock[]>([]);
+  const [holdsDb, setHoldsDb] = useState<RoomHold[]>([]); // REG40FIX-20261216
   const [loading, setLoading] = useState(true);
   // FIN1 — tien te doc tu hotels.currency (khong gan cung "VND").
   const [currency, setCurrency] = useState("VND");
@@ -163,25 +169,14 @@ export default function RatesCalendar() {
   }, []);
 
   // Ton = phong ban duoc tru don dang giu (phong hong tru, phong tam dong khong tru).
-  const roomsLeftByType = useMemo(() => {
-    const roomTypeOf = (num: string) => roomsDb.find((r) => r.number === num)?.roomTypeId;
-    const map: Record<string, number[]> = {};
-    for (const t of roomTypesDb) {
-      const typeRooms = roomsDb.filter((r) => r.roomTypeId === t.id);
-      map[t.id] = days.map((day) => {
-        const sellable = typeRooms.filter((r) => r.housekeepingStatus !== "out_of_order" && !roomBlockOn(roomBlocksDb, r.number, day, "out_of_order")).length; // CASE18FIX-20261213
-        let used = 0;
-        for (const r of reservationsDb) {
-          if (["cancelled", "no_show", "checked_out"].includes(r.status)) continue;
-          if (!(r.checkIn <= day && day < r.checkOut)) continue;
-          const inType = r.roomNumbers.filter((n) => roomTypeOf(n) === t.id).length;
-          used += inType > 0 ? inType : r.roomNumbers.length === 0 && r.roomTypeId === t.id ? 1 : 0;
-        }
-        return sellable - used;
-      });
-    }
+  const availabilityByType = useMemo(() => {
+    const map: Record<string, AvailabilityBreakdown[]> = {};
+    const data = { rooms: roomsDb, reservations: reservationsDb, blocks: roomBlocksDb, invBlocks, holds: holdsDb };
+    for (const t of roomTypesDb) map[t.id] = days.map((day) => availabilityBreakdown(data, t.id, day));
     return map;
-  }, [days, roomsDb, reservationsDb, roomBlocksDb, roomTypesDb]);
+  }, [days, roomsDb, reservationsDb, roomBlocksDb, roomTypesDb, invBlocks, holdsDb]);
+  const roomsLeftByType = useMemo(() => Object.fromEntries(Object.entries(availabilityByType).map(([id, rows]) => [id, rows.map((x) => x.left)])), [availabilityByType]);
+  const availabilityTitle = (x?: AvailabilityBreakdown) => x ? `Bán được ${x.sellable} · đã gán ${x.assignedUsed} · chưa gán ${x.unassignedUsed}${x.held ? ` · giữ phòng ${x.held}` : ""}${x.overbooked ? ` · THỪA ${x.overbooked} đơn (đơn chưa gán vẫn giữ tồn; Channex nhận tồn 0, bán thêm bị chặn)` : ""}` : undefined;
 
   function markDirty(code: string) {
     setDirtyChannels((prev) => new Set(prev).add(code));
@@ -202,7 +197,7 @@ export default function RatesCalendar() {
   useEffect(() => {
     (async () => {
       setLoading(true);
-      const [typesRes, plansRes, pricesRes, roomsRes, resRes, rrRes, blocksRes, invRes, baseRes, hotelRes] = await Promise.all([
+      const [typesRes, plansRes, pricesRes, roomsRes, resRes, rrRes, blocksRes, invRes, baseRes, hotelRes, holdsRes] = await Promise.all([
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID),
         fetchAllPages((from, to) => supabase.from("rate_prices").select("*").order("rate_plan_id").order("date").range(from, to)),
@@ -213,9 +208,10 @@ export default function RatesCalendar() {
         fetchAllPages((from, to) => supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
+        fetchAllPages((from, to) => supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
       ]);
       if (!hotelRes.error && hotelRes.data?.currency) setCurrency(hotelRes.data.currency as string);
-      const loadErr = plansRes.error ?? pricesRes.error ?? roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? baseRes.error;
+      const loadErr = plansRes.error ?? pricesRes.error ?? roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? baseRes.error ?? holdsRes.error;
       if (loadErr) {
         setDbError((loadErr as { message?: string }).message ?? "Không đọc được dữ liệu");
         setLoading(false);
@@ -346,6 +342,7 @@ export default function RatesCalendar() {
           reason: b.reason ?? "",
         }))
       );
+      setHoldsDb((holdsRes.data ?? []).map((h: any) => ({ id: h.id, roomNumber: h.room_number, from: h.from_date, to: h.to_date, guestName: h.guest_name ?? "", guestPhone: h.guest_phone ?? "", reason: h.reason ?? "", expiresAt: h.expires_at, status: h.status }))); // REG40FIX-20261216
       setInvBlocks(
         (invRes.data ?? []).map((b) => ({
           id: b.id,
@@ -816,7 +813,8 @@ export default function RatesCalendar() {
   async function applyCreateRate() {
     if (!creator || creatorSaving) return;
     const pct = Number(creatorPct);
-    if (Number.isNaN(pct)) { setCreatorError("Nhập % cộng thêm là số."); return; }
+    const pctError = markupErrorText(pct);
+    if (pctError) { setCreatorError(pctError); return; }
     const chName = CHANNELS.find((c) => c.code === creator.channelCode)?.name ?? creator.channelCode;
     const typeName = roomTypesDb.find((t) => t.id === creator.roomTypeId)?.name ?? creator.roomTypeId;
     setCreatorSaving(true);
@@ -842,7 +840,9 @@ export default function RatesCalendar() {
   async function applyMarkup() {
     if (!markup || markupSaving) return;
     const v = Number(markupDraft);
-    if (Number.isNaN(v) || v === markup.currentPct) return;
+    const pctError = markupErrorText(v);
+    if (pctError) { setMarkupError(pctError); return; }
+    if (v === markup.currentPct) return;
     setMarkupSaving(true);
     const ok = await setChannelMarkup(markup.channelCode, v);
     setMarkupSaving(false);
@@ -1240,7 +1240,7 @@ export default function RatesCalendar() {
                       className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-sm hover:bg-primary-soft ${selectedChannel === c.code ? "font-semibold text-primary" : "text-ink"}`}
                     >
                       <span>{c.name}{c.code === "website" ? " ★" : ""}</span>
-                      <span className="text-xs text-muted">{c.code === "website" ? "" : c.code === "frontdesk" ? "±0%" : pct !== undefined ? `+${pct}%` : ""}</span>
+                      <span className="text-xs text-muted">{c.code === "website" ? "" : c.code === "frontdesk" ? "±0%" : pct !== undefined ? signedPct(pct) : ""}</span>
                     </button>
                   );
                 })}
@@ -1609,7 +1609,8 @@ export default function RatesCalendar() {
     if (!markup) return null;
     const chName = CHANNELS.find((c) => c.code === markup.channelCode)?.name ?? markup.channelCode;
     const newPct = Number(markupDraft);
-    const hasChange = markupDraft !== "" && !Number.isNaN(newPct) && newPct !== markup.currentPct;
+    const pctError = markupDraft.trim() === "" || markupDraft.trim() === "-" || markupDraft.trim() === "-." ? "Nhập % mới hợp lệ." : markupErrorText(newPct);
+    const hasChange = markupDraft !== "" && !pctError && newPct !== markup.currentPct;
     const mkDisabled = markupSaving || !hasChange;
     // Xem truoc gia moi theo % moi: lay gia goc Website cua loai phong dau tien co gia trong khung hien.
     const previewBase = (() => {
@@ -1647,7 +1648,8 @@ export default function RatesCalendar() {
               <span className="text-muted">% mới</span>
               <div className="flex items-center gap-2">
                 <input
-                  type="number"
+                  type="text"
+                  inputMode="decimal"
                   autoFocus
                   value={markupDraft}
                   onChange={(e) => setMarkupDraft(e.target.value)}
@@ -1662,11 +1664,11 @@ export default function RatesCalendar() {
             {hasChange && previewBase && previewNew !== undefined && (
               <div className="rounded-lg bg-primary-soft px-3 py-2 text-xs leading-relaxed text-ink">
                 Ví dụ — {previewBase.typeName} ngày {previewBase.dateShort}: giá gốc {fmt(previewBase.price)} → {chName} mới <b>{fmt(previewNew)}</b>
-                {previewNow !== undefined && <> (hiện tại {fmt(previewNow)} với +{markup.currentPct}%)</>}.
+                {previewNow !== undefined && <> (hiện tại {fmt(previewNow)} với {signedPct(markup.currentPct)})</>}.
               </div>
             )}
             <p className="text-xs text-muted">Đổi % xong, giá của kênh này tính lại ngay theo % mới cho mọi loại phòng và mọi ngày, rồi gửi lên Channex.</p>
-            {markupError && <p className="text-sm font-medium text-danger">{markupError}</p>}
+            {(pctError || markupError) && <p className="text-sm font-medium text-danger">{pctError || markupError}</p>}
           </div>
           <div className="mt-5 flex gap-3">
             <button onClick={closeMarkup} className="cb-btn-ghost flex-1 px-4 py-2 text-sm">Huỷ bỏ</button>
@@ -1695,7 +1697,8 @@ export default function RatesCalendar() {
       return d ? { dateShort: d.split("-").reverse().join("/"), price: webPlan.prices[d] as number } : undefined;
     })();
     const pct = Number(creatorPct);
-    const pctOk = creatorPct !== "" && !Number.isNaN(pct);
+    const pctError = creatorPct.trim() === "" || creatorPct.trim() === "-" || creatorPct.trim() === "-." ? "Nhập % cộng thêm hợp lệ." : markupErrorText(pct);
+    const pctOk = !pctError;
     const previewPrice = previewBase && pctOk && isOta
       ? applyFormula(previewBase.price, { id: "pv", name: "", kind: "percent", value: pct })
       : previewBase && !isOta
@@ -1729,7 +1732,8 @@ export default function RatesCalendar() {
                 <span className="text-muted">% cộng thêm</span>
                 <div className="flex items-center gap-2">
                   <input
-                    type="number"
+                    type="text"
+                    inputMode="decimal"
                     autoFocus
                     value={creatorPct}
                     onChange={(e) => setCreatorPct(e.target.value)}
@@ -1744,7 +1748,7 @@ export default function RatesCalendar() {
             )}
             {previewBase && previewPrice !== undefined && (
               <div className="rounded-lg bg-primary-soft px-3 py-2 text-xs leading-relaxed text-ink">
-                {chName} {typeName} = Giá gốc {fmt(previewBase.price)} {isOta ? `+ ${pct}%` : ""} = <b>{fmt(previewPrice)}</b>
+                {chName} {typeName} = Giá gốc {fmt(previewBase.price)} {isOta ? signedPct(pct) : ""} = <b>{fmt(previewPrice)}</b>
                 {previewBase.dateShort !== dateShort && <> (giá gốc ngày {previewBase.dateShort})</>}.
               </div>
             )}
@@ -1752,7 +1756,7 @@ export default function RatesCalendar() {
               <p className="text-sm font-medium text-danger">Chưa có giá gốc cho {typeName} — nhập giá gốc ở hàng Website trước rồi mới tạo giá cho kênh.</p>
             )}
             {isOta && <p className="text-xs text-muted">Đổi % ở đây sẽ đổi cho mọi loại phòng của kênh {chName}.</p>}
-            {creatorError && <p className="text-sm font-medium text-danger">{creatorError}</p>}
+            {(isOta && pctError) || creatorError ? <p className="text-sm font-medium text-danger">{isOta && pctError ? pctError : creatorError}</p> : null}
           </div>
           <div className="mt-5 flex gap-3">
             <button onClick={closeCreator} className="cb-btn-ghost flex-1 px-4 py-2 text-sm">Huỷ bỏ</button>
@@ -1888,6 +1892,7 @@ export default function RatesCalendar() {
   // Doi % cong them cua 1 kenh (RATES11) — % chi dat o Lich gia, khong dat o trang Kenh ban nua.
   // Cap nhat formula cua goi chuan suy ra cua kenh (moi loai phong 1 goi); gia kenh tinh lai tu dong theo cong thuc moi roi gui len Channex.
   async function setChannelMarkup(channelCode: string, pct: number): Promise<boolean> {
+    if (markupErrorText(pct)) return false; // REG40FIX-20261216
     const formulaId = pct > 0 ? `f-plus${pct}` : pct < 0 ? `f-minus${-pct}` : undefined;
     const targets = roomTypesDb
       .map((t) => standardPlanFor(channelCode, t.id))
@@ -1938,7 +1943,7 @@ export default function RatesCalendar() {
                 className="rounded bg-primary-soft px-1.5 py-0.5 text-[11px] font-bold text-primary hover:bg-primary hover:text-white"
                 title="Bấm để đổi % cộng thêm của kênh này"
               >
-                {formulaPct !== undefined ? `+${formulaPct}%` : "±0%"}
+                {formulaPct !== undefined ? signedPct(formulaPct) : "±0%"}
               </button>
             )}
             {dirtyChannels.has(channelCode) && <span className="text-warning" title="Có thay đổi chưa đẩy lên Channex">●</span>}
@@ -1956,9 +1961,10 @@ export default function RatesCalendar() {
         <div className="sticky left-0 z-10 border-b shadow-[2px_0_4px_rgba(23,41,62,0.05)] border-[var(--nui-bg)] bg-surface px-3 py-2.5 pl-9 text-xs text-muted">Còn trống</div>
         {days.map((date, i) => {
           const n = left[i] ?? 0;
+          const detail = availabilityByType[typeId]?.[i];
           return (
-            <div key={date} className={`border-b border-l border-[var(--nui-bg)] px-2 py-2.5 text-center text-xs font-semibold tabular-nums ${n <= 0 ? "bg-warning-soft text-danger" : "text-muted"}`}>
-              {n}
+            <div key={date} title={availabilityTitle(detail)} className={`border-b border-l border-[var(--nui-bg)] px-2 py-2.5 text-center text-xs font-semibold tabular-nums ${n <= 0 ? "bg-warning-soft text-danger" : "text-muted"}`}>
+              {n < 0 ? `Thừa ${-n}` : n}
             </div>
           );
         })}
@@ -2052,12 +2058,14 @@ export default function RatesCalendar() {
             </div>
             {days.map((date, i) => {
               const n = left[i] ?? 0;
+              const detail = availabilityByType[t.id]?.[i];
               return (
                 <div
                   key={date}
+                  title={availabilityTitle(detail)}
                   className={`border-b border-l border-[var(--nui-bg)] px-2 py-2 text-center text-[12px] font-semibold tabular-nums ${n <= 0 ? "bg-warning-soft text-danger" : "text-muted"}`}
                 >
-                  {n}
+                  {n < 0 ? `Thừa ${-n}` : n}
                 </div>
               );
             })}
@@ -2086,7 +2094,7 @@ export default function RatesCalendar() {
                 </div>
                 <div className="whitespace-nowrap text-[11px] font-medium text-muted">
                   Giá bán (VNĐ)
-                  {ch.code === "website" ? " ★" : ch.code === "frontdesk" ? " ±0%" : pct !== undefined ? ` +${pct}%` : ""}
+                  {ch.code === "website" ? " ★" : ch.code === "frontdesk" ? " ±0%" : pct !== undefined ? ` ${signedPct(pct)}` : ""}
                 </div>
               </div>
               {days.map((date) => renderPriceCell(plan, date, ch.code, t.id))}
@@ -2136,9 +2144,9 @@ export default function RatesCalendar() {
                       key={date}
                       onClick={() => openInvForCell(chCode, t.id, date)}
                       className={`cursor-pointer border-b border-l border-[var(--nui-bg)] px-2 py-2 text-center text-[12px] font-semibold tabular-nums hover:bg-primary-soft/70 ${ib ? "bg-danger-soft text-danger" : n <= 0 ? "bg-warning-soft text-danger" : "text-ink"}`}
-                      title={ib ? "Kênh này đang đóng bán ngày này — bấm để xem/xoá đóng bán" : n <= 0 ? "Hết phòng — bấm để đóng/mở bán kênh này ngày này" : `Còn ${n} phòng — bấm để đóng bán kênh này ngày này`}
+                      title={ib ? "Kênh này đang đóng bán ngày này — bấm để xem/xoá đóng bán" : n < 0 ? availabilityTitle(availabilityByType[t.id]?.[i]) : n === 0 ? "Hết phòng — bấm để đóng/mở bán kênh này ngày này" : `Còn ${n} phòng — bấm để đóng bán kênh này ngày này`}
                     >
-                      {ib ? <span className="text-[11px]">ĐÓNG BÁN</span> : n}
+                      {ib ? <span className="text-[11px]">ĐÓNG BÁN</span> : n < 0 ? `Thừa ${-n}` : n}
                     </div>
                   );
                 })}
@@ -2164,13 +2172,13 @@ export default function RatesCalendar() {
               className="rounded bg-primary-soft px-1.5 py-0.5 text-[11px] font-bold text-primary hover:bg-primary hover:text-white"
               title="Bấm để đổi % cộng thêm của kênh này"
             >
-              {pct !== undefined ? `+${pct}%` : "±0%"}
+              {pct !== undefined ? signedPct(pct) : "±0%"}
             </button>
           )}
           {dirtyChannels.has(channelCode) && <span className="text-warning" title="Có thay đổi chưa đẩy lên Channex">●</span>}
           {!isBase && (
             <span className="text-xs text-muted">
-              Giá tự tính từ giá gốc {pct !== undefined ? `+${pct}%` : "±0%"} — bấm ô để đặt giá riêng.
+              Giá tự tính từ giá gốc {pct !== undefined ? signedPct(pct) : "±0%"} — bấm ô để đặt giá riêng.
             </span>
           )}
         </div>

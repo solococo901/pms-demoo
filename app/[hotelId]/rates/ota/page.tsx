@@ -1,4 +1,5 @@
 "use client";
+// REG40FIX-20261216 — go -100 khong bi bien thanh +100; % <=-100 chan luu.
 // OTA8 — app/[hotelId]/rates/ota/page.tsx (Gia kenh ban)
 // OTA9: cac loai phong hien theo tab (1 tab 1 loai phong),
 // thay cho cac the xep chong; tab cach nhau 10px, nhieu loai
@@ -99,6 +100,7 @@ export default function OtaPage() {
   const [viewDate, setViewDate] = useState(todayStr());
   // Tab theo loai phong: rong = loai phong dau tien trong danh sach.
   const [tabType, setTabType] = useState("");
+  const [pctText, setPctText] = useState<{ key: string; text: string } | null>(null); // REG40FIX-20261216
 
   const dirty = useMemo(() => JSON.stringify(drafts) !== JSON.stringify(saved), [drafts, saved]);
   const changedCount = useMemo(
@@ -244,7 +246,7 @@ export default function OtaPage() {
       if (!d) continue;
       const s = saved[t.id];
       if (JSON.stringify(d) === JSON.stringify(s)) continue;
-      if (d.mode === "pct" && d.pct <= -100) {
+      if (d.mode === "pct" && (!Number.isFinite(d.pct) || d.pct <= -100)) {
         setErr(`% của ${t.name} phải lớn hơn -100% (nếu không giá kênh sẽ bằng 0 hoặc âm).`);
         setSaving(false);
         return;
@@ -321,6 +323,10 @@ export default function OtaPage() {
   const activeChanged = JSON.stringify(activeDraft) !== JSON.stringify(activeSaved);
   const activeBase = activeType ? basePriceOn(periods, activeType.id, viewDate) : 0;
   const activePrice = channelPrice(activeBase, activeDraft.mode, activeDraft.pct);
+  const pctKey = `${channel}|${activeType?.id ?? ""}`;
+  const pctInputText = pctText?.key === pctKey ? pctText.text : String(activeDraft.pct);
+  const pctInputError = activeDraft.mode !== "pct" ? "" : pctInputText.trim() === "" || pctInputText.trim() === "-" || pctInputText.trim() === "-." ? "Nhập % hợp lệ." : !Number.isFinite(Number(pctInputText)) ? "Nhập % là số." : Number(pctInputText) <= -100 ? "% phải lớn hơn -100% (nếu không giá kênh sẽ bằng 0 hoặc âm)." : "";
+  const setActivePct = (pct: number) => { if (!activeType) return; setPctText({ key: pctKey, text: String(pct) }); setDraft(activeType.id, { pct }); };
   const activeList = activeType ? periods.filter((p) => p.roomTypeId === activeType.id).sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0)) : [];
 
   if (loading) {
@@ -344,9 +350,9 @@ export default function OtaPage() {
         <div className="flex flex-col items-end gap-1.5">
           <button
             onClick={confirmSave}
-            disabled={!dirty || saving}
+            disabled={!dirty || saving || !!pctInputError}
             className="cb-btn-primary px-5 py-2.5 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50"
-            title={dirty ? "Lưu cách tính giá đã đổi vào cơ sở dữ liệu" : "Chưa có thay đổi nào để lưu"}
+            title={pctInputError || (dirty ? "Lưu cách tính giá đã đổi vào cơ sở dữ liệu" : "Chưa có thay đổi nào để lưu")}
           >
             {saving ? "Đang lưu…" : "Xác nhận"}
           </button>
@@ -464,22 +470,23 @@ export default function OtaPage() {
                     <span className="inline-flex items-center gap-1">
                       <button
                         type="button"
-                        onClick={() => setDraft(activeType.id, { pct: Math.max(-99, activeDraft.pct - 1) })}
+                        onClick={() => setActivePct(Math.max(-99, activeDraft.pct - 1))}
                         className="flex h-8 w-8 items-center justify-center rounded-full border border-line bg-surface text-activeBase font-bold text-ink transition-colors hover:border-primary hover:text-primary"
                         title="Giảm 1%"
                       >
                         −
                       </button>
                       <input
-                        type="number"
-                        value={activeDraft.pct}
-                        onChange={(e) => setDraft(activeType.id, { pct: Number(e.target.value) || 0 })}
+                        type="text"
+                        inputMode="decimal"
+                        value={pctInputText}
+                        onChange={(e) => { const text = e.target.value; setPctText({ key: pctKey, text }); if (/^-?\d+(\.\d+)?$/.test(text.trim())) setDraft(activeType.id, { pct: Number(text) }); }}
                         className="cb-input-pill w-20 px-2 py-1.5 text-center text-activeBase font-bold tabular-nums [-moz-appearance:textfield] [appearance:textfield] [&::-webkit-outer-spin-button]:m-0 [&::-webkit-outer-spin-button]:[-webkit-appearance:none] [&::-webkit-inner-spin-button]:m-0 [&::-webkit-inner-spin-button]:[-webkit-appearance:none]"
                         aria-label="% cộng thêm"
                       />
                       <button
                         type="button"
-                        onClick={() => setDraft(activeType.id, { pct: activeDraft.pct + 1 })}
+                        onClick={() => setActivePct(activeDraft.pct + 1)}
                         className="flex h-8 w-8 items-center justify-center rounded-full border border-line bg-surface text-activeBase font-bold text-ink transition-colors hover:border-primary hover:text-primary"
                         title="Tăng 1%"
                       >
@@ -492,7 +499,7 @@ export default function OtaPage() {
                         <button
                           key={q}
                           type="button"
-                          onClick={() => setDraft(activeType.id, { pct: q })}
+                          onClick={() => setActivePct(q)}
                           className={`rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${activeDraft.pct === q ? "bg-primary text-white" : "border border-line bg-surface text-ink hover:border-primary hover:text-primary"}`}
                         >
                           {q > 0 ? `+${q}%` : `${q}%`}
@@ -503,6 +510,7 @@ export default function OtaPage() {
                       {fmt(activeBase)} {activeDraft.pct > 0 ? "+" : ""}{activeDraft.pct}% = <b className="text-activeBase text-ink tabular-nums">{fmt(activePrice)}</b>
                     </span>
                   </div>
+                  {pctInputError && <p className="mt-2 text-xs font-semibold text-danger">{pctInputError}</p>}
                   <p className="mt-2 text-xs text-[var(--cb-muted)]">% ≤ −100% sẽ làm giá bằng 0 hoặc âm nên không cho lưu. Giá sửa tay (nhập riêng từng ngày ở Lịch giá) luôn thắng % này.</p>
                 </div>
               )}

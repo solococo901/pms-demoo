@@ -1,3 +1,4 @@
+// REG40FIX-20261216 — % kenh am/thap phan giu dung dau.
 // CASE40FIX3-20261215 — AR khach bo di theo tung Folio, bu so du thua, nhan khach ro rang.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
 // CASE38FIX-20261215 — nhan nguon kenh dong bo wizard/danh sach/chi tiet/in.
@@ -380,7 +381,7 @@ export const getFormula = (id?: string): PriceFormula | undefined => {
   if (!id) return undefined;
   const found = PRICE_FORMULAS.find((f) => f.id === id);
   if (found) return found;
-  const m = /^f-(plus|minus)(\d+)$/.exec(id);
+  const m = /^f-(plus|minus)(\d+(?:\.\d+)?)$/.exec(id); // REG40FIX-20261216: % thap phan giu dung dau
   if (!m) return undefined;
   const value = m[1] === "plus" ? Number(m[2]) : -Number(m[2]);
   return { id, name: value >= 0 ? `Cao hơn gói gốc ${value}%` : `Rẻ hơn gói gốc ${-value}%`, kind: "percent", value };

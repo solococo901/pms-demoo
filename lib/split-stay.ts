@@ -1,3 +1,4 @@
+// REG40FIX-20261216 — doan dang o tra phong toan ky o chi tiet.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
 // CASE37FIX-20261215 — tien phong cho ghi khong khoa gia tach ky.
 // CASE24FIX-20261213 — so du doan gom thue cong them tren doanh thu phong.
@@ -632,7 +633,7 @@ export function splitCheckOutBlock(booking: Reservation, all: Reservation[], fol
   const segs = activeSegmentsOf(booking, all);
   if (segs.length <= 1) return null;
   if (nextSegment(booking, all))
-    return "Khách còn đoạn ở tiếp theo (tách kỳ) — vào trang chi tiết đơn để Chuyển phòng, không trả phòng ở đây.";
+    return "Khách còn đoạn ở tiếp theo (tách kỳ) — vào chi tiết đơn để Chuyển phòng, hoặc Trả phòng toàn kỳ / Khách bỏ đi còn nợ ở đoạn đang ở.";
   // Chi no khach tai quay ca ky moi day sang chi tiet thu tien; tien
   // phong kenh thu ho khong chan, no khach chuyen AR cu khong tru.
   const deskDueOf = (seg: Reservation) => {
