@@ -1,10 +1,11 @@
+// FOLIOFIX4-20261216 — phan bo hoa don chinh xac tung dong, bo Cong no.
 // CASE38FIX4-20261215 — tach con thieu hoa don kenh/quay.
 // CASE37FIX2-20261215 — dong bo da thanh toan hoa don theo tien thu cua folio.
 // Chua co tien phan bo thi hoa don tung phan giu danh dau tay A3.
 import type { FolioItem, Invoice, InvoiceLine } from "@/lib/mock-data";
 
 export const INVOICE_PAYMENT_SYNC_MARKER = "__invoice_payment_sync__";
-const EPS = 1;
+const EPS = 0;
 
 export type InvoicePaymentState = {
   invoiceId: string;
@@ -73,7 +74,7 @@ export function allocateInvoicePayments(opts: {
     if (folioInvoices.length === 0) continue;
     // Thu +, hoan -, dong da huy khong tinh; phan bo hoa don cu truoc.
     let remainingPaid = Math.max(0, opts.items
-      .filter((f) => !f.voided && f.method && (f.folioId ?? opts.firstFolioId) === folioId)
+      .filter((f) => !f.voided && f.method && f.method !== "direct_bill" && (f.folioId ?? opts.firstFolioId) === folioId)
       .reduce((sum, f) => sum + f.amount, 0));
     for (const inv of folioInvoices) {
       const total = Math.max(0, inv.totalAmount);
@@ -115,7 +116,7 @@ function invoiceGrossSplit(inv: Invoice): { channel: number; desk: number } {
   for (const l of inv.lines) {
     if (l.type === INVOICE_PAYMENT_SYNC_MARKER || l.type === "VAT 8%") continue;
     const net = l.debit - l.credit;
-    if (l.type === "Tiền phòng" || l.type === "Doanh thu phòng" || l.name.startsWith("Điều chỉnh giảm — Tiền phòng")) channel += net;
+    if (l.type === "Tiền phòng" || l.type === "Doanh thu phòng" || l.type === "Thuế cộng thêm" || l.name.startsWith("Điều chỉnh giảm — Tiền phòng") || l.name.startsWith("Điều chỉnh giảm — Doanh thu phòng") || l.name.startsWith("Điều chỉnh giảm — Phí huỷ") || l.name.startsWith("Điều chỉnh giảm — Phí không đến")) channel += net;
     else desk += net;
   }
   // Dong am/dieu chinh khong lam phan nao am; tong giu dung totalAmount.
@@ -132,9 +133,9 @@ export function invoiceChannelDeskSplit(opts: {
   const folioId = invoiceFolioIdOf(opts.invoice, opts.items, opts.firstFolioId);
   const live = opts.invoices.filter((i) => i.kind === "invoice" && i.status !== "voided" && invoiceFolioIdOf(i, opts.items, opts.firstFolioId) === folioId)
     .slice().sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : 1));
-  const folioItems = opts.items.filter((f) => !f.voided && f.method && (f.folioId ?? opts.firstFolioId) === folioId);
-  let channelPool = Math.max(0, folioItems.filter((f) => f.label.startsWith("Kênh trả tiền")).reduce((a, f) => a + f.amount, 0));
-  let deskPool = Math.max(0, folioItems.filter((f) => !f.label.startsWith("Kênh trả tiền")).reduce((a, f) => a + f.amount, 0));
+  const folioItems = opts.items.filter((f) => !f.voided && f.method && f.method !== "direct_bill" && (f.folioId ?? opts.firstFolioId) === folioId);
+  let channelPool = Math.max(0, folioItems.filter((f) => f.paymentSource === "channel" || (!f.paymentSource && f.label.startsWith("Kênh trả tiền"))).reduce((a, f) => a + f.amount, 0));
+  let deskPool = Math.max(0, folioItems.filter((f) => !(f.paymentSource === "channel" || (!f.paymentSource && f.label.startsWith("Kênh trả tiền")))).reduce((a, f) => a + f.amount, 0));
   for (const inv of live) {
     const g = invoiceGrossSplit(inv);
     const channelPaid = Math.min(g.channel, channelPool);

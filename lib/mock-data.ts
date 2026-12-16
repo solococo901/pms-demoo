@@ -1,3 +1,4 @@
+// FOLIOFIX4-20261216 — nguon tien, dong thu goc va loai dieu chinh co cau truc.
 // REG40FIX-20261216 — % kenh am/thap phan giu dung dau.
 // CASE40FIX3-20261215 — AR khach bo di theo tung Folio, bu so du thua, nhan khach ro rang.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -1091,6 +1092,9 @@ export type FolioItem = {
   taxAmount?: number; // VAT da luu luc ghi dong (FIN2): dong dich vu = VAT10 cong them; dong tien phong/doanh thu phong = VAT8 tach ra; NULL = dong cu truoc FIN2 -> khong VAT10
   taxCode?: string; // ma thue cua taxAmount (vd VAT8, VAT10)
   transferId?: string | null; // SPLITFIX1: ma cap dong chuyen tien tach ky (folio_items.transfer_id) — dong ra + dong vao cung 1 ma, khong nhan dien bang so doan trong nhan nua
+  paymentSource?: "channel" | "counter" | null; // FOLIOFIX4: tien kenh hay tien khach tra tai quay
+  originalItemId?: string | null; // FOLIOFIX4: dong thu goc cua dong hoan
+  adjustmentTarget?: "room" | "service" | "manual" | "cancel" | "noshow" | null; // FOLIOFIX4: phan VAT nao bi giam
 };
 
 // ---------- Thue / phi (FIN2, kieu Cloudbeds) ----------

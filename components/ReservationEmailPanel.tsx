@@ -1,4 +1,5 @@
 "use client";
+// FOLIOFIX4-20261216 — gui lai thu cong luon tao dong nhat ky moi; Folio dung dung Folio da chon.
 // EMAIL5FIX-20261216 — Cloudbeds: ACTIONS Email + Email Messages; mau lay tu Cai dat email.
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { emailApi, emailAttachmentLabel, emailKindLabel, emailStatusLabel, type EmailMessage } from "@/lib/email-client";
@@ -8,7 +9,7 @@ export type EmailComposeMode = "folio" | "custom" | "invoice" | "confirmation";
 type CommonProps = { hotelId: string; reservationId: string; guestName: string; guestEmail?: string; latestInvoiceId?: string; latestInvoiceNumber?: string };
 const fmtTime = (iso?: string | null) => iso ? new Date(iso).toLocaleString("vi-VN") : "";
 
-export function EmailComposeModal(props: CommonProps & { mode: EmailComposeMode | null; folioSummary: string; onClose: () => void; onSent: () => void }) {
+export function EmailComposeModal(props: CommonProps & { mode: EmailComposeMode | null; folioSummary: string; folioId?: string; folioName?: string; folioTotal?: number; folioPaid?: number; folioBalance?: number; onClose: () => void; onSent: () => void }) { // FOLIOFIX4-20261216
   const { showToast } = useToast();
   const [recipient, setRecipient] = useState("");
   const [subject, setSubject] = useState("");
@@ -23,11 +24,21 @@ export function EmailComposeModal(props: CommonProps & { mode: EmailComposeMode 
     void emailApi({ action: "status", hotelId: props.hotelId }).then((result) => {
       const st = result.settings;
       if (!st || !props.mode) return;
+      const hotelName = result.hotel?.name ?? "";
+      const money = (n?: number) => n == null ? "" : n.toLocaleString("vi-VN");
       const fill = (text: string) => text
         .split("{{guest_name}}").join(props.guestName)
+        .split("{{hotel_name}}").join(hotelName)
         .split("{{booking_code}}").join(props.reservationId)
         .split("{{reservation_id}}").join(props.reservationId)
         .split("{{invoice_number}}").join(props.latestInvoiceNumber ?? "")
+        .split("{{folio_name}}").join(props.folioName ?? "")
+        .split("{{folio_total}}").join(money(props.folioTotal))
+        .split("{{folio_paid}}").join(money(props.folioPaid))
+        .split("{{folio_balance}}").join(money(props.folioBalance))
+        .split("{{total}}").join(props.mode === "folio" ? money(props.folioTotal) : "{{total}}")
+        .split("{{paid_amount}}").join(props.mode === "folio" ? money(props.folioPaid) : "{{paid_amount}}")
+        .split("{{balance}}").join(props.mode === "folio" ? money(props.folioBalance) : "{{balance}}")
         .split("{{folio_summary}}").join(props.folioSummary);
       if (props.mode === "folio") { setSubject(fill(st.folioSubject)); setBody(fill(st.folioBody)); }
       else if (props.mode === "invoice") { setSubject(fill(st.invoiceSubject)); setBody(fill(st.invoiceBody)); }
@@ -47,17 +58,19 @@ export function EmailComposeModal(props: CommonProps & { mode: EmailComposeMode 
       setSubject(`Thông tin đơn ${props.reservationId}`);
       setBody(`Kính chào ${props.guestName},\n\n`);
     }
-  }, [props.mode, props.hotelId, props.guestEmail, props.guestName, props.reservationId, props.latestInvoiceId, props.latestInvoiceNumber, props.folioSummary]);
+  }, [props.mode, props.hotelId, props.guestEmail, props.guestName, props.reservationId, props.latestInvoiceId, props.latestInvoiceNumber, props.folioSummary, props.folioName, props.folioTotal, props.folioPaid, props.folioBalance]);
   if (!props.mode) return null;
   const title = props.mode === "folio" ? "Email Folio" : props.mode === "invoice" ? "Email Invoice" : props.mode === "confirmation" ? "Email Confirmation" : "Compose Message";
+  const recipientOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient.trim());
+  const canSend = recipientOk && !!subject.trim() && !!body.trim() && !(props.mode === "invoice" && !props.latestInvoiceId);
   async function send() {
-    if (!recipient.trim() || !subject.trim() || !body.trim()) { showToast("Điền đủ email người nhận, tiêu đề và nội dung trước khi gửi.", "error"); return; }
+    if (!canSend) { showToast("Điền đúng email người nhận, tiêu đề và nội dung trước khi gửi.", "error"); return; }
     setBusy(true);
     const action = props.mode === "invoice" ? "invoice" : props.mode === "confirmation" ? "confirmation" : "compose";
-    const result = await emailApi({ action, hotelId: props.hotelId, reservationId: props.reservationId, recipient: recipient.trim(), subject: subject.trim(), body: body.trim(), kind: props.mode === "folio" ? "folio" : "custom", invoiceId: props.mode === "invoice" || attachInvoice ? props.latestInvoiceId : undefined, attachInvoiceId: props.mode !== "invoice" && attachInvoice ? props.latestInvoiceId : undefined, force: true });
+    const result = await emailApi({ action, hotelId: props.hotelId, reservationId: props.reservationId, recipient: recipient.trim(), subject: subject.trim(), body: body.trim(), kind: props.mode === "folio" ? "folio" : "custom", invoiceId: props.mode === "invoice" || attachInvoice ? props.latestInvoiceId : undefined, attachInvoiceId: props.mode !== "invoice" && attachInvoice ? props.latestInvoiceId : undefined, force: true, manual: true, folioId: props.folioId, folioName: props.folioName, folioSummary: props.folioSummary, folioTotal: props.folioTotal, folioPaid: props.folioPaid, folioBalance: props.folioBalance }); // FOLIOFIX4-20261216
     setBusy(false);
     if (!result.ok) { showToast(result.error ?? "Gửi email không thành công.", "error"); props.onSent(); return; }
-    showToast(result.skipped ? "Email này đã gửi trước đó, hệ thống không gửi trùng." : "Đã gửi email tới khách.", "success");
+    showToast(result.skipped ? "Mẫu email đang tắt nên hệ thống không gửi; lần thử đã ghi trong Email Messages." : "Đã gửi email tới khách.", result.skipped ? "error" : "success");
     props.onSent(); props.onClose();
   }
   return (
@@ -68,11 +81,11 @@ export function EmailComposeModal(props: CommonProps & { mode: EmailComposeMode 
           <button onClick={props.onClose} className="rounded-lg px-2 py-1 text-xl text-muted transition hover:bg-surface-muted hover:text-ink active:scale-95" aria-label="Đóng">✕</button>
         </div>
         <div className="mt-4 space-y-3 text-sm">
-          <label className="block font-medium text-ink">To<input value={recipient} onChange={(e) => setRecipient(e.target.value)} type="email" placeholder="email@khach.com" className="mt-1 w-full rounded-lg border border-line px-3 py-2 font-normal text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20" /></label>
+          <label className="block font-medium text-ink">To<input value={recipient} onChange={(e) => setRecipient(e.target.value)} type="email" placeholder="email@khach.com" className="mt-1 w-full rounded-lg border border-line px-3 py-2 font-normal text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20" />{recipient.trim() !== "" && !recipientOk && <span className="mt-1 block text-xs font-normal text-danger">Email người nhận chưa đúng định dạng.</span>}{recipient.trim() === "" && <span className="mt-1 block text-xs font-normal text-warning">Nhập email người nhận trước khi gửi.</span>}</label>
           <label className="block font-medium text-ink">Subject<input value={subject} onChange={(e) => setSubject(e.target.value)} className="mt-1 w-full rounded-lg border border-line px-3 py-2 font-normal text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20" /></label>
           <label className="block font-medium text-ink">Message<textarea value={body} onChange={(e) => setBody(e.target.value)} rows={10} className="mt-1 w-full rounded-lg border border-line px-3 py-2 font-normal text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20" /></label>
-          <p className="text-xs text-muted">Layout, logo và màu lấy từ Cài đặt → Email khách hàng. Biến {"{{check_in}}"}, {"{{check_out}}"}, {"{{room_type}}"}, {"{{total}}"}, {"{{balance}}"} sẽ tự thay khi gửi.</p>
-          {props.mode !== "invoice" && props.latestInvoiceId && (
+          <p className="text-xs text-muted">Layout, logo và màu lấy từ Cài đặt → Email khách hàng. Biến {"{{hotel_name}}"}, {"{{check_in}}"}, {"{{check_out}}"}, {"{{room_type}}"}, {"{{total}}"}, {"{{balance}}"} sẽ tự thay khi gửi. Gửi tay luôn gửi bản mới và ghi một dòng nhật ký mới.</p>
+          {props.mode !== "invoice" && props.mode !== "confirmation" && props.latestInvoiceId && (
             <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-line px-3 py-2 transition hover:bg-surface-muted active:scale-[0.99]">
               <input type="checkbox" checked={attachInvoice} onChange={(e) => setAttachInvoice(e.target.checked)} className="h-4 w-4" /><span>Đính kèm hoá đơn PDF {props.latestInvoiceNumber}</span>
             </label>
@@ -81,7 +94,7 @@ export function EmailComposeModal(props: CommonProps & { mode: EmailComposeMode 
         </div>
         <div className="mt-5 flex justify-end gap-2">
           <button onClick={props.onClose} disabled={busy} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Cancel</button>
-          <button onClick={() => void send()} disabled={busy || (props.mode === "invoice" && !props.latestInvoiceId)} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">{busy ? "Đang gửi..." : "Send Email"}</button>
+          <button onClick={() => void send()} disabled={busy || !canSend} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">{busy ? "Đang gửi..." : "Send Email"}</button>
         </div>
       </div>
     </div>

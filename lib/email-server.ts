@@ -1,3 +1,4 @@
+// FOLIOFIX4-20261216 — ghi nhat ky ca loi truoc SMTP/PDF; tong Folio gom dich vu/VAT/AR; PDF hoa don day du.
 // EMAIL5FIX-20261216 — SMTP + xac nhan CityHouse Booking PDF/HTML theo mau.
 // Mat khau ung dung doc tu SMTP_PASS trong .env.local/VPS, khong gui xuong trinh duyet.
 import fs from "fs";
@@ -6,6 +7,7 @@ import nodemailer from "nodemailer";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { EmailKind, EmailMessage, EmailSettings } from "@/lib/email-client";
 import { normalizeEmailLayouts, renderEmailContent, sanitizeEmailHtml, type EmailTemplateKey } from "@/lib/email-layout";
+import { formatMoneyExact } from "@/lib/money"; // FOLIOFIX4-20261216
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
 const ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "";
@@ -160,8 +162,7 @@ export function bodyToHtml(body: string): string {
   return `<div style="font-family:Arial,sans-serif;color:#17293e;font-size:15px;max-width:640px;margin:0 auto;padding:24px">${paragraphs}</div>`;
 }
 
-export const fmtMoney = (amount: number, currency = "VND") =>
-  currency === "VND" ? `${Math.round(amount).toLocaleString("vi-VN")} VND` : `${amount.toLocaleString("en-US")} ${currency}`;
+export const fmtMoney = (amount: number, currency = "VND") => formatMoneyExact(amount, currency); // FOLIOFIX4-20261216
 
 export const fmtDate = (iso: string) => {
   const d = String(iso).slice(0, 10).split("-");
@@ -241,11 +242,12 @@ export async function sendLoggedEmail(input: SendLoggedInput): Promise<{ ok: boo
   }
 
   const attempts = Number(row.attempts ?? 0) + 1;
-  await input.svc.from("email_messages").update({
+  const { error: sendingError } = await input.svc.from("email_messages").update({
     status: "sending", attempts, error: null, recipient, subject: input.subject,
     metadata: { ...((row.metadata as Record<string, unknown>) ?? {}), ...(input.metadata ?? {}), body: String((input.metadata as Row | undefined)?.body ?? input.body), attachments: (input.attachments ?? []).map((a) => ({ filename: a.filename, contentType: a.contentType, size: a.content.length })) },
     updated_at: new Date().toISOString(),
   }).eq("id", row.id);
+  if (sendingError) return { ok: false, error: "Chưa cập nhật được nhật ký email nên chưa gửi: " + sendingError.message, message: messageFromRow(row) }; // FOLIOFIX4-20261216
 
   const cfg = smtpConfig();
   try {
@@ -268,21 +270,48 @@ export async function sendLoggedEmail(input: SendLoggedInput): Promise<{ ok: boo
       attachments: input.attachments,
     });
     if (!info.accepted || info.accepted.length === 0) throw new Error("Máy chủ SMTP không chấp nhận email người nhận.");
-    const { data } = await input.svc.from("email_messages").update({
+    const { data, error: sentLogError } = await input.svc.from("email_messages").update({
       status: "sent",
       provider_message_id: info.messageId ?? null,
       error: null,
       sent_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     }).eq("id", row.id).select("*").single();
-    return { ok: true, message: data ? messageFromRow(data as Row) : undefined };
+    return { ok: true, message: data ? messageFromRow(data as Row) : { ...messageFromRow(row), status: "sent", error: sentLogError ? `Email đã gửi nhưng chưa cập nhật được nhật ký: ${sentLogError.message}` : null } }; // FOLIOFIX4-20261216
   } catch (e) {
     const error = e instanceof Error ? e.message : "Gửi email thất bại.";
-    const { data } = await input.svc.from("email_messages").update({
+    const { data, error: failedLogError } = await input.svc.from("email_messages").update({
       status: "failed", error, updated_at: new Date().toISOString(),
     }).eq("id", row.id).select("*").single();
-    return { ok: false, error, message: data ? messageFromRow(data as Row) : undefined };
+    return { ok: false, error: failedLogError ? `${error} (chưa cập nhật được nhật ký: ${failedLogError.message})` : error, message: data ? messageFromRow(data as Row) : { ...messageFromRow(row), status: "failed", error } }; // FOLIOFIX4-20261216
   }
+}
+
+// FOLIOFIX4-20261216: loi truoc khi vao sendLoggedEmail van phai co dong failed.
+export async function logFailedEmail(input: {
+  svc: SupabaseClient; hotelId: string; accountId: string; reservationId?: string | null; invoiceId?: string | null;
+  kind: EmailKind; recipient: string; subject: string; body?: string; error: string;
+  createdBy?: string | null; metadata?: Record<string, unknown>; existingMessageId?: string;
+}): Promise<{ ok: false; error: string; message?: EmailMessage }> {
+  const metadata = { ...(input.metadata ?? {}), body: input.body ?? String((input.metadata as Row | undefined)?.body ?? "") };
+  if (input.existingMessageId) {
+    const { data: old } = await input.svc.from("email_messages").select("*").eq("id", input.existingMessageId).maybeSingle();
+    const attempts = Number((old as Row | null)?.attempts ?? 0) + 1;
+    const { data } = await input.svc.from("email_messages").update({
+      status: "failed", error: input.error, attempts, recipient: input.recipient || String((old as Row | null)?.recipient ?? ""),
+      subject: input.subject || String((old as Row | null)?.subject ?? ""), metadata: { ...(((old as Row | null)?.metadata as Record<string, unknown>) ?? {}), ...metadata },
+      updated_at: new Date().toISOString(),
+    }).eq("id", input.existingMessageId).select("*").single();
+    return { ok: false, error: input.error, message: data ? messageFromRow(data as Row) : undefined };
+  }
+  const { data, error } = await input.svc.from("email_messages").insert({
+    hotel_id: input.hotelId, account_id: input.accountId, reservation_id: input.reservationId ?? null,
+    invoice_id: input.invoiceId ?? null, kind: input.kind, recipient: input.recipient || "(chưa có email)",
+    subject: input.subject || "(chưa có tiêu đề)", status: "failed", error: input.error, attempts: 1,
+    metadata, created_by: input.createdBy ?? null,
+  }).select("*").single();
+  if (error || !data) return { ok: false, error: `${input.error} (chưa ghi được nhật ký: ${error?.message ?? "không rõ"})` };
+  return { ok: false, error: input.error, message: messageFromRow(data as Row) };
 }
 
 export async function writeServerAudit(svc: SupabaseClient, input: {
@@ -303,13 +332,14 @@ export async function writeServerAudit(svc: SupabaseClient, input: {
 }
 
 export async function reservationEmailContext(svc: SupabaseClient, reservation: Row, hotel: Row) {
-  const [{ data: roomType }, { data: rooms }, { data: ratePlan }, { data: folioItems }] = await Promise.all([
+  const [{ data: roomType }, { data: rooms }, { data: ratePlan }, { data: folioItems }, { data: arEntries }] = await Promise.all([
     svc.from("room_types").select("name").eq("id", reservation.room_type_id).maybeSingle(),
     svc.from("reservation_rooms").select("room_number").eq("reservation_id", reservation.id),
     reservation.rate_plan_id
       ? svc.from("rate_plans").select("name,public_name,cancellation_policy").eq("id", reservation.rate_plan_id).maybeSingle()
       : Promise.resolve({ data: null }),
-    svc.from("folio_items").select("kind,label,amount,voided").eq("reservation_id", reservation.id),
+    svc.from("folio_items").select("kind,label,amount,voided,method,tax_amount,folio_id,payment_source,adjustment_target").eq("reservation_id", reservation.id),
+    svc.from("ar_entries").select("amount,folio_id,folio_name,debtor_type").eq("reservation_id", reservation.id),
   ]);
   const currency = String(hotel.currency ?? "VND");
   const profile = (hotel.profile && typeof hotel.profile === "object" ? hotel.profile : {}) as Row;
@@ -317,10 +347,16 @@ export async function reservationEmailContext(svc: SupabaseClient, reservation: 
   const paid = Number(reservation.paid_amount ?? 0);
   const balance = Math.max(0, total - paid);
   const nights = Math.max(0, Math.round((new Date(String(reservation.check_out)).getTime() - new Date(String(reservation.check_in)).getTime()) / 86400000));
-  const discount = ((folioItems ?? []) as Row[])
-    .filter((item) => !item.voided && item.kind === "adjustment" && Number(item.amount ?? 0) < 0
-      && String(item.label ?? "").startsWith("Điều chỉnh giảm — Tiền phòng"))
-    .reduce((sum, item) => sum + Number(item.amount ?? 0), 0);
+  const liveItems = ((folioItems ?? []) as Row[]).filter((item) => !item.voided);
+  const discount = liveItems
+    .filter((item) => item.kind === "adjustment" && Number(item.amount ?? 0) < 0
+      && (item.adjustment_target === "room" || item.adjustment_target === "manual" || item.adjustment_target === "cancel" || item.adjustment_target === "noshow" || (!item.adjustment_target && String(item.label ?? "").startsWith("Điều chỉnh giảm — Tiền phòng"))))
+    .reduce((sum, item) => sum + Number(item.amount ?? 0) + Number(item.tax_amount ?? 0), 0); // FOLIOFIX4-20261216: giam tong gom VAT
+  const extrasNet = liveItems.filter((i) => !i.method && i.kind !== "room").reduce((sum, i) => sum + Number(i.amount ?? 0), 0);
+  const serviceVat = liveItems.filter((i) => !i.method && i.kind !== "room" && i.kind !== "room_revenue" && i.adjustment_target !== "room" && i.adjustment_target !== "manual" && i.adjustment_target !== "cancel" && i.adjustment_target !== "noshow").reduce((sum, i) => sum + Number(i.tax_amount ?? 0), 0);
+  const transferred = ((arEntries ?? []) as Row[]).reduce((sum, a) => sum + Number(a.amount ?? 0), 0);
+  const folioTotal = total + extrasNet + serviceVat;
+  const folioBalance = folioTotal - paid - transferred;
   const roomPrice = total - discount;
   const checkInDate = new Date(`${String(reservation.check_in).slice(0, 10)}T00:00:00Z`);
   const freeCancelDate = new Date(checkInDate.getTime() - 3 * 86400000).toISOString().slice(0, 10);
@@ -358,6 +394,11 @@ export async function reservationEmailContext(svc: SupabaseClient, reservation: 
     total_amount: fmtMoney(total, currency),
     paid_amount: fmtMoney(paid, currency),
     balance: fmtMoney(balance, currency),
+    folio_name: "",
+    folio_total: fmtMoney(folioTotal, currency),
+    folio_paid: fmtMoney(paid, currency),
+    folio_balance: fmtMoney(folioBalance, currency),
+    folio_summary: `Tổng Folio: ${fmtMoney(folioTotal, currency)}\nĐã thanh toán: ${fmtMoney(paid, currency)}\nĐã chuyển phải thu: ${fmtMoney(transferred, currency)}\nCòn nợ: ${fmtMoney(Math.max(0, folioBalance), currency)}`, // FOLIOFIX4-20261216
     payment_status: paymentStatus,
     cancellation_policy: cancellationPolicy,
     prepare_checkin: "",
@@ -414,29 +455,42 @@ export async function buildInvoicePdf(input: { invoice: Row; reservation: Row; h
   if (input.hotel.address) { draw(String(input.hotel.address), 48, 10); y -= 16; }
   y -= 10;
   draw(input.invoice.kind === "credit_note" ? "PHIẾU ĐIỀU CHỈNH" : "HOÁ ĐƠN", 48, 20, true); y -= 22;
-  draw(`Số ${input.invoice.number} · Ngày ${fmtDate(String(input.invoice.created_at ?? "").slice(0, 10))}`, 48, 11); y -= 24;
-  draw(`Khách: ${input.invoice.guest_name ?? input.reservation.guest_name ?? ""}`, 48, 11, true);
+  const invDate = (() => { try { return new Intl.DateTimeFormat("en-CA", { timeZone: String(input.hotel.timezone ?? "Asia/Ho_Chi_Minh"), year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(String(input.invoice.created_at ?? ""))); } catch { return String(input.invoice.created_at ?? "").slice(0, 10); } })();
+  draw(`Số ${input.invoice.number} · Ngày ${fmtDate(invDate)} · ${input.invoice.status === "paid" ? "Đã thanh toán" : input.invoice.status === "partial" ? "Thanh toán một phần" : input.invoice.status === "voided" ? "Đã huỷ" : "Chưa thanh toán"}`, 48, 11); y -= 24; // FOLIOFIX4-20261216
+  draw(`Khách: ${input.invoice.guest_name ?? input.reservation.guest_name ?? ""}${input.invoice.guest_tax_id || input.reservation.guest_tax_id ? ` · MST ${input.invoice.guest_tax_id ?? input.reservation.guest_tax_id}` : ""}`, 48, 11, true); // FOLIOFIX4-20261216
   draw(`Đơn: ${input.reservation.id}${input.rooms.length ? ` · Phòng ${input.rooms.join(", ")}` : ""}`, 320, 11); y -= 18;
   draw(`Nhận phòng: ${fmtDate(String(input.reservation.check_in))}`, 48, 11);
-  draw(`Trả phòng: ${fmtDate(String(input.reservation.check_out))}`, 320, 11); y -= 28;
+  draw(`Trả phòng: ${fmtDate(String(input.reservation.check_out))}`, 320, 11); y -= 18;
+  draw(`Nguồn: ${input.reservation.channel_code ?? ""} · Bên thu: ${input.reservation.payment_collector === "channel_collect" ? "Kênh thu hộ tiền phòng" : "Khách sạn tự thu"}`, 48, 10); y -= 24; // FOLIOFIX4-20261216
   draw("Ngày", 48, 10, true); draw("Diễn giải", 105, 10, true); draw("SL", 430, 10, true); draw("Thành tiền", 470, 10, true); y -= 8;
   page.drawLine({ start: { x: 48, y }, end: { x: 547, y }, thickness: 1, color: rgb(0.75, 0.8, 0.85) }); y -= 18;
   for (const line of lines) {
     if (line.type === "__invoice_payment_sync__") continue;
     newPageIfNeeded(22);
-    const amount = line.type === "VAT 8%" ? Math.max(Number(line.debit ?? 0), Number(line.credit ?? 0)) : Number(line.debit ?? 0) - Number(line.credit ?? 0);
+    const isInclusiveVat = String(line.type ?? "").startsWith("VAT") && line.type !== "VAT 10%";
+    const amount = isInclusiveVat ? (input.invoice.kind === "credit_note" ? -Math.max(Number(line.debit ?? 0), Number(line.credit ?? 0)) : Math.max(Number(line.debit ?? 0), Number(line.credit ?? 0))) : Number(line.debit ?? 0) - Number(line.credit ?? 0);
     draw(fmtDate(String(line.serviceDate ?? "")), 48, 10);
-    const label = `${line.name ?? ""}${line.notes ? ` — ${line.notes}` : ""}`;
-    draw(label.length > 58 ? label.slice(0, 57) + "…" : label, 105, 10);
+    const label = `${line.name ?? ""}${line.notes ? ` — ${line.notes}` : ""}${isInclusiveVat ? " (đã gồm trong giá)" : ""}`;
+    const words = label.split(" "); const wrapped: string[] = []; let cur = "";
+    for (const w of words) { if ((cur + " " + w).trim().length > 52 && cur) { wrapped.push(cur); cur = w; } else cur = (cur + " " + w).trim(); }
+    if (cur) wrapped.push(cur);
+    wrapped.forEach((part, idx) => { if (idx > 0) { newPageIfNeeded(16); } draw(part, 105, 10); if (idx < wrapped.length - 1) y -= 14; });
     draw(String(line.quantity ?? 1), 430, 10);
     const amountText = fmtMoney(amount, currency);
     draw(amountText, 547 - bold.widthOfTextAtSize(text(amountText), 10), 10);
-    y -= 18;
+    y -= 18; // FOLIOFIX4-20261216
   }
   y -= 8;
   page.drawLine({ start: { x: 330, y }, end: { x: 547, y }, thickness: 1, color: rgb(0.75, 0.8, 0.85) }); y -= 20;
   const total = Number(input.invoice.total_amount ?? 0);
   const paid = Number(input.invoice.paid_amount ?? 0);
+  const vatIncl = lines.filter((l) => String(l.type ?? "").startsWith("VAT") && l.type !== "VAT 10%").reduce((a, l) => a + (input.invoice.kind === "credit_note" ? -Math.max(Number(l.debit ?? 0), Number(l.credit ?? 0)) : Math.max(Number(l.debit ?? 0), Number(l.credit ?? 0))), 0);
+  const vatSvc = lines.filter((l) => l.type === "VAT 10%").reduce((a, l) => a + Number(l.debit ?? 0) - Number(l.credit ?? 0), 0);
+  const exclusive = lines.filter((l) => l.type === "Thuế cộng thêm").reduce((a, l) => a + Number(l.debit ?? 0) - Number(l.credit ?? 0), 0);
+  for (const [label, amount] of [["Tiền chưa thuế", total - vatIncl - vatSvc - exclusive], ["VAT tiền phòng (đã gồm)", vatIncl], ["VAT dịch vụ", vatSvc], ["Thuế cộng thêm", exclusive]] as [string, number][]) {
+    if (label !== "Tiền chưa thuế" && amount === 0) continue;
+    newPageIfNeeded(20); draw(label, 350, 10); const t = fmtMoney(amount, currency); draw(t, 547 - bold.widthOfTextAtSize(text(t), 10), 10); y -= 18;
+  } // FOLIOFIX4-20261216
   for (const [label, amount] of [["Tổng tiền", total], ["Đã thanh toán", paid], ["Còn lại", Math.max(0, total - paid)]] as [string, number][]) {
     newPageIfNeeded(20);
     draw(label, 350, 11, label === "Còn lại");

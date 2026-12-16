@@ -1,4 +1,5 @@
 "use client";
+// FOLIOFIX4-20261216 — AR ghi tien/xoa no/quyet dinh qua RPC nguyen tu; tien chinh xac.
 // CASE40FIX3-20261215 — AR khach bo di theo tung Folio; tong da thu/xoa no; mac dinh thu dung so con lai.
 
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -13,9 +14,9 @@ import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { DEFAULT_PAYMENT_METHODS, getChannelName, isChannelPayMethod, paymentMethodName, type ArEntry, type PaymentMethod } from "@/lib/mock-data";
-import { formatMoney } from "@/lib/money";
+import { formatMoneyExact } from "@/lib/money"; // FOLIOFIX4-20261216
+import { callFolioRpc } from "@/lib/folio-rpc"; // FOLIOFIX4-20261216
 import { validatePayment } from "@/lib/booking-rules";
-import { writeAuditLog } from "@/lib/audit-log";
 import { useToast } from "@/components/Toast";
 import { useCurrentRole } from "@/lib/current-role";
 import ConfirmDialog from "@/components/ConfirmDialog";
@@ -128,7 +129,7 @@ export default function ReceivablesPage() {
   const outstanding = entries.filter((e) => e.status === "open").reduce((a, e) => a + (e.amount - e.paidAmount), 0);
   const received = entries.reduce((a, e) => a + e.paidAmount, 0); // CASE40FIX3-20261215: tien da thu van tinh sau khi xoa phan con lai
   const writtenOff = entries.filter((e) => e.status === "void").reduce((a, e) => a + Math.max(0, e.amount - e.paidAmount), 0);
-  const debtorLabel = (e: ArEntry) => e.debtorType === "guest" ? `${e.debtorName}${e.folioName ? ` · ${e.folioName}` : ""} (khách bỏ đi)` : getChannelName(e.debtorName);
+  const debtorLabel = (e: ArEntry) => e.debtorType === "guest" ? `${e.debtorName}${e.folioName ? ` · ${e.folioName}` : ""} (khách bỏ đi)` : `${getChannelName(e.debtorName)}${e.folioName ? ` · ${e.folioName}` : ""}`; // FOLIOFIX4-20261216
   const openCount = entries.filter((e) => e.status === "open").length;
   const guestOutstanding = entries.filter((e) => e.status === "open" && e.debtorType === "guest").reduce((a, e) => a + e.amount - e.paidAmount, 0);
   const channelOutstanding = entries.filter((e) => e.status === "open" && e.debtorType !== "guest").reduce((a, e) => a + e.amount - e.paidAmount, 0);
@@ -141,53 +142,39 @@ export default function ReceivablesPage() {
     return [...m.entries()].sort((a, b) => b[1] - a[1]);
   }, [entries]);
 
+  function mergeAr(row: Record<string, unknown>) {
+    setEntries((prev) => prev.map((e) => e.id === String(row.id) ? {
+      ...e, amount: Number(row.amount), paidAmount: Number(row.paid_amount), status: row.status as ArEntry["status"],
+      folioId: row.folio_id ? String(row.folio_id) : e.folioId, folioName: row.folio_name ? String(row.folio_name) : e.folioName,
+      writeoffReason: row.writeoff_reason ? String(row.writeoff_reason) : e.writeoffReason,
+      compensationDecision: row.compensation_decision ? String(row.compensation_decision) : e.compensationDecision,
+      compensationNote: row.compensation_note ? String(row.compensation_note) : e.compensationNote,
+      settledAt: row.settled_at ? String(row.settled_at).slice(0, 10) : e.settledAt,
+    } : e));
+  }
+
   async function recordArPayment(entry: ArEntry) {
     const remaining = entry.amount - entry.paidAmount;
     if (payMethod === "direct_bill") { showToast("“Công nợ” không phải tiền đã thu — chọn hình thức thu thật.", "error"); return; }
     if (payAmount <= 0) return;
     const check = validatePayment(payAmount, remaining);
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-    const newPaid = entry.paidAmount + payAmount;
-    const settled = newPaid >= entry.amount;
-    const { error } = await supabase.from("ar_entries").update({
-      paid_amount: newPaid, status: settled ? "settled" : "open", settled_at: settled ? new Date().toISOString() : null,
-    }).eq("id", entry.id);
-    if (error) { showToast("Ghi tiền không thành công: " + error.message, "error"); return; }
-    setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, paidAmount: newPaid, status: settled ? "settled" : "open", settledAt: settled ? localToday() : e.settledAt } : e)));
-    setPayingId(null);
-    setPayAmount(0);
-    const info = resMap.get(entry.reservationId);
-    showToast(`Đã ghi tiền trả ${formatMoney(payAmount, currency)} (${paymentMethodName(payMethods, payMethod)}) — ${debtorLabel(entry)}.${settled ? " Khoản nợ đã nhận đủ." : ""}`); // CASE40FIX3-20261215
-    const log = await writeAuditLog({
-      hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "ar_payment", entityType: "ar_entry", entityId: entry.id,
-      summary: `Thu phải thu ${formatMoney(payAmount, currency)} (${paymentMethodName(payMethods, payMethod)}) — ${entry.debtorType === "guest" ? entry.debtorName : getChannelName(entry.debtorName)} · đơn ${entry.reservationId}${info ? ` · ${info.guestName}` : ""}`,
-      details: { reservationId: entry.reservationId, amount: payAmount, method: payMethod, debtorType: entry.debtorType, debtorName: entry.debtorName },
-    });
-    if (!log.ok) {
-      await supabase.from("ar_entries").update({ paid_amount: entry.paidAmount, status: entry.status, settled_at: entry.settledAt ?? null }).eq("id", entry.id);
-      setEntries((prev) => prev.map((e) => (e.id === entry.id ? entry : e)));
-      showToast("Không ghi được nhật ký thu phải thu nên đã hoàn tác khoản thu.", "error");
-    }
+    const { result, error } = await callFolioRpc("ar_record_payment_atomic", { arEntryId: entry.id, amount: payAmount, method: payMethod });
+    if (error || !result?.arEntry) { showToast("Ghi tiền không thành công: " + (error ?? "không có kết quả"), "error"); return; }
+    mergeAr(result.arEntry as Record<string, unknown>);
+    setPayingId(null); setPayAmount(0);
+    const settled = (result.arEntry as Record<string, unknown>).status === "settled";
+    showToast(`Đã ghi tiền trả ${formatMoneyExact(payAmount, currency)} (${paymentMethodName(payMethods, payMethod)}) — ${debtorLabel(entry)}.${settled ? " Khoản nợ đã nhận đủ." : ""}`, "success");
   }
 
   async function saveCompensationDecision(entry: ArEntry) {
     if (role !== "admin") { showToast("Chỉ admin/quản lí mới quyết định bồi thường.", "error"); return; }
     const note = decisionNote.trim();
     if (!note) { showToast("Nhập căn cứ quyết định bồi thường.", "error"); return; }
-    const previous = { compensation_decision: entry.compensationDecision ?? "pending_manager_decision", compensation_note: entry.compensationNote ?? null };
-    const { error } = await supabase.from("ar_entries").update({ compensation_decision: decision, compensation_note: note }).eq("id", entry.id);
-    if (error) { showToast("Chưa lưu được quyết định: " + error.message + " — chạy SQL CASE40FIX2 trước.", "error"); return; }
-    setEntries((prev) => prev.map((e) => e.id === entry.id ? { ...e, compensationDecision: decision, compensationNote: note } : e));
+    const { result, error } = await callFolioRpc("ar_compensation_atomic", { arEntryId: entry.id, decision, note });
+    if (error || !result?.arEntry) { showToast("Chưa lưu được quyết định: " + (error ?? "không có kết quả"), "error"); return; }
+    mergeAr(result.arEntry as Record<string, unknown>);
     setDecisionId(null); setDecisionNote("");
-    const labels: Record<string, string> = { guest_still_liable: "Khách vẫn chịu trách nhiệm trả", staff_compensates: "Nhân viên bù theo quyết định quản lí", hotel_absorbs: "Khách sạn chịu khoản nợ", pending_manager_decision: "Chờ quản lí quyết định" };
-    const log = await writeAuditLog({ hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "ar_compensation_decision", entityType: "ar_entry", entityId: entry.id,
-      summary: `Quyết định nợ khách bỏ đi: ${labels[decision] ?? decision} — ${entry.debtorName} · đơn ${entry.reservationId} · ${note}`,
-      details: { reservationId: entry.reservationId, decision, note, automaticDeduction: false } });
-    if (!log.ok) {
-      await supabase.from("ar_entries").update(previous).eq("id", entry.id);
-      setEntries((prev) => prev.map((e) => e.id === entry.id ? entry : e));
-      showToast("Không ghi được nhật ký quyết định nên đã hoàn tác.", "error"); return;
-    }
     showToast("Đã ghi quyết định quản lí. Hệ thống không tự trừ lương nhân viên.", "success");
   }
 
@@ -197,22 +184,12 @@ export default function ReceivablesPage() {
     if (!reason) { showToast("Nhập lý do xoá nợ.", "error"); return; }
     const remaining = entry.amount - entry.paidAmount;
     if (entry.debtorType === "guest" && (!entry.compensationDecision || entry.compensationDecision === "pending_manager_decision" || entry.compensationDecision === "guest_still_liable")) { showToast("Chưa xoá nợ: quản lí phải quyết định nhân viên bù hoặc khách sạn chịu trước.", "error"); return; }
-    if (!(await askConfirm(`Admin xoá nợ ${formatMoney(remaining, currency)} còn lại của ${entry.debtorType === "guest" ? entry.debtorName : getChannelName(entry.debtorName)} (đơn ${entry.reservationId})? Lý do: ${reason}. Phần còn lại coi như không đòi nữa; tiền đã nhận (nếu có) vẫn giữ nguyên.`, "Xoá nợ"))) return;
-    const { error } = await supabase.from("ar_entries").update({ status: "void", writeoff_reason: reason }).eq("id", entry.id);
-    if (error) { showToast("Hủy khoản nợ không thành công: " + error.message, "error"); return; }
-    setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, status: "void", writeoffReason: reason } : e)));
+    if (!(await askConfirm(`Admin xoá nợ ${formatMoneyExact(remaining, currency)} còn lại của ${entry.debtorType === "guest" ? entry.debtorName : getChannelName(entry.debtorName)} (đơn ${entry.reservationId})? Lý do: ${reason}. Phần còn lại coi như không đòi nữa; tiền đã nhận (nếu có) vẫn giữ nguyên.`, "Xoá nợ"))) return;
+    const { result, error } = await callFolioRpc("ar_void_atomic", { arEntryId: entry.id, reason });
+    if (error || !result?.arEntry) { showToast("Hủy khoản nợ không thành công: " + (error ?? "không có kết quả"), "error"); return; }
+    mergeAr(result.arEntry as Record<string, unknown>);
     setVoidingId(null); setVoidReason("");
     showToast("Đã xoá nợ.", "success");
-    const log = await writeAuditLog({
-      hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "ar_voided", entityType: "ar_entry", entityId: entry.id,
-      summary: `Admin xoá nợ ${formatMoney(remaining, currency)} (${entry.debtorType === "guest" ? entry.debtorName : getChannelName(entry.debtorName)}) — đơn ${entry.reservationId} · ${reason}`,
-      details: { reservationId: entry.reservationId, amount: remaining, debtorType: entry.debtorType, debtorName: entry.debtorName, reason },
-    });
-    if (!log.ok) {
-      await supabase.from("ar_entries").update({ status: entry.status, writeoff_reason: null }).eq("id", entry.id);
-      setEntries((prev) => prev.map((e) => (e.id === entry.id ? entry : e)));
-      showToast("Không ghi được nhật ký xoá nợ nên đã hoàn tác.", "error");
-    }
   }
 
   return (
@@ -233,17 +210,17 @@ export default function ReceivablesPage() {
           <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
             <div className="cb-card p-4">
               <div className="text-xs text-muted">Đang phải thu</div>
-              <div className="mt-1 text-lg font-bold text-danger">{formatMoney(outstanding, currency)}</div>
-              <div className="text-xs text-muted">{openCount} khoản chưa nhận đủ · khách bỏ đi {formatMoney(guestOutstanding, currency)} · kênh {formatMoney(channelOutstanding, currency)}</div>
+              <div className="mt-1 text-lg font-bold text-danger">{formatMoneyExact(outstanding, currency)}</div>
+              <div className="text-xs text-muted">{openCount} khoản chưa nhận đủ · khách bỏ đi {formatMoneyExact(guestOutstanding, currency)} · kênh {formatMoneyExact(channelOutstanding, currency)}</div>
             </div>
             <div className="cb-card p-4">
               <div className="text-xs text-muted">Đã nhận</div>
-              <div className="mt-1 text-lg font-bold text-ink">{formatMoney(received, currency)}</div>
+              <div className="mt-1 text-lg font-bold text-ink">{formatMoneyExact(received, currency)}</div>
               <div className="text-xs text-muted">tiền kênh/khách đã trả cho các khoản nợ, kể cả khoản sau đó xoá phần còn lại</div>
             </div>
             <div className="cb-card p-4">
               <div className="text-xs text-muted">Đã xoá nợ</div>
-              <div className="mt-1 text-lg font-bold text-ink">{formatMoney(writtenOff, currency)}</div>
+              <div className="mt-1 text-lg font-bold text-ink">{formatMoneyExact(writtenOff, currency)}</div>
               <div className="text-xs text-muted">phần còn lại admin đã xoá, không tính là tiền đã thu</div>
             </div>
             <div className="cb-card p-4">
@@ -254,7 +231,7 @@ export default function ReceivablesPage() {
                 ) : perChannel.map(([ch, amt]) => (
                   <div key={ch} className="flex justify-between gap-2 text-xs">
                     <span className="text-muted">{(() => { const found = entries.find((e) => e.debtorName === ch); return found ? debtorLabel(found) : ch; })()}</span>
-                    <span className="font-semibold text-ink">{formatMoney(amt, currency)}</span>
+                    <span className="font-semibold text-ink">{formatMoneyExact(amt, currency)}</span>
                   </div>
                 ))}
               </div>
@@ -321,9 +298,9 @@ export default function ReceivablesPage() {
                           <div className="text-ink">{info?.guestName ?? "—"}</div>
                           {info && <div className="text-xs text-muted">{fmtDate(info.checkIn)} → {fmtDate(info.checkOut)}</div>}
                         </td>
-                        <td className="py-2 pr-3 text-right text-ink">{formatMoney(e.amount, currency)}</td>
-                        <td className="py-2 pr-3 text-right text-ink">{formatMoney(e.paidAmount, currency)}</td>
-                        <td className={`py-2 pr-3 text-right font-bold ${e.status === "open" && remaining > 0 ? "text-danger" : "text-success"}`}>{e.status === "void" ? `Đã xoá ${formatMoney(remaining, currency)}` : remaining > 0 ? formatMoney(remaining, currency) : "Đã nhận đủ"}</td>
+                        <td className="py-2 pr-3 text-right text-ink">{formatMoneyExact(e.amount, currency)}</td>
+                        <td className="py-2 pr-3 text-right text-ink">{formatMoneyExact(e.paidAmount, currency)}</td>
+                        <td className={`py-2 pr-3 text-right font-bold ${e.status === "open" && remaining > 0 ? "text-danger" : "text-success"}`}>{e.status === "void" ? `Đã xoá ${formatMoneyExact(remaining, currency)}` : remaining > 0 ? formatMoneyExact(remaining, currency) : "Đã nhận đủ"}</td>
                         <td className="py-2 pr-3 text-muted">{STATUS_LABELS[e.status]}</td>
                         <td className="py-2">
                           {e.status === "open" && (

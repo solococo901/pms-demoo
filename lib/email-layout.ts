@@ -1,3 +1,4 @@
+// FOLIOFIX4-20261216 — HTML nang cao van giu noi dung nhan vien soan ({{body}}).
 // EMAIL5FIX3-20261216 — xac nhan mobile: bang co dinh, dem co gian, chu dai tu ngat.
 // EMAIL5FIX2-20261216 — sua preview dien thoai bi cat mep phai (box-sizing + ngat chu dai).
 // EMAIL5FIX-20261216 — xac nhan CityHouse Booking theo PDF mau + layout Cloudbeds.
@@ -352,6 +353,7 @@ export function renderEmailContent(input: {
     button_url: layout.buttonUrl,
   };
   const body = renderEmailVariables(input.body, values);
+  allValues.body = body; allValues.message = body; // FOLIOFIX4-20261216
   const intro = renderEmailVariables(layout.introText, values);
   const footer = renderEmailVariables(layout.footerText, values);
   const header = renderEmailVariables(layout.headerText, values);
@@ -378,7 +380,10 @@ export function renderEmailContent(input: {
   const text = textParts.join("\n\n");
 
   if (layout.mode === "html" && layout.htmlTemplate.trim()) {
-    const html = absoluteHtmlUrls(renderEmailVariables(sanitizeEmailHtml(layout.htmlTemplate), allValues, true), origin);
+    let html = absoluteHtmlUrls(renderEmailVariables(sanitizeEmailHtml(layout.htmlTemplate), allValues, true), origin);
+    if (!layout.htmlTemplate.includes("{{body}}") && !layout.htmlTemplate.includes("{{message}}") && body.trim()) {
+      html += `<div style="font-family:Arial,sans-serif;color:#17293e;font-size:15px;line-height:1.55;max-width:640px;margin:0 auto;padding:16px 24px">${paragraphsHtml(body)}</div>`;
+    } // FOLIOFIX4-20261216: khong de mat noi dung soan tay o HTML mode
     return { html, text };
   }
   if (input.templateKey === "confirmation") {

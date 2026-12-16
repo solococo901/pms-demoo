@@ -1,3 +1,4 @@
+// FOLIOFIX4-20261216 — Folio/hoa don/AR dung formatMoneyExact, khong lam tron nghin.
 // CASE37FIX-20261215 — formatMoneyExact cho o nhap/thu tien (khong lam tron nghin).
 // FIN1 — lib/money.ts (tien te gom ve 1 cho)
 // VND hien thi lam tron nghin nhu applyFormula; USD 2 so thap phan.

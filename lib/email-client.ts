@@ -1,3 +1,4 @@
+// FOLIOFIX4-20261216 — email Folio mang pham vi Folio da chon.
 // EMAIL5FIX-20261216 — API email + custom layout/HTML kieu Cloudbeds.
 import { supabase } from "@/lib/supabase";
 import type { EmailLayout, EmailTemplateKey } from "@/lib/email-layout";

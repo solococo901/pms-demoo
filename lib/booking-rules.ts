@@ -1,3 +1,4 @@
+// FOLIOFIX4-20261216 — dieu chinh giam VAT dung phan, hoa don co thue cong them tren phong.
 // REG40FIX-20261216 — tra phong toan ky tu doan dang o, ton am giai thich duoc.
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -1181,9 +1182,47 @@ export function serviceVatForNewLine(
 // VAT dich vu da luu tren dong (FIN2) — chi dong dich vu (khong phai tien
 // phong / doanh thu phong: 2 loai nay chi tach VAT8, khong cong them).
 // Dong cu (taxAmount NULL, truoc FIN2) -> 0. Dong da huy khong tinh.
+export type AdjustmentTarget = "room" | "service" | "manual" | "cancel" | "noshow";
+export function adjustmentTargetOf(f: Pick<FolioItem, "kind" | "label" | "adjustmentTarget">): AdjustmentTarget | null {
+  if (f.kind !== "adjustment") return null;
+  if (f.adjustmentTarget) return f.adjustmentTarget;
+  if (f.label.startsWith("Điều chỉnh giảm — Tiền phòng")) return "room";
+  if (f.label.startsWith("Điều chỉnh giảm — Dịch vụ")) return "service";
+  if (f.label.startsWith("Điều chỉnh giảm — Doanh thu phòng")) return "manual";
+  if (f.label.startsWith("Điều chỉnh giảm — Phí huỷ")) return "cancel";
+  if (f.label.startsWith("Điều chỉnh giảm — Phí không đến")) return "noshow";
+  return null;
+}
+export const isRoomAdjustment = (f: Pick<FolioItem, "kind" | "label" | "adjustmentTarget">): boolean => {
+  const t = adjustmentTargetOf(f);
+  return t === "room" || t === "manual" || t === "cancel" || t === "noshow";
+};
+// FOLIOFIX4: so nhap dieu chinh la tong khach duoc giam (da gom VAT/thue
+// cong them). Dong luu amount = phan chua VAT, taxAmount = VAT bi giam
+// (so am) de tong Folio va hoa don cung giam dung mot so.
+export function splitAdjustmentGross(opts: {
+  gross: number; target: AdjustmentTarget; booking: Reservation; serviceVatRate?: number;
+}): { netAmount: number; taxAmount: number; taxCode: string | null; exclusiveTaxAmount: number } {
+  const gross = Math.max(0, Math.round(opts.gross));
+  if (opts.target === "service") {
+    const rate = opts.serviceVatRate ?? 10;
+    const net = rate > 0 ? Math.round(gross / (1 + rate / 100)) : gross;
+    return { netAmount: -net, taxAmount: -(gross - net), taxCode: rate > 0 ? "VAT10" : null, exclusiveTaxAmount: 0 };
+  }
+  const excRate = roomExclusiveVatRateOf(opts.booking);
+  const roomGross = excRate > 0 ? Math.round(gross / (1 + excRate / 100)) : gross;
+  const incRate = roomVatRateOf(opts.booking);
+  const vat = incRate > 0 ? Math.round((roomGross * incRate) / (100 + incRate)) : 0;
+  return {
+    netAmount: -roomGross,
+    taxAmount: -vat,
+    taxCode: roomVatCodeOf(opts.booking),
+    exclusiveTaxAmount: -(gross - roomGross),
+  };
+}
 export function folioServiceVatTotal(items: FolioItem[]): number {
   return liveFolioItems(items)
-    .filter((f) => !f.method && f.kind !== "room" && f.kind !== "room_revenue")
+    .filter((f) => !f.method && f.kind !== "room" && f.kind !== "room_revenue" && !isRoomAdjustment(f))
     .reduce((a, f) => a + (f.taxAmount ?? 0), 0);
 }
 
@@ -1234,6 +1273,11 @@ export function computeTaxLines(opts: {
     vatInclusive += f.taxAmount ?? Math.round((f.amount * incRate) / (100 + incRate));
     roomExclusive += Math.round((f.amount * excRate) / 100);
   }
+  // FOLIOFIX4: giam tien phong thi VAT trong gia va thue cong them cung giam.
+  for (const f of liveFolioItems(opts.items).filter((x) => !x.method && isRoomAdjustment(x))) {
+    vatInclusive += f.taxAmount ?? Math.round((f.amount * incRate) / (100 + incRate));
+    roomExclusive += Math.round((f.amount * excRate) / 100);
+  }
   const vatService = folioServiceVatTotal(opts.items);
   return { vatInclusive, vatInclusiveNet: roomTotal - vatInclusive, vatService, roomExclusive, roomTotal };
 }
@@ -1258,23 +1302,33 @@ export function computeInvoiceVat(opts: {
   booking: Reservation;
   selectedRoomNights: { date: string; price: number | null }[];
   selectedItems: FolioItem[];
-}): { vat8: number; vat10: number } {
+}): { vat8: number; vat10: number; roomExclusive: number; vat8Rate: number; vat8Code: string; exclusiveRate: number } {
   const incRate = roomVatRateOf(opts.booking);
+  const excRate = roomExclusiveVatRateOf(opts.booking);
   const storedRoom = new Map<string, FolioItem>();
   for (const f of liveFolioItems(opts.selectedItems))
-    if (f.kind === "room" && f.postedAt && !storedRoom.has(f.date)) storedRoom.set(f.date, f); // CASE37FIX-20261215
+    if (f.kind === "room" && f.postedAt && !storedRoom.has(f.date)) storedRoom.set(f.date, f);
   let vat8 = 0;
+  let roomExclusive = 0;
   for (const n of opts.selectedRoomNights) {
     if (n.price == null) continue;
     const stored = storedRoom.get(n.date);
-    vat8 += stored
-      ? stored.taxAmount ?? Math.round((stored.amount * incRate) / (100 + incRate))
-      : Math.round((n.price * incRate) / (100 + incRate));
+    const amount = stored?.postedAt ? stored.amount : n.price;
+    vat8 += stored?.postedAt
+      ? stored.taxAmount ?? Math.round((amount * incRate) / (100 + incRate))
+      : Math.round((amount * incRate) / (100 + incRate));
+    roomExclusive += Math.round((amount * excRate) / 100);
   }
-  for (const f of liveFolioItems(opts.selectedItems).filter((x) => !x.method && x.kind === "room_revenue"))
+  for (const f of liveFolioItems(opts.selectedItems).filter((x) => !x.method && x.kind === "room_revenue")) {
     vat8 += f.taxAmount ?? Math.round((f.amount * incRate) / (100 + incRate));
+    roomExclusive += Math.round((f.amount * excRate) / 100);
+  }
+  for (const f of liveFolioItems(opts.selectedItems).filter((x) => !x.method && isRoomAdjustment(x))) {
+    vat8 += f.taxAmount ?? Math.round((f.amount * incRate) / (100 + incRate));
+    roomExclusive += Math.round((f.amount * excRate) / 100);
+  }
   const vat10 = folioServiceVatTotal(opts.selectedItems);
-  return { vat8, vat10 };
+  return { vat8, vat10, roomExclusive, vat8Rate: incRate, vat8Code: roomVatCodeOf(opts.booking), exclusiveRate: excRate };
 }
 
 // Tai bang thue + bang gan cua khach san (dung chung cho wizard / dat
@@ -1344,7 +1398,7 @@ export function channelDueAmount(totalAmount: number, items: FolioItem[], transf
 
 /** Tien kenh da tra RONG: cong cac dong co nhan "Kênh trả tiền" (thu +, chuyen ra -, nhan vao +, hoan tien kenh neu ghi nhan kenh thi -). */
 export function channelPaidAmount(items: FolioItem[]): number {
-  return liveFolioItems(items).filter((f) => f.method && f.label.startsWith("Kênh trả tiền")).reduce((a, f) => a + f.amount, 0);
+  return liveFolioItems(items).filter((f) => f.method && f.method !== "direct_bill" && (f.paymentSource === "channel" || (!f.paymentSource && f.label.startsWith("Kênh trả tiền")))).reduce((a, f) => a + f.amount, 0);
 }
 
 export type NetPaidBySource = {
@@ -1370,7 +1424,7 @@ export function roomExclusiveAmountWithItems(booking: Reservation, items: FolioI
   const rate = roomExclusiveVatRateOf(booking);
   if (rate <= 0) return 0;
   return roomExclusiveAmount(booking) + liveFolioItems(items)
-    .filter((f) => !f.method && f.kind === "room_revenue")
+    .filter((f) => !f.method && (f.kind === "room_revenue" || isRoomAdjustment(f)))
     .reduce((a, f) => a + Math.round((f.amount * rate) / 100), 0);
 }
 
@@ -1394,8 +1448,8 @@ export function roomExclusiveAmount(booking: Reservation): number {
  */
 export function counterPaidAmount(items: FolioItem[]): number {
   const live = liveFolioItems(items);
-  const paid = live.filter((f) => f.kind === "payment" && f.method !== "direct_bill" && !f.label.startsWith("Kênh trả tiền")).reduce((a, f) => a + f.amount, 0); // CASE40FIX2-20261215
-  const refunded = live.filter((f) => f.kind === "refund" && f.method !== "direct_bill" && !f.label.startsWith("Kênh trả tiền")).reduce((a, f) => a + f.amount, 0);
+  const paid = live.filter((f) => f.kind === "payment" && f.method !== "direct_bill" && !(f.paymentSource === "channel" || (!f.paymentSource && f.label.startsWith("Kênh trả tiền")))).reduce((a, f) => a + f.amount, 0); // CASE40FIX2-20261215
+  const refunded = live.filter((f) => f.kind === "refund" && f.method !== "direct_bill" && !(f.paymentSource === "channel" || (!f.paymentSource && f.label.startsWith("Kênh trả tiền")))).reduce((a, f) => a + f.amount, 0);
   return Math.max(0, paid + refunded);
 }
 
@@ -1483,7 +1537,7 @@ export async function validateFreshCheckout(
     folioId: f.folio_id ?? undefined, invoiceId: f.invoice_id ?? undefined,
     createdAt: f.created_at ?? undefined, postedAt: f.posted_at ?? undefined,
     taxAmount: f.tax_amount != null ? Number(f.tax_amount) : undefined, taxCode: f.tax_code ?? undefined,
-    transferId: f.transfer_id ?? undefined, pendingMoves: f.pending_moves ?? undefined,
+    transferId: f.transfer_id ?? undefined, pendingMoves: f.pending_moves ?? undefined, paymentSource: f.payment_source ?? undefined, originalItemId: f.original_item_id ?? undefined, adjustmentTarget: f.adjustment_target ?? undefined,
   })).filter((f) => {
     const prefix = `fi-early-keep-${f.reservationId}-`;
     if (!f.id.startsWith(prefix)) return true;
@@ -1787,6 +1841,21 @@ export function validateHold(
       return fail(`Phòng ${room.number} đã được giữ cho ${h.guestName || "khách"} (${fmtDateShort(h.from)} → ${fmtDateShort(h.to)}).`);
   }
   return pass();
+}
+
+// FOLIOFIX4: hoan chi theo dong thu goc trong dung Folio; tien kenh va
+// dong chuyen tach ky khong phai tien quay hoan truc tiep.
+export function refundableOriginalPayments(items: FolioItem[], folioId: string, firstFolioId: string): { item: FolioItem; remaining: number }[] {
+  const live = liveFolioItems(items);
+  return live
+    .filter((f) => f.kind === "payment" && f.method && f.method !== "direct_bill" && !f.transferId
+      && (f.folioId ?? firstFolioId) === folioId
+      && !(f.paymentSource === "channel" || (!f.paymentSource && f.label.startsWith("Kênh trả tiền"))))
+    .map((item) => {
+      const refunded = -live.filter((f) => f.kind === "refund" && f.originalItemId === item.id).reduce((a, f) => a + f.amount, 0);
+      return { item, remaining: Math.max(0, item.amount - refunded) };
+    })
+    .filter((x) => x.remaining > 0);
 }
 
 export function validatePayment(amount: number, balance: number): RuleResult {
