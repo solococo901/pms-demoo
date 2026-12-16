@@ -1,4 +1,5 @@
 "use client";
+// EMAIL1-20261216 — dat website xong gui xac nhan email 1 lan tu may chu.
 // CASE40FIX2-20261215 — khong hien Cong no nhu hinh thuc thanh toan.
 // CASE11FIX-20261213 — kiem tra SDT dat online.
 // LOGINHOME2 — link danh sach khach san ve /hotels. Nen SPLITFIX1 — loader phan trang ORDER BY on dinh (ca kiem tra lai luc xac nhan).
@@ -48,6 +49,7 @@ import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
 import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
+import { emailApi } from "@/lib/email-client";
 
 // Round B (Buoc 4.4c): availability + prices come from Supabase
 // and confirming a booking INSERTS a real reservation row —
@@ -532,7 +534,7 @@ export default function BookingPage() {
       paid_amount: 0,
       status: defaultStatus,
       note: note || null,
-      booked_at: todayStr,
+      booked_at: new Date().toISOString(), // EMAIL1-20261216: moc tao that de gui xac nhan 1 lan
     });
     setSaving(false);
     if (dbErr) return setError("Đặt phòng chưa lưu được vào hệ thống: " + dbErr.message);
@@ -571,6 +573,10 @@ export default function BookingPage() {
         note: note || undefined,
       },
     ]);
+    if (guestEmail.trim()) {
+      const emailResult = await emailApi({ action: "public_confirmation", hotelId: HOTEL_ID, reservationId: bookingCode });
+      if (!emailResult.ok) console.warn("Booking confirmation email:", emailResult.error);
+    }
     setCode(bookingCode);
     setStep(4);
   }

@@ -1,3 +1,4 @@
+// EMAIL1-20261216 — email xac nhan/hoa don/tra phong nhanh.
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
 // SPLIT1 — lib/audit-log.ts (nhat ky kiem tra, SQL 24)
@@ -43,7 +44,8 @@ export type AuditAction =
   | "tax_recalculated" // tinh lai thue cua don (FIN2) — chi doi dem chua chot
   | "booking_split" // tach ky o thanh 2 doan (SPLIT1)
   | "booking_combined" // gop 2 doan tach ky lai thanh 1 (SPLIT1)
-  | "room_moved"; // khach chuyen phong giua ky tach (SPLIT1)
+  | "room_moved" // khach chuyen phong giua ky tach (SPLIT1)
+  | "email_sent"; // EMAIL1-20261216
 
 export type AuditEntityType = "reservation" | "rate_price" | "room_block" | "room" | "inventory_block" | "ar_entry" | "room_hold" | "hotel";
 

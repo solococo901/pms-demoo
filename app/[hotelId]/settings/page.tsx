@@ -1,4 +1,5 @@
 "use client";
+// EMAIL1-20261216 — cai dat email + gui test + nhat ky (admin).
 // SETTINGS1 — app/[hotelId]/settings/page.tsx (Cai dat)
 // Bo muc Nguoi dung & vai tro cu + cong tac dong bo dem (ca 2 deu khong con dung).
 // Chi tuy chon toan he thong: ngon ngu, mui gio, dinh dang ngay.
@@ -8,6 +9,8 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import EmailSettingsPanel from "@/components/EmailSettingsPanel";
+import { useCurrentRole } from "@/lib/current-role";
 
 const inputCls = "rounded-lg border border-line px-3 py-2 text-sm text-ink outline-none focus:border-primary";
 
@@ -19,6 +22,7 @@ export default function SettingsPage() {
   const hotelId = typeof params.hotelId === "string" ? params.hotelId : "";
   const channelsHref = hotelId ? `/${hotelId}/channels` : "/channels";
   const usersHref = hotelId ? `/${hotelId}/settings/users` : "/settings/users";
+  const role = useCurrentRole();
   const [general, setGeneral] = useState({
     language: "vi",
     timezone: "Asia/Ho_Chi_Minh",
@@ -118,6 +122,8 @@ export default function SettingsPage() {
           {saveErr && <span className="text-sm text-danger">{saveErr}</span>}
         </div>
       </section>
+
+      {role === "admin" && <EmailSettingsPanel hotelId={hotelId} />}
 
       {/* ===== nguoi dung & vai tro: quan ly o trang rieng ===== */}
       <section className="cb-card mt-6 flex flex-wrap items-center justify-between gap-3 p-5">

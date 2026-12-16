@@ -8,9 +8,13 @@
     "start": "next start"
   },
   "dependencies": {
+    "@pdf-lib/fontkit": "^1.1.1",
     "@supabase/supabase-js": "^2.45.0",
+    "dejavu-fonts-ttf": "^2.37.3",
     "leaflet": "^1.9.4",
     "next": "16.4.2",
+    "nodemailer": "^10.6.7",
+    "pdf-lib": "^1.17.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
@@ -18,6 +22,7 @@
     "@tailwindcss/postcss": "^4.0.0",
     "@types/leaflet": "^1.9.23",
     "@types/node": "^20.0.0",
+    "@types/nodemailer": "^8.0.2",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "tailwindcss": "^4.0.0",

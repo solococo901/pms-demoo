@@ -1,4 +1,5 @@
 "use client";
+// EMAIL1-20261216 — nhan nhat ky email.
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
 // AUDIT8 — app/[hotelId]/audit/page.tsx (Nhat ky thao tac)
 // Them nhan "Kéo đơn từ kênh" cho action booking_pulled (keo don Channex ve).
@@ -17,6 +18,7 @@ const ACTION_LABELS: Record<string, string> = {
   booking_cancelled: "Huỷ đơn",
   booking_checked_in: "Nhận phòng",
   booking_checked_out: "Trả phòng",
+  email_sent: "Gửi email",
   booking_updated: "Đổi trạng thái",
   booking_upgraded: "Nâng hạng phòng",
   booking_extended: "Gia hạn → đơn mới",

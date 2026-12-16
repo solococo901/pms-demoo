@@ -1,4 +1,5 @@
 "use client";
+// EMAIL1-20261216 — tao don truc tiep xong gui xac nhan email, loi khong lam hong don.
 // CASE38FIX3-20261215 — helper theo han muc ben tra; sentinel chi trong comment.
 // CASE38FIX2-20261215 — nhan thu tien dung ben thu (OTA: kenh thu ho).
 // CASE16FIX-20261213 — don vua tao khong tinh ton 2 lan.
@@ -64,6 +65,7 @@ import { DatePicker } from "@/components/DatePicker";
 import { IconBed, IconCalendar, IconCheck, IconSearch } from "@/components/icons";
 import { useToast } from "@/components/Toast";
 import { formatMoney } from "@/lib/money";
+import { emailApi } from "@/lib/email-client";
 
 type WizardProps = {
   hotelId: string;
@@ -644,7 +646,7 @@ export default function NewReservationWizard({
         status: item.status,
         note: note.trim() || null,
         ...(lateAddon ? { late_checkout_status: "requested", late_checkout_time: "16:00", late_checkout_fee: addonAmount(lateAddon) } : {}), // CASE23FIX-20261213
-        booked_at: todayStr || localToday(),
+        booked_at: new Date().toISOString(), // EMAIL1-20261216: moc tao that de gui xac nhan 1 lan
       });
       if (dbErr) {
         setCreating(false);
@@ -720,6 +722,11 @@ export default function NewReservationWizard({
     }
     setLocalCreated((prev) => { const next = [...prev, ...cart.map((item, i) => ({ id: codes[i], guestName: guestName.trim(), guestPhone: guestPhone.trim(), channelCode: source, paymentCollector: collector, roomNumbers: item.roomNumber ? [item.roomNumber] : [], roomTypeId: item.roomTypeId, ratePlanId: item.planId, checkIn, checkOut, guests: item.adults + item.children, adults: item.adults, children: item.children, totalAmount: 0, paidAmount: 0, status: item.status, createdAt: todayStr || localToday() } as Reservation))]; return next; });
     queueChannexDates(stayDates(checkIn, checkOut));
+    if (guestEmail.trim() && collector !== "channel_collect") {
+      const emailResult = await emailApi({ action: "confirmation", hotelId, reservationId: codes[0] });
+      if (emailResult.ok && !emailResult.skipped) showToast(`Đã gửi email xác nhận tới ${guestEmail.trim()}.`, "success");
+      else if (!emailResult.ok) showToast(`Đơn đã tạo nhưng chưa gửi được email xác nhận: ${emailResult.error ?? "lỗi không rõ"} — xem nhật ký email ở chi tiết đơn.`, "error");
+    }
     setCreating(false);
     setCreatedCodes(codes);
   }

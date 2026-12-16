@@ -1,4 +1,6 @@
+// EMAIL2-20261216 — bo tra phong nhanh khoi khung app.
 "use client";
+// EMAIL1-20261216 — trang tra phong nhanh cong khai, khong khung app/dang nhap.
 // BELL2 — mo chuong la danh dau da xem, huy hieu chi dem thong bao chua xem. Nen LOGINHOME1 + SPLITFIX1.
 
 // BELL1 (2026-11-30): chuông thật — bấm chuông hiện khách đến/đi hôm nay,

@@ -1,0 +1,378 @@
+// EMAIL5-20261216 — API email + xac nhan CityHouse Booking PDF/HTML.
+import { NextResponse } from "next/server";
+import {
+  buildConfirmationPdf,
+  buildEmailContent,
+  buildInvoicePdf,
+  cleanEmailSettings,
+  emailBaseUrl,
+  fmtMoney,
+  getCaller,
+  getPublicServiceClient,
+  PUBLIC_EMAIL_SKIPPED_MESSAGE,
+  isEmail,
+  loadEmailSettings,
+  messageFromRow,
+  renderTemplate,
+  reservationEmailContext,
+  sendLoggedEmail,
+  settingsFromRow,
+  smtpConfig,
+  writeServerAudit,
+  type Row,
+} from "@/lib/email-server";
+import type { EmailSettings } from "@/lib/email-client";
+import { renderEmailVariables, sampleEmailValues, type EmailTemplateKey } from "@/lib/email-layout";
+
+export const runtime = "nodejs";
+
+const json = (body: Record<string, unknown>, status = 200) => NextResponse.json(body, { status });
+const bad = (error: string, status = 400) => json({ ok: false, error }, status);
+
+async function hotelFor(svc: any, hotelId: string, accountId?: string) {
+  const { data, error } = await svc.from("hotels").select("*").eq("id", hotelId).maybeSingle();
+  if (error || !data) return null;
+  if (accountId && String(data.account_id) !== accountId) return null;
+  return data as Row;
+}
+
+async function reservationFor(svc: any, hotelId: string, reservationId: string) {
+  const { data } = await svc.from("reservations").select("*").eq("id", reservationId).eq("hotel_id", hotelId).maybeSingle();
+  return (data ?? null) as Row | null;
+}
+
+async function alreadySent(svc: any, kind: string, reservationId?: string, invoiceId?: string) {
+  let q = svc.from("email_messages").select("*").eq("kind", kind).eq("status", "sent").order("created_at", { ascending: false }).limit(1);
+  if (reservationId) q = q.eq("reservation_id", reservationId);
+  if (invoiceId) q = q.eq("invoice_id", invoiceId);
+  const { data } = await q;
+  return ((data ?? [])[0] ?? null) as Row | null;
+}
+
+async function sendConfirmation(svc: any, req: Request, input: {
+  hotel: Row; reservation: Row; settings: EmailSettings; caller?: any; force?: boolean; existingMessageId?: string;
+  recipientOverride?: string; subjectOverride?: string; bodyOverride?: string;
+}) {
+  if (!input.settings.confirmationEnabled && !input.force) return { ok: true, skipped: true, status: "skipped" };
+  const recipient = String(input.recipientOverride || input.reservation.guest_email || "").trim();
+  if (!isEmail(recipient)) return { ok: false, error: "Đơn chưa có email khách hợp lệ nên chưa gửi xác nhận." };
+  if (!input.force && !input.existingMessageId) {
+    const sent = await alreadySent(svc, "booking_confirmation", String(input.reservation.id));
+    if (sent) return { ok: true, skipped: true, status: "sent", message: messageFromRow(sent) };
+  }
+  const values = await reservationEmailContext(svc, input.reservation, input.hotel);
+  const rawBody = input.bodyOverride || input.settings.confirmationBody;
+  const baseUrl = emailBaseUrl(req);
+  const content = buildEmailContent(input.settings, "confirmation", rawBody, values, baseUrl);
+  const pdf = await buildConfirmationPdf({
+    hotel: input.hotel, reservation: input.reservation, values,
+    layout: input.settings.layouts.confirmation, baseUrl,
+  });
+  const result = await sendLoggedEmail({
+    svc, hotelId: String(input.hotel.id), accountId: String(input.hotel.account_id),
+    reservationId: String(input.reservation.id), kind: "booking_confirmation", recipient,
+    subject: renderTemplate(input.subjectOverride || input.settings.confirmationSubject, values),
+    body: content.text, html: content.html,
+    fromName: input.settings.fromName, replyTo: input.settings.replyTo,
+    attachments: [{ filename: `CityHouse_Booking_${input.reservation.id}.pdf`, content: pdf, contentType: "application/pdf" }],
+    createdBy: input.caller?.userId ?? null, existingMessageId: input.existingMessageId,
+    metadata: { source: input.caller ? "staff" : "public_booking", body: rawBody, confirmationPdf: true },
+  });
+  if (result.ok) await writeServerAudit(svc, {
+    hotelId: String(input.hotel.id), accountId: String(input.hotel.account_id),
+    userId: input.caller?.userId ?? null, actorName: input.caller?.displayName ?? "Hệ thống email",
+    action: "email_sent", entityId: String(input.reservation.id),
+    summary: `Đã gửi email xác nhận đặt phòng tới ${recipient} · đơn ${input.reservation.id}`,
+    details: { emailMessageId: result.message?.id, kind: "booking_confirmation", recipient },
+  });
+  return result;
+}
+
+async function sendInvoice(svc: any, input: {
+  hotel: Row; reservation: Row; invoice: Row; settings: EmailSettings; caller: any;
+  recipientOverride?: string; subjectOverride?: string; bodyOverride?: string; force?: boolean; existingMessageId?: string;
+}) {
+  if (!input.settings.invoiceEnabled && !input.force) return { ok: true, skipped: true, status: "skipped" };
+  const recipient = String(input.recipientOverride || input.reservation.guest_email || "").trim();
+  if (!isEmail(recipient)) return { ok: false, error: "Đơn chưa có email khách hợp lệ nên chưa gửi hoá đơn." };
+  if (!input.force && !input.existingMessageId) {
+    const sent = await alreadySent(svc, "invoice", String(input.reservation.id), String(input.invoice.id));
+    if (sent) return { ok: true, skipped: true, status: "sent", message: messageFromRow(sent) };
+  }
+  const { data: rooms } = await svc.from("reservation_rooms").select("room_number").eq("reservation_id", input.reservation.id);
+  const pdf = await buildInvoicePdf({
+    invoice: input.invoice, reservation: input.reservation, hotel: input.hotel,
+    rooms: (rooms ?? []).map((r: Row) => String(r.room_number)),
+  });
+  const currency = String(input.hotel.currency ?? "VND");
+  const values = {
+    ...(await reservationEmailContext(svc, input.reservation, input.hotel)),
+    invoice_number: String(input.invoice.number),
+    invoice_total: fmtMoney(Number(input.invoice.total_amount ?? 0), currency),
+    invoice_paid: fmtMoney(Number(input.invoice.paid_amount ?? 0), currency),
+    invoice_balance: fmtMoney(Math.max(0, Number(input.invoice.total_amount ?? 0) - Number(input.invoice.paid_amount ?? 0)), currency),
+  };
+  values.total = values.invoice_total;
+  values.total_amount = values.invoice_total;
+  values.paid_amount = values.invoice_paid;
+  values.balance = values.invoice_balance;
+  const rawBody = input.bodyOverride || input.settings.invoiceBody;
+  const content = buildEmailContent(input.settings, "invoice", rawBody, values, emailBaseUrl());
+  const result = await sendLoggedEmail({
+    svc, hotelId: String(input.hotel.id), accountId: String(input.hotel.account_id),
+    reservationId: String(input.reservation.id), invoiceId: String(input.invoice.id),
+    kind: "invoice", recipient,
+    subject: renderTemplate(input.subjectOverride || input.settings.invoiceSubject, values),
+    body: content.text, html: content.html,
+    fromName: input.settings.fromName, replyTo: input.settings.replyTo,
+    attachments: [{ filename: `hoa-don-${input.invoice.number}.pdf`, content: pdf, contentType: "application/pdf" }],
+    createdBy: input.caller?.userId ?? null, existingMessageId: input.existingMessageId,
+    metadata: { invoiceNumber: input.invoice.number, body: rawBody },
+  });
+  if (result.ok) await writeServerAudit(svc, {
+    hotelId: String(input.hotel.id), accountId: String(input.hotel.account_id),
+    userId: input.caller?.userId ?? null, actorName: input.caller?.displayName ?? "Hệ thống email",
+    action: "email_sent", entityId: String(input.reservation.id),
+    summary: `Đã gửi hoá đơn ${input.invoice.number} PDF tới ${recipient} · đơn ${input.reservation.id}`,
+    details: { emailMessageId: result.message?.id, kind: "invoice", invoiceId: input.invoice.id, recipient },
+  });
+  return result;
+}
+
+
+async function sendCompose(svc: any, input: {
+  hotel: Row; reservation: Row; settings: EmailSettings; caller: any;
+  kind: "folio" | "custom"; recipient: string; subject: string; body: string;
+  attachInvoiceId?: string; existingMessageId?: string;
+}) {
+  const recipient = input.recipient.trim();
+  if (!isEmail(recipient)) return { ok: false, error: "Email người nhận chưa đúng định dạng." };
+  if (!input.subject.trim() || !input.body.trim()) return { ok: false, error: "Điền đủ tiêu đề và nội dung email." };
+  let attachments: { filename: string; content: Buffer; contentType: string }[] | undefined;
+  let invoiceId: string | null = null;
+  if (input.attachInvoiceId) {
+    const { data: invoice } = await svc.from("invoices").select("*").eq("id", input.attachInvoiceId)
+      .eq("hotel_id", input.hotel.id).eq("reservation_id", input.reservation.id).maybeSingle();
+    if (!invoice || invoice.status === "voided") return { ok: false, error: "Hoá đơn đính kèm không còn hiệu lực." };
+    const { data: rooms } = await svc.from("reservation_rooms").select("room_number").eq("reservation_id", input.reservation.id);
+    const pdf = await buildInvoicePdf({ invoice: invoice as Row, reservation: input.reservation, hotel: input.hotel, rooms: (rooms ?? []).map((r: Row) => String(r.room_number)) });
+    attachments = [{ filename: `hoa-don-${invoice.number}.pdf`, content: pdf, contentType: "application/pdf" }];
+    invoiceId = String(invoice.id);
+  }
+  const values = await reservationEmailContext(svc, input.reservation, input.hotel);
+  const content = buildEmailContent(input.settings, input.kind, input.body.trim(), values, emailBaseUrl());
+  const result = await sendLoggedEmail({
+    svc, hotelId: String(input.hotel.id), accountId: String(input.hotel.account_id),
+    reservationId: String(input.reservation.id), invoiceId, kind: input.kind, recipient,
+    subject: renderTemplate(input.subject.trim(), values), body: content.text, html: content.html,
+    fromName: input.settings.fromName, replyTo: input.settings.replyTo, attachments,
+    createdBy: input.caller?.userId ?? null, existingMessageId: input.existingMessageId,
+    metadata: { source: "compose", attachInvoiceId: invoiceId, body: input.body.trim() },
+  });
+  if (result.ok) await writeServerAudit(svc, {
+    hotelId: String(input.hotel.id), accountId: String(input.hotel.account_id),
+    userId: input.caller?.userId ?? null, actorName: input.caller?.displayName ?? "Hệ thống email",
+    action: "email_sent", entityId: String(input.reservation.id),
+    summary: `Đã gửi ${input.kind === "folio" ? "email Folio" : "tin nhắn email"} tới ${recipient} · đơn ${input.reservation.id}`,
+    details: { emailMessageId: result.message?.id, kind: input.kind, recipient, invoiceId },
+  });
+  return result;
+}
+
+export async function POST(req: Request) {
+  const body = (await req.json().catch(() => ({}))) as Row;
+  const action = String(body.action ?? "");
+  const hotelId = String(body.hotelId ?? "");
+  if (!hotelId) return bad("Thiếu khách sạn.");
+
+  // Dat online cong khai: chi gui xac nhan cho don website vua tao,
+  // nguoi nhan lay tu DB va chi gui 1 lan. Khong nhan recipient tu trinh duyet.
+  if (action === "public_confirmation") {
+    const svc = await getPublicServiceClient();
+    if (!svc) return json({ ok: true, skipped: true, status: "skipped", error: PUBLIC_EMAIL_SKIPPED_MESSAGE });
+    const hotel = await hotelFor(svc, hotelId);
+    const reservation = await reservationFor(svc, hotelId, String(body.reservationId ?? ""));
+    if (!hotel || !reservation) return bad("Không tìm thấy đơn.", 404);
+    const bookedAt = new Date(String(reservation.booked_at ?? "")).getTime();
+    if (reservation.channel_code !== "website" || !["pending", "confirmed"].includes(String(reservation.status)) || !bookedAt || Date.now() - bookedAt > 30 * 60_000)
+      return bad("Đơn không đủ điều kiện gửi xác nhận tự động.", 403);
+    const settings = await loadEmailSettings(svc, hotelId);
+    const result = await sendConfirmation(svc, req, { hotel, reservation, settings });
+    return json(result as Record<string, unknown>, result.ok ? 200 : 502);
+  }
+
+  const caller = await getCaller(req);
+  if (!caller) return bad("Bạn chưa đăng nhập hoặc chưa có hồ sơ người dùng.", 403);
+  const svc = caller.client;
+  const hotel = await hotelFor(svc, hotelId, caller.accountId);
+  if (!hotel) return bad("Không tìm thấy khách sạn trong tài khoản của bạn.", 404);
+  const settings = await loadEmailSettings(svc, hotelId);
+  const cfg = smtpConfig();
+
+  if (action === "status" || action === "logs") {
+    let q = svc.from("email_messages").select("*").eq("hotel_id", hotelId).order("created_at", { ascending: false }).limit(50);
+    if (body.reservationId) q = q.eq("reservation_id", String(body.reservationId));
+    const { data, error } = await q;
+    if (error) return bad("Chưa đọc được nhật ký email: " + error.message + ". Kiểm tra đã chạy SQL EMAIL3 chưa.", 500);
+    const profile = (hotel.profile && typeof hotel.profile === "object" ? hotel.profile : {}) as Row;
+    return json({
+      ok: true, settings,
+      hotel: {
+        name: String(hotel.name ?? ""), logoUrl: String(profile.logoUrl ?? ""),
+        address: String(hotel.address ?? profile.address ?? ""), phone: String(hotel.phone ?? profile.phone ?? ""),
+        email: String(hotel.email ?? profile.email ?? ""), websiteUrl: String(profile.websiteUrl ?? ""),
+        timezone: String(hotel.timezone ?? "Asia/Ho_Chi_Minh"),
+        checkInTime: String(hotel.check_in_time ?? "14:00").slice(0, 5),
+        checkOutTime: String(hotel.check_out_time ?? "12:00").slice(0, 5),
+      },
+      smtp: { configured: cfg.configured, host: cfg.host, port: cfg.port, from: cfg.fromAddress, missing: cfg.missing },
+      messages: ((data ?? []) as Row[]).map(messageFromRow),
+    });
+  }
+
+  if (action === "save_settings") {
+    if (caller.role !== "admin") return bad("Chỉ admin mới sửa cài đặt email.", 403);
+    const rawNext = body.settings as EmailSettings;
+    if (!rawNext) return bad("Thiếu cài đặt email.");
+    if (rawNext.replyTo && !isEmail(rawNext.replyTo)) return bad("Email trả lời chưa đúng định dạng.");
+    if (rawNext.testRecipient && !isEmail(rawNext.testRecipient)) return bad("Email nhận test chưa đúng định dạng.");
+    for (const [label, subject, text] of [
+      ["Xác nhận đặt phòng", rawNext.confirmationSubject, rawNext.confirmationBody],
+      ["Hoá đơn PDF", rawNext.invoiceSubject, rawNext.invoiceBody],
+      ["Email Folio", rawNext.folioSubject, rawNext.folioBody],
+      ["Tin nhắn tới khách", rawNext.customSubject, rawNext.customBody],
+    ] as const) {
+      if (!String(subject ?? "").trim() || !String(text ?? "").trim()) return bad(`Mẫu ${label} chưa có đủ tiêu đề và nội dung.`);
+    }
+    const cleaned = cleanEmailSettings(rawNext);
+    if (cleaned.error) return bad(cleaned.error);
+    const next = cleaned.settings;
+    const { data, error } = await svc.from("email_settings").upsert({
+      hotel_id: hotelId, account_id: caller.accountId,
+      from_name: next.fromName.trim() || "CityHouse", reply_to: next.replyTo.trim() || null,
+      confirmation_enabled: next.confirmationEnabled, invoice_enabled: next.invoiceEnabled,
+      confirmation_subject: next.confirmationSubject, confirmation_body: next.confirmationBody,
+      invoice_subject: next.invoiceSubject, invoice_body: next.invoiceBody,
+      folio_subject: next.folioSubject, folio_body: next.folioBody,
+      custom_subject: next.customSubject, custom_body: next.customBody,
+      layout: next.layouts,
+      test_recipient: next.testRecipient.trim() || null,
+      updated_at: new Date().toISOString(), updated_by: caller.userId,
+    }).select("*").single();
+    if (error) return bad("Lưu cài đặt email không thành công: " + error.message + ". Kiểm tra đã chạy SQL EMAIL4 chưa.", 500);
+    return json({ ok: true, settings: settingsFromRow(hotelId, data as Row) });
+  }
+
+  if (action === "test") {
+    if (caller.role !== "admin") return bad("Chỉ admin mới gửi email test.", 403);
+    const draft = body.settings ? cleanEmailSettings(body.settings as EmailSettings) : null;
+    if (draft?.error) return bad(draft.error);
+    const useSettings = draft?.settings ?? settings;
+    const recipient = String(body.recipient || useSettings.testRecipient || caller.email || "").trim();
+    const templateKey = (["confirmation", "invoice", "folio", "custom"].includes(String(body.templateKey)) ? String(body.templateKey) : "") as EmailTemplateKey | "";
+    const profile = (hotel.profile && typeof hotel.profile === "object" ? hotel.profile : {}) as Row;
+    const values = sampleEmailValues(String(hotel.name ?? "Khách sạn"), {
+      hotel_address: String(hotel.address ?? profile.address ?? ""),
+      hotel_phone: String(hotel.phone ?? profile.phone ?? ""),
+      hotel_email: String(hotel.email ?? profile.email ?? ""),
+      support_phone: String(profile.supportPhone ?? hotel.phone ?? profile.phone ?? ""),
+      support_email: String(profile.supportEmail ?? hotel.email ?? profile.email ?? ""),
+      check_in_time: String(hotel.check_in_time ?? "14:00").slice(0, 5),
+      check_out_time: String(hotel.check_out_time ?? "12:00").slice(0, 5),
+      timezone: String(hotel.timezone ?? "Asia/Ho_Chi_Minh") === "Asia/Ho_Chi_Minh" ? "Giờ Việt Nam (UTC+7)" : String(hotel.timezone),
+    });
+    const subjectTemplate = templateKey === "confirmation" ? useSettings.confirmationSubject
+      : templateKey === "invoice" ? useSettings.invoiceSubject
+        : templateKey === "folio" ? useSettings.folioSubject
+          : templateKey === "custom" ? useSettings.customSubject : "";
+    const bodyTemplate = templateKey === "confirmation" ? useSettings.confirmationBody
+      : templateKey === "invoice" ? useSettings.invoiceBody
+        : templateKey === "folio" ? useSettings.folioBody
+          : templateKey === "custom" ? useSettings.customBody : "";
+    const content = templateKey
+      ? buildEmailContent(useSettings, templateKey, bodyTemplate, values, emailBaseUrl(req))
+      : { text: `Kính chào anh/chị,\n\nĐây là email test từ cityhousePMS qua Google Workspace SMTP relay.\nKhách sạn: ${hotel.name}\nMáy chủ gửi: ${cfg.host}:${cfg.port}\n\nNếu nhận được email này, cấu hình gửi đã hoạt động.`, html: undefined as string | undefined };
+    const testPdf = templateKey === "confirmation" ? await buildConfirmationPdf({
+      hotel, reservation: { id: values.booking_code }, values,
+      layout: useSettings.layouts.confirmation, baseUrl: emailBaseUrl(req),
+    }) : null;
+    const result = await sendLoggedEmail({
+      svc, hotelId, accountId: caller.accountId, kind: "test", recipient,
+      subject: templateKey ? `[TEST] ${renderEmailVariables(subjectTemplate, values)}` : `Email test cityhousePMS — ${hotel.name}`,
+      body: content.text, html: content.html,
+      attachments: testPdf ? [{ filename: `CityHouse_Booking_${values.booking_code}.pdf`, content: testPdf, contentType: "application/pdf" }] : undefined,
+      fromName: useSettings.fromName, replyTo: useSettings.replyTo, createdBy: caller.userId,
+      metadata: { smtpHost: cfg.host, smtpPort: cfg.port, templateKey: templateKey || null, body: bodyTemplate || content.text },
+    });
+    return json(result as Record<string, unknown>, result.ok ? 200 : 502);
+  }
+
+  if (action === "retry") {
+    const { data: old } = await svc.from("email_messages").select("*").eq("id", String(body.messageId ?? "")).eq("hotel_id", hotelId).maybeSingle();
+    if (!old) return bad("Không tìm thấy email cần gửi lại.", 404);
+    if (old.status === "sent") return bad("Email này đã gửi thành công, không gửi lại bằng nút thử lại.");
+    if (old.kind === "test") {
+      if (caller.role !== "admin") return bad("Chỉ admin mới gửi lại email test.", 403);
+      const result = await sendLoggedEmail({
+        svc, hotelId, accountId: caller.accountId, kind: "test", recipient: String(old.recipient),
+        subject: String(old.subject), body: `Đây là email test gửi lại từ cityhousePMS qua Google Workspace SMTP relay.\nKhách sạn: ${hotel.name}`,
+        fromName: settings.fromName, replyTo: settings.replyTo, createdBy: caller.userId,
+        existingMessageId: String(old.id),
+      });
+      return json(result as Record<string, unknown>, result.ok ? 200 : 502);
+    }
+    const reservation = old.reservation_id ? await reservationFor(svc, hotelId, String(old.reservation_id)) : null;
+    if (!reservation) return bad("Không tìm thấy đơn của email cần gửi lại.", 404);
+    if (old.kind === "booking_confirmation") {
+      const result = await sendConfirmation(svc, req, { hotel, reservation, settings, caller, force: true, existingMessageId: String(old.id), recipientOverride: String(old.recipient), subjectOverride: String(old.subject), bodyOverride: String((old.metadata as Row | null)?.body ?? "") || undefined });
+      return json(result as Record<string, unknown>, result.ok ? 200 : 502);
+    }
+    if (old.kind === "invoice") {
+      const { data: invoice } = await svc.from("invoices").select("*").eq("id", String(old.invoice_id ?? "")).eq("hotel_id", hotelId).maybeSingle();
+      if (!invoice) return bad("Không tìm thấy hoá đơn của email cần gửi lại.", 404);
+      const result = await sendInvoice(svc, { hotel, reservation, invoice: invoice as Row, settings, caller, recipientOverride: String(old.recipient), subjectOverride: String(old.subject), bodyOverride: String((old.metadata as Row | null)?.body ?? "") || undefined, force: true, existingMessageId: String(old.id) });
+      return json(result as Record<string, unknown>, result.ok ? 200 : 502);
+    }
+    if (old.kind === "folio" || old.kind === "custom") {
+      const meta = (old.metadata ?? {}) as Row;
+      const result = await sendCompose(svc, { hotel, reservation, settings, caller, kind: old.kind, recipient: String(old.recipient), subject: String(old.subject), body: String(meta.body ?? ""), attachInvoiceId: meta.attachInvoiceId ? String(meta.attachInvoiceId) : undefined, existingMessageId: String(old.id) });
+      return json(result as Record<string, unknown>, result.ok ? 200 : 502);
+    }
+    return bad("Loại email này không gửi lại được.");
+  }
+
+  const reservation = await reservationFor(svc, hotelId, String(body.reservationId ?? ""));
+  if (!reservation) return bad("Không tìm thấy đơn.", 404);
+
+  if (action === "confirmation") {
+    const result = await sendConfirmation(svc, req, { hotel, reservation, settings, caller, force: body.force === true, recipientOverride: body.recipient ? String(body.recipient) : undefined, subjectOverride: body.subject ? String(body.subject) : undefined, bodyOverride: body.body ? String(body.body) : undefined });
+    return json(result as Record<string, unknown>, result.ok ? 200 : 502);
+  }
+  if (action === "invoice") {
+    let invoice: Row | null = null;
+    if (body.invoiceId) {
+      const { data } = await svc.from("invoices").select("*").eq("id", String(body.invoiceId)).eq("hotel_id", hotelId).eq("reservation_id", reservation.id).maybeSingle();
+      invoice = (data ?? null) as Row | null;
+    } else {
+      const { data } = await svc.from("invoices").select("*").eq("hotel_id", hotelId).eq("reservation_id", reservation.id)
+        .eq("kind", "invoice").neq("status", "voided").order("created_at", { ascending: false }).limit(1);
+      invoice = (((data ?? []) as Row[])[0] ?? null);
+    }
+    if (!invoice) return bad("Đơn chưa có hoá đơn để gửi. Tạo hoá đơn trước rồi mới gửi email.");
+    if (invoice.status === "voided") return bad("Hoá đơn đã huỷ, không gửi email.");
+    const result = await sendInvoice(svc, {
+      hotel, reservation, invoice, settings, caller,
+      recipientOverride: body.recipient ? String(body.recipient) : undefined,
+      subjectOverride: body.subject ? String(body.subject) : undefined,
+      bodyOverride: body.body ? String(body.body) : undefined,
+      force: body.force === true,
+    });
+    return json(result as Record<string, unknown>, result.ok ? 200 : 502);
+  }
+  if (action === "compose") {
+    const kind = body.kind === "folio" ? "folio" : "custom";
+    const result = await sendCompose(svc, { hotel, reservation, settings, caller, kind, recipient: String(body.recipient ?? ""), subject: String(body.subject ?? ""), body: String(body.body ?? ""), attachInvoiceId: body.attachInvoiceId ? String(body.attachInvoiceId) : undefined });
+    return json(result as Record<string, unknown>, result.ok ? 200 : 502);
+  }
+  return bad("Thao tác email không hợp lệ.");
+}

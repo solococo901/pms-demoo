@@ -1,4 +1,5 @@
 "use client";
+// CALENDARCB3-20261216 — thanh binh hanh Cloudbeds, cot ngay rong hon, doan tach ky sang cung nhau khi re chuot.
 // REG40FIX-20261216 — ton am hien "Thua N don" kem nguyen nhan chua gan.
 // CALENDAR1LANE1-20261215 — moi phong vat ly 1 lan; an thanh lich su da tra, giu chan chong phong.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -119,7 +120,7 @@ const HK_LABEL: Record<string, string> = {
   out_of_order: "Đang sửa",
 };
 
-// Ten ngan kenh de hien trong o Ngung ban (o lich chi rong ~64px).
+// Ten ngan kenh de hien trong o Ngung ban (o lich rong ~68px).
 const CH_SHORT: Record<string, string> = { website: "Web", frontdesk: "Lễ tân", booking_com: "B.com", expedia: "Expedia", airbnb: "Airbnb", agoda: "Agoda" };
 
 /** what is being dragged right now */
@@ -193,6 +194,7 @@ export default function StaffCalendar() {
   const [dragging, setDragging] = useState<DragItem | null>(null);
   // O lich dang re chuot qua khi keo (de ve "bong" xem don se roi vao dau).
   const [dragOver, setDragOver] = useState<{ roomNumber: string; dayIndex: number } | null>(null);
+  const [hoverSplitId, setHoverSplitId] = useState<string | null>(null); // CALENDARCB3-20261216
   function clearDrag() { setDragging(null); setDragOver(null); }
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [popupAnchor, setPopupAnchor] = useState<{ x: number; y: number } | null>(null);
@@ -215,6 +217,31 @@ export default function StaffCalendar() {
 
   const selectedBlock = blocks.find((b) => b.id === selectedBlockId) ?? null;
   const typeName = (tid: string) => typeNames[tid] ?? tid;
+  // CALENDARCB3-20261216: mot doan tach ky phai tu noi duoc no la
+  // doan may cua ky nao, tu phong/loai nao sang va tiep theo di dau.
+  const splitMetaFor = (res: Reservation) => {
+    if (!res.splitStayId) return null;
+    const segments = activeSegmentsOf(res, reservations);
+    if (segments.length <= 1) return null;
+    const index = segments.findIndex((x) => x.id === res.id);
+    if (index < 0) return null;
+    const d = (iso: string) => iso.split("-").reverse().join("/");
+    const segText = (seg: Reservation, label: string) => `${label}: ${seg.id} · ${seg.roomNumbers.length ? `phòng ${seg.roomNumbers.join(", ")}` : "chưa gán phòng"} · ${typeName(seg.roomTypeId)} · ${d(seg.checkIn)} → ${d(seg.checkOut)}`;
+    const origin = segments[0];
+    const prev = segments[index - 1];
+    const next = segments[index + 1];
+    return {
+      label: `${index + 1}/${segments.length}`,
+      detail: [
+        `Tách kỳ đoạn ${index + 1}/${segments.length} · đơn gốc ${origin.id}`,
+        `Toàn kỳ: ${d(origin.checkIn)} → ${d(segments[segments.length - 1].checkOut)}`,
+        prev ? segText(prev, "Đoạn trước") : undefined,
+        segText(res, "Đoạn này"),
+        next ? segText(next, "Đoạn sau") : undefined,
+        "Rê chuột để sáng tất cả đoạn của cùng kỳ ở",
+      ].filter(Boolean).join("\n"),
+    };
+  };
 
   // Khi form chan phong mo ra (tao moi hay sua), cuon toi cho no
   // de nguoi dung thay ngay no vua xuat hien (form nam tren dau
@@ -1769,15 +1796,15 @@ export default function StaffCalendar() {
         <div className="min-w-0 flex-1">
           <div className="flex items-start gap-0 bg-surface">
             {/* ===== ASIDE (cot Phong) — thu tu: 4 icon, Hom nay, All Room Types, loai phong, phong ===== */}
-            <div className="w-[260px] shrink-0 bg-surface">
+            <div className="w-[232px] shrink-0 bg-surface">
               {/* 1. 4 icon */}
-              <div className="flex h-10 items-center gap-1 border-b border-[var(--nui-bg)] bg-surface px-3">
-                <button onClick={() => { setPanelOpen((v) => !v); setCalOpen(false); }} title="Mở/đóng panel đơn chưa xếp phòng" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-line bg-surface text-ink hover:bg-surface-muted">
-                  <IconMenu className="h-5 w-5" />
+              <div className="flex h-8 items-center gap-1 border-b border-[var(--nui-bg)] bg-surface px-2">
+                <button onClick={() => { setPanelOpen((v) => !v); setCalOpen(false); }} title="Mở/đóng panel đơn chưa xếp phòng" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-line bg-surface text-ink hover:bg-surface-muted">
+                  <IconMenu className="h-4 w-4" />
                 </button>
                 <div className="relative">
-                  <button onClick={() => { setJumpOpen((v) => !v); setQuickOpen(false); }} title="Nhảy tới ngày" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-line bg-surface text-ink hover:bg-surface-muted">
-                    <IconCalendar className="h-5 w-5" />
+                  <button onClick={() => { setJumpOpen((v) => !v); setQuickOpen(false); }} title="Nhảy tới ngày" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-line bg-surface text-ink hover:bg-surface-muted">
+                    <IconCalendar className="h-4 w-4" />
                   </button>
                   {jumpOpen && (
                     <>
@@ -1789,12 +1816,12 @@ export default function StaffCalendar() {
                     </>
                   )}
                 </div>
-                <button onClick={() => setPanelOpen(true)} title="Mở panel đơn chưa xếp phòng" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-line bg-surface text-ink hover:bg-surface-muted">
-                  <IconSearch className="h-5 w-5" />
+                <button onClick={() => setPanelOpen(true)} title="Mở panel đơn chưa xếp phòng" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-line bg-surface text-ink hover:bg-surface-muted">
+                  <IconSearch className="h-4 w-4" />
                 </button>
                 <div className="relative">
-                  <button onClick={() => { setQuickOpen((v) => !v); setJumpOpen(false); }} title="Tác vụ nhanh" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-success text-white hover:opacity-90">
-                    <IconPlus className="h-5 w-5" />
+                  <button onClick={() => { setQuickOpen((v) => !v); setJumpOpen(false); }} title="Tác vụ nhanh" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-success text-white hover:opacity-90">
+                    <IconPlus className="h-4 w-4" />
                   </button>
                   {quickOpen && (
                     <>
@@ -1809,13 +1836,13 @@ export default function StaffCalendar() {
                 </div>
               </div>
               {/* 2. Hom nay */}
-              <div className="flex h-9 items-center gap-1.5 border-b border-[var(--nui-bg)] bg-surface px-3">
+              <div className="flex h-8 items-center gap-1 border-b border-[var(--nui-bg)] bg-surface px-2">
                 <button onClick={() => setStartDate((d) => addDays(d, -7))} className="rounded-full border border-line bg-surface px-2 py-1 text-sm font-semibold text-ink">‹</button>
                 <button onClick={() => setStartDate(addDays(todayStr, -2))} className="rounded-full border border-line bg-surface px-3 py-1 text-sm font-bold text-primary">Hôm nay</button>
                 <button onClick={() => setStartDate((d) => addDays(d, 7))} className="rounded-full border border-line bg-surface px-2 py-1 text-sm font-semibold text-ink">›</button>
               </div>
               {/* 3. All Room Types */}
-              <div className="flex h-9 items-center gap-1 border-b border-[var(--nui-bg)] bg-surface px-3">
+              <div className="flex h-8 items-center gap-1 border-b border-[var(--nui-bg)] bg-surface px-2">
                 <span className="shrink-0 text-xs text-muted">▾</span>
                 <select value={typeFilter ?? ""} onChange={(e) => setTypeFilter(e.target.value || null)} className="appearance-none border-0 bg-transparent px-0 py-1 text-sm font-semibold text-ink">
                   <option value="">All Room Types</option>
@@ -1827,39 +1854,47 @@ export default function StaffCalendar() {
               {/* 4-7. Loai phong + phong */}
               {gridGroups.map((g) => (
                 <div key={g.typeId}>
-                  <div onClick={() => setCollapsedTypes((c) => ({ ...c, [g.typeId]: !c[g.typeId] }))} title={collapsedTypes[g.typeId] ? "Mở rộng loại phòng" : "Thu gọn loại phòng"} className="flex h-10 cursor-pointer items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-3 hover:bg-primary-soft">
+                  <div onClick={() => setCollapsedTypes((c) => ({ ...c, [g.typeId]: !c[g.typeId] }))} title={collapsedTypes[g.typeId] ? "Mở rộng loại phòng" : "Thu gọn loại phòng"} className="flex h-8 cursor-pointer items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-2 hover:bg-primary-soft">
                     <span className="whitespace-nowrap text-xs font-bold text-ink">{collapsedTypes[g.typeId] ? "▸" : "▾"} {g.name}</span>
                   </div>
                   {stopSellByType[g.typeId] && (
-                    <div className="flex h-7 items-center border-b border-[var(--nui-bg)] bg-surface px-3">
+                    <div className="flex h-6 items-center border-b border-[var(--nui-bg)] bg-surface px-2">
                       <span className="whitespace-nowrap text-[11px] font-bold text-warning">⊘ Ngừng bán</span>
                     </div>
                   )}
                   {!collapsedTypes[g.typeId] && g.rooms.map((room) => (
-                    <div key={room.number} style={{ height: 40 }} className="flex items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-3">
+                    <div key={room.number} style={{ height: 34 }} className="flex items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-2">
                       <div className="whitespace-nowrap text-sm font-medium text-ink">{room.number}</div>
                       <span className="shrink-0 text-danger">*</span>
                     </div>
                   ))}
                 </div>
               ))}
-              {/* o goc duoi (khop hang tieu de ngay cuoi lich) */}
-              <div className="h-18 shrink-0 bg-surface" />
+              {/* o goc duoi: chu thich thanh don kieu Cloudbeds */}
+              <div className="flex h-14 shrink-0 flex-col justify-center gap-0.5 bg-surface px-2 text-[10px] leading-tight text-muted">
+                <div className="flex items-center gap-2">
+                  <span className="h-2.5 w-7 shrink-0 bg-[#4aa8de]" style={{ clipPath: "polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%)" }} />
+                  <span>Đã xác nhận</span>
+                  <span className="h-2.5 w-7 shrink-0 bg-[#2aa76d]" style={{ clipPath: "polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%)" }} />
+                  <span>Đang ở</span>
+                </div>
+                <div><span className="rounded-full bg-ink px-1.5 py-0.5 font-bold text-white">1/2</span> đoạn tách kỳ · rê chuột sáng cả kỳ</div>
+              </div>
             </div>
             {/* ===== VUNG NGAY (cuon ngang) ===== */}
             <div className="min-w-0 flex-1 overflow-x-auto bg-surface">
               <div
                 className="grid"
                 style={{
-                  gridTemplateColumns: `repeat(${days.length}, minmax(64px, 1fr))`,
-                  minWidth: `${days.length * 64}px`,
+                  gridTemplateColumns: `repeat(${days.length}, minmax(68px, 1fr))`,
+                  minWidth: `${days.length * 68}px`,
                 }}
               >
                 {/* thang */}
                 {monthRuns.map((m, i) => (
                   <div
                     key={i}
-                    className="flex h-10 items-center border-l border-[var(--nui-bg)] bg-surface px-2 text-[11px] font-bold tracking-wide text-ink"
+                    className="flex h-8 items-center border-l border-[var(--nui-bg)] bg-surface px-1.5 text-[11px] font-bold tracking-wide text-ink"
                     style={{ gridColumn: `span ${m.span}` }}
                   >
                     {m.label}
@@ -1874,7 +1909,7 @@ export default function StaffCalendar() {
                       const left = leftByType[g.typeId]?.[i] ?? 0;
                       const detail = availabilityByType[g.typeId]?.[i];
                       return (
-                        <div key={d} title={detail ? `Bán được ${detail.sellable} · đã gán ${detail.assignedUsed} · chưa gán ${detail.unassignedUsed}${detail.held ? ` · giữ phòng ${detail.held}` : ""}${detail.overbooked ? ` · THỪA ${detail.overbooked} đơn` : ""}` : undefined} className={`flex h-10 flex-col items-center justify-center border-b border-l border-[var(--nui-bg)] px-1 text-center leading-tight ${left < 0 ? "bg-danger-soft" : d === assignDate ? "bg-warning-soft" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}>
+                        <div key={d} title={detail ? `Bán được ${detail.sellable} · đã gán ${detail.assignedUsed} · chưa gán ${detail.unassignedUsed}${detail.held ? ` · giữ phòng ${detail.held}` : ""}${detail.overbooked ? ` · THỪA ${detail.overbooked} đơn` : ""}` : undefined} className={`flex h-8 flex-col items-center justify-center border-b border-l border-[var(--nui-bg)] px-0.5 text-center leading-tight ${left < 0 ? "bg-danger-soft" : d === assignDate ? "bg-warning-soft" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}>
                           <div className={`text-xs font-bold ${left < 0 ? "text-danger" : "text-ink"}`}>
                             {left < 0 ? `Thừa ${-left}` : left}
                           </div>
@@ -1893,7 +1928,7 @@ export default function StaffCalendar() {
                           const title = bl.length === 0 ? undefined : `Ngừng bán: ${names.join(", ")}${reason ? ` — ${reason}` : ""}`;
                           const short = chs.length === 0 ? "" : chs.length === 1 ? (CH_SHORT[chs[0].channelCode ?? ""] ?? chs[0].channelCode ?? "") : `${CH_SHORT[chs[0].channelCode ?? ""] ?? chs[0].channelCode ?? ""} +${chs.length - 1}`;
                           return (
-                            <div key={d} title={title} className={`flex h-7 items-center justify-center border-b border-l border-[var(--nui-bg)] px-1 text-center text-[10px] font-bold leading-tight ${bl.length > 0 ? "bg-warning-soft text-warning" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}>
+                            <div key={d} title={title} className={`flex h-6 items-center justify-center border-b border-l border-[var(--nui-bg)] px-0.5 text-center text-[10px] font-bold leading-tight ${bl.length > 0 ? "bg-warning-soft text-warning" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}>
                               {full ? "ĐÓNG BÁN" : short}
                             </div>
                           );
@@ -1926,7 +1961,7 @@ export default function StaffCalendar() {
                                 setSpotAnchor({ x: e.clientX, y: e.clientY });
                               }
                             }}
-                            style={{ height: 40 }}
+                            style={{ height: 34 }}
                             className={`relative border-b border-l border-[var(--nui-bg)] ${
                               assigningBooking &&
                               day >= assigningBooking.checkIn &&
@@ -1957,12 +1992,12 @@ export default function StaffCalendar() {
                                     key={b.id}
                                     onClick={(e) => { e.stopPropagation(); setSelectedBlockId(b.id); }}
                                     title={`${b.kind === "out_of_order" ? "Phòng hỏng" : "Tạm đóng"} · ${b.from} → ${b.to} · ${b.reason} (bấm để xem / xoá)`}
-                                    className={`absolute z-[5] flex cursor-pointer items-center overflow-hidden whitespace-nowrap px-3 text-[11px] font-medium text-white ${b.kind === "out_of_order" ? "bg-muted" : "bg-muted"}`}
+                                    className={`absolute z-[5] flex cursor-pointer items-center gap-1 overflow-hidden whitespace-nowrap pl-3 pr-1.5 text-[11px] font-medium text-white transition hover:brightness-95 active:scale-[0.99] active:brightness-90 ${b.kind === "out_of_order" ? "bg-muted" : "bg-muted"}`}
                                     style={{
-                                      top: 4, height: 32,
-                                      left: startsMid ? "calc(50% + 1px)" : "2px",
-                                      width: `calc(${spanCells * 100}% - ${startsMid ? 3 : 4}px)`,
-                                      clipPath: "polygon(8px 0, calc(100% - 8px) 0, 100% 50%, calc(100% - 8px) 100%, 8px 100%, 0 50%)",
+                                      top: 3, height: 27,
+                                      left: startsMid ? "calc(50% - 5px)" : "2px",
+                                      width: `calc(${spanCells * 100}% ${startsMid ? (endsMid ? "+ 9px" : "+ 3px") : (endsMid ? "+ 2px" : "- 4px")})`,
+                                      clipPath: `polygon(${startIdx < 0 ? "0" : "12px"} 0, 100% 0, calc(100% - ${endIdx > days.length ? "0px" : "12px"}) 100%, 0 100%)`,
                                     }}
                                   >
                                     {b.kind === "out_of_order" ? <IconBan className="h-4 w-4" /> : <IconDroplet className="h-4 w-4" />} {b.reason}
@@ -1986,11 +2021,12 @@ export default function StaffCalendar() {
                                     key={h.id}
                                     onClick={(e) => { e.stopPropagation(); setSelectedHoldId(h.id); }}
                                     title={`Đang giữ cho ${h.guestName || "khách"} · ${h.from} → ${h.to} · hết hạn ${new Date(h.expiresAt).toLocaleString("vi-VN")} (bấm để tạo đơn / hủy giữ)`}
-                                    className="absolute z-[6] flex cursor-pointer items-center overflow-hidden whitespace-nowrap border border-dashed border-warning bg-warning-soft px-3 text-[11px] font-medium text-warning"
+                                    className="absolute z-[6] flex cursor-pointer items-center overflow-hidden whitespace-nowrap bg-warning-soft pl-3 pr-1.5 text-[11px] font-medium text-warning shadow-[inset_0_0_0_1px_var(--cb-warning,#f59e0b)] transition hover:brightness-95 active:scale-[0.99] active:brightness-90"
                                     style={{
-                                      top: 4, height: 32,
-                                      left: startsMid ? "calc(50% + 1px)" : "2px",
-                                      width: `calc(${spanCells * 100}% - ${startsMid ? 3 : 4}px)`,
+                                      top: 3, height: 27,
+                                      left: startsMid ? "calc(50% - 5px)" : "2px",
+                                      width: `calc(${spanCells * 100}% ${startsMid ? (endsMid ? "+ 9px" : "+ 3px") : (endsMid ? "+ 2px" : "- 4px")})`,
+                                      clipPath: `polygon(${startIdx < 0 ? "0" : "12px"} 0, 100% 0, calc(100% - ${endIdx > days.length ? "0px" : "12px"}) 100%, 0 100%)`,
                                     }}
                                   >
                                     ◷ Đang giữ · {h.guestName || "khách"}
@@ -2012,13 +2048,22 @@ export default function StaffCalendar() {
                                 const endsMid = endIdx < days.length;
                                 const spanCells =
                                   visibleEnd - visibleStart - (startsMid ? 0.5 : 0) + (endsMid ? 0.5 : 0);
+                                const splitMeta = splitMetaFor(r); // CALENDARCB3-20261216
                                 return (
                                   <ReservationBar
                                     key={r.id + room.number}
                                     reservation={r}
                                     balanceOverride={isCancelledOrNoShow(r) ? terminalFolioTotals(r, folioItems.filter((f) => f.reservationId === r.id)).balance : undefined}
                                     isGroup={!!r.groupId && reservations.filter((x) => x.groupId === r.groupId).length > 1}
-                                    isSplit={!!r.splitStayId && reservations.some((x) => x.id !== r.id && x.splitStayId === r.splitStayId && x.status !== "cancelled" && x.status !== "no_show")}
+                                    isSplit={!!splitMeta}
+                                    splitLabel={splitMeta?.label}
+                                    splitDetail={splitMeta?.detail}
+                                    roomNumber={room.number}
+                                    startsBeforeWindow={startIdx < 0}
+                                    endsAfterWindow={endIdx >= days.length}
+                                    splitHighlighted={!!r.splitStayId && hoverSplitId === r.splitStayId}
+                                    splitMuted={!!hoverSplitId && hoverSplitId !== r.splitStayId}
+                                    onSplitHover={(hovering) => setHoverSplitId(hovering && r.splitStayId ? r.splitStayId : null)}
                                     span={spanCells}
                                     lane={0}
                                     locked={isLocked(r.id, room.number)}
@@ -2073,10 +2118,11 @@ export default function StaffCalendar() {
                                 : !segmentDateGuard(ghostRes, gIn, gOut) && validateDrop(availData, ghostRes, room.number, gIn, gOut, todayStr, restrictions, dragging.roomNumber ?? undefined).ok; // CASE15FIX-20261213
                               return (
                                 <div
-                                  className={`pointer-events-none absolute top-1 z-20 h-8 flex items-center overflow-hidden whitespace-nowrap px-3 text-[11px] font-semibold leading-tight opacity-80 ${gOk ? "border-2 border-dashed border-primary bg-primary-soft text-primary" : "border-2 border-dashed border-danger bg-danger-soft text-danger"}`}
+                                  className={`pointer-events-none absolute top-[3px] z-20 flex h-[27px] items-center overflow-hidden whitespace-nowrap pl-3 pr-2 text-[11px] font-semibold leading-tight opacity-85 ${gOk ? "bg-primary-soft text-primary shadow-[inset_0_0_0_2px_var(--cb-blue,#2563eb)]" : "bg-danger-soft text-danger shadow-[inset_0_0_0_2px_var(--cb-danger,#e5484d)]"}`}
                                   style={{
-                                    left: gStartsMid ? "calc(50% + 2px)" : "4px",
-                                    width: `calc(${gSpan * 100}% - ${gStartsMid ? 6 : 8}px)`,
+                                    left: gStartsMid ? "calc(50% - 5px)" : "2px",
+                                    width: `calc(${gSpan * 100}% ${gStartsMid ? (gEndsMid ? "+ 9px" : "+ 3px") : (gEndsMid ? "+ 2px" : "- 4px")})`,
+                                    clipPath: `polygon(${ghostStartIdx < 0 ? "0" : "12px"} 0, 100% 0, calc(100% - ${ghostEndIdx > days.length ? "0px" : "12px"}) 100%, 0 100%)`,
                                   }}
                                 >
                                   <span className="truncate">{ghostRes.guestName} → {room.number}</span>

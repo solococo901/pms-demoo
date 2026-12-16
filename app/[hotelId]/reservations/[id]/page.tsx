@@ -1,4 +1,5 @@
 "use client";
+// EMAIL3-20261216 — header/ACTIONS/tabs Cloudbeds + Email Messages, khong tra phong nhanh.
 // REG40FIX-20261216 — doan dang o co Tra phong toan ky + Khach bo di.
 // CASE40FIX3-20261215 — khach bo di: AR theo tung Folio, bu so du thua, khoa nguoi/ca hien tai.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -71,6 +72,7 @@ import { useToast } from "@/components/Toast";
 import { DatePicker } from "@/components/DatePicker";
 import { GuestTagChips } from "@/components/GuestTagChips";
 import EditReservation, { type EditReservationDraft } from "@/components/EditReservation";
+import { EmailComposeModal, EmailMessagesTab, type EmailComposeMode } from "@/components/ReservationEmailPanel"; // EMAIL3-20261216
 import { IconLock, IconLockOpen } from "@/components/icons";
 import {
   blockingReservations,
@@ -228,14 +230,21 @@ const fmtDateTime = (iso: string) => {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`;
 };
-type TabKey = "stay" | "folio" | "guest" | "notes" | "activity";
+type TabKey = "stay" | "folio" | "guest" | "credit_cards" | "notes" | "documents" | "activity" | "email"; // EMAIL3-20261216
 const TABS: { key: TabKey; label: string }[] = [
-  { key: "stay", label: "Chỗ ở" },
+  { key: "stay", label: "Accommodations" },
   { key: "folio", label: "Folio" },
-  { key: "guest", label: "Khách" },
-  { key: "notes", label: "Ghi chú" },
-  { key: "activity", label: "Hoạt động" },
-];
+  { key: "guest", label: "Guest Details" },
+  { key: "credit_cards", label: "Credit Cards" },
+  { key: "notes", label: "Notes" },
+  { key: "documents", label: "Documents" },
+  { key: "activity", label: "Reservation Activity" },
+  { key: "email", label: "Email Messages" },
+]; // EMAIL3-20261216
+const STATUS_EN: Record<ReservationStatus, string> = {
+  pending: "CONFIRMATION PENDING", confirmed: "CONFIRMED", in_house: "IN-HOUSE",
+  checked_out: "CHECKED OUT", cancelled: "CANCELLED", no_show: "NO-SHOW",
+};
 
 type GuestNote = { id: string; body: string; archived: boolean; createdAt: string };
 
@@ -361,6 +370,9 @@ export default function ReservationDetailPage() {
   const [editing, setEditing] = useState(false);
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
+  const [emailCompose, setEmailCompose] = useState<EmailComposeMode | null>(null); // EMAIL3-20261216
+  const [emailRefresh, setEmailRefresh] = useState(0);
+  const [emailInvoice, setEmailInvoice] = useState<{ id: string; number: string } | null>(null);
   const [alertMsg, setAlertMsg] = useState<string | null>(null);
 // Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
   const [pendingChannex, setPendingChannex] = useState<{ revisionId: string; payload: Record<string, any> } | null>(null);
@@ -2942,6 +2954,66 @@ export default function ReservationDetailPage() {
     window.open(`/print/invoice/${latestInvoice.id}`, "_blank");
   }
 
+  // EMAIL3-20261216 — Export/Print that trong ACTIONS, khong nut gia.
+  function exportFolioXls() {
+    if (!detail) return;
+    const esc = (v: unknown) => String(v ?? "").split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;");
+    const rows = folioRows.map((r) => `<tr><td>${esc(fmtDate(r.serviceDate))}</td><td>${esc(r.name)}</td><td>${esc(r.type)}</td><td>${r.debit || ""}</td><td>${r.credit || ""}</td><td>${esc(r.status)}</td></tr>`).join("");
+    const html = `<html><head><meta charset="utf-8"></head><body><h2>Folio ${esc(detail.id)} — ${esc(detail.guestName)}</h2><table border="1"><tr><th>Date</th><th>Description</th><th>Type</th><th>Debit</th><th>Credit</th><th>Status</th></tr>${rows}<tr><td colspan="3"><b>Balance Due</b></td><td colspan="3"><b>${balance}</b></td></tr></table></body></html>`;
+    const url = URL.createObjectURL(new Blob(["\ufeff" + html], { type: "application/vnd.ms-excel;charset=utf-8" }));
+    const a = document.createElement("a"); a.href = url; a.download = `folio-${detail.id}.xls`; a.click(); URL.revokeObjectURL(url);
+  }
+  function printConfirmation() { // EMAIL5FIX-20261216
+    if (!detail) return;
+    const w = window.open("", "_blank");
+    if (!w) { showToast("Trình duyệt chặn cửa sổ in xác nhận đặt phòng.", "error"); return; }
+    const esc = (v: unknown) => String(v ?? "").split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;").split(String.fromCharCode(34)).join("&quot;");
+    const logo = `${window.location.origin}/cityhouse-booking-logo.png`;
+    const discount = Math.min(0, roomAdjustTotal);
+    const roomPrice = totalDue - discount;
+    const payment = balance <= 0 ? "ĐÃ GHI NHẬN THANH TOÁN" : detail.paidAmount > 0 ? `ĐÃ THANH TOÁN MỘT PHẦN · CÒN ${fmtM(balance)}` : `CHƯA THANH TOÁN · CÒN ${fmtM(balance)}`;
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>CityHouse Booking ${esc(detail.id)}</title><style>
+      @page{size:A4;margin:18mm}*{box-sizing:border-box}body{font-family:Arial,sans-serif;color:#17293e;margin:0}.wrap{max-width:760px;margin:auto}
+      .logo{width:320px;max-width:80%;display:block}.kicker{margin-top:28px;color:#1e3a6e;font-weight:bold;letter-spacing:.08em;font-size:13px}
+      h1{color:#1e3a6e;font-size:30px;margin:14px 0 10px}.muted{color:#68707a;line-height:1.6}.code{margin:26px 0;padding:18px;border:1px solid #dfe5ec;border-radius:10px}
+      .label{color:#68707a;font-size:12px;font-weight:bold;letter-spacing:.06em}.code b{display:block;color:#1e3a6e;font-size:30px;margin-top:6px}
+      .grid{display:grid;grid-template-columns:1fr 1fr;gap:22px;margin:24px 0}.box{border-top:3px solid #1e3a6e;padding-top:12px}.big{font-size:20px;font-weight:bold;color:#1e3a6e}
+      table{width:100%;border-collapse:collapse;margin:18px 0}td{padding:10px 0;border-bottom:1px solid #e5e9f0}td:last-child{text-align:right;font-weight:bold}
+      .total{color:#1e3a6e;font-size:22px}.paid{margin:18px 0;padding:14px;background:#eef4ff;color:#1e3a6e;font-weight:bold;border-radius:8px}
+      h2{color:#1e3a6e;font-size:16px;margin:24px 0 8px}.footer{margin-top:30px;border-top:1px solid #dfe5ec;padding-top:14px;color:#68707a;font-size:12px}
+    </style></head><body><main class="wrap">
+      <img class="logo" src="${esc(logo)}" alt="CityHouse Booking">
+      <div class="kicker">XÁC NHẬN ĐẶT PHÒNG CHÍNH THỨC</div>
+      <h1>Hẹn gặp Quý khách tại CityHouse.</h1>
+      <p class="muted">Cảm ơn Quý khách đã lựa chọn CityHouse. Chúng tôi hân hạnh đón tiếp Quý khách.</p>
+      <div class="code"><span class="label">MÃ XÁC NHẬN ĐẶT PHÒNG</span><b>${esc(detail.id)}</b></div>
+      <div class="grid">
+        <section class="box"><div class="label">NHẬN PHÒNG</div><div class="big">${esc(fmtDate(detail.checkIn))}</div><div class="muted">Từ ${esc(checkInTime)}</div></section>
+        <section class="box"><div class="label">TRẢ PHÒNG</div><div class="big">${esc(fmtDate(detail.checkOut))}</div><div class="muted">${detailNights} đêm lưu trú | Giờ Việt Nam (UTC+7)</div></section>
+      </div>
+      <h2>THÔNG TIN LƯU TRÚ</h2>
+      <table>
+        <tr><td>Tên khách</td><td>${esc(detail.guestName)}</td></tr>
+        <tr><td>Hạng phòng</td><td>${esc(roomTypeName(detail.roomTypeId))}${detail.roomNumbers.length ? ` · Phòng ${esc(detail.roomNumbers.join(", "))}` : ""}</td></tr>
+        <tr><td>Gói giá</td><td>${esc(detailPlan?.name ?? detail.ratePlanId)}</td></tr>
+        <tr><td>Số khách</td><td>${detail.guests}</td></tr>
+      </table>
+      <h2>CHI TIẾT THANH TOÁN</h2>
+      <table>
+        <tr><td>Giá phòng</td><td>${esc(fmtM(roomPrice))}</td></tr>
+        ${discount < 0 ? `<tr><td>Ưu đãi</td><td>${esc(fmtM(discount))}</td></tr>` : ""}
+        <tr><td class="total">TỔNG GIÁ TRỊ ĐẶT PHÒNG</td><td class="total">${esc(fmtM(totalDue))}</td></tr>
+        <tr><td>Đã thanh toán</td><td>${esc(fmtM(detail.paidAmount))}</td></tr>
+        <tr><td>Còn lại</td><td>${esc(fmtM(Math.max(0, balance)))}</td></tr>
+      </table>
+      <div class="paid">${esc(payment)}</div>
+      <h2>CHUẨN BỊ NHẬN PHÒNG</h2>
+      <p class="muted">Mang theo giấy tờ tùy thân hợp lệ và mã đặt phòng. Liên hệ cơ sở trước nếu có yêu cầu về giờ đến.</p>
+      <div class="footer">Nền tảng đặt phòng CityHouse | Vui lòng lưu xác nhận để sử dụng khi nhận phòng.</div>
+    </main><script>window.onload=function(){window.print()}</script></body></html>`);
+    w.document.close();
+  }
+
   function openEdit() {
     if (!detail) return;
     setEditing(true);
@@ -4063,30 +4135,6 @@ export default function ReservationDetailPage() {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl font-extrabold tracking-tight text-ink">{detail.guestName}</h1>
-              {headerStatusOptions.length > 0 ? (
-                <div ref={statusMenuRef} className="relative">
-                  <button onClick={() => setStatusMenuOpen((v) => !v)} className="flex items-center gap-1.5 rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold text-ink">
-                    <span className={`inline-block h-2 w-2 rounded-full ${STATUS_STYLES[detail.status].split(" ")[0]}`} />
-                    {STATUS_LABELS[detail.status]}
-                    <span className="text-muted">▾</span>
-                  </button>
-                  {statusMenuOpen && (
-                    <div className="absolute left-0 top-full z-40 mt-1 w-56 rounded-xl border border-line bg-surface py-1 shadow-lg">
-                      {headerStatusOptions.map((s) => (
-                        <button key={s} onClick={() => { setStatusMenuOpen(false); changeStatus(detail.id, s); }} className="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-ink hover:bg-[var(--nui-bg)]">
-                          <span className={`inline-block h-2.5 w-2.5 rounded-full ${STATUS_STYLES[s].split(" ")[0]}`} />
-                          {STATUS_LABELS[s]}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <span className="flex items-center gap-1.5 rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold text-ink">
-                  <span className={`inline-block h-2 w-2 rounded-full ${STATUS_STYLES[detail.status].split(" ")[0]}`} />
-                  {STATUS_LABELS[detail.status]}
-                </span>
-              )}
               {earlyCheckoutLabel(detail) && <span className="rounded-full bg-warning-soft px-3 py-1 text-xs font-semibold text-warning">{earlyCheckoutLabel(detail)}</span>} {/* CASE29FIX-20261214 */}
               {balance > 0 && (
                 <span className="rounded-full bg-danger-soft px-3 py-1 text-xs font-semibold text-danger">Còn nợ {fmtM(balance)}</span>
@@ -4110,14 +4158,68 @@ export default function ReservationDetailPage() {
               )}
             </div>
             <p className="mt-1 text-sm text-muted">
-              Đơn {detail.id} · {getChannelName(detail.channelCode)} · {fmtDate(detail.checkIn)} → {fmtDate(detail.checkOut)} ({detailNights} đêm) · {roomTypeName(detail.roomTypeId)}
-              {detail.roomNumbers.length > 0 ? ` · Phòng ${detail.roomNumbers.join(", ")}` : " · Chưa gán phòng"}
+              {detail.id} · {roomTypeName(detail.roomTypeId)}{detail.roomNumbers.length > 0 ? ` · Phòng ${detail.roomNumbers.join(", ")}` : " · Chưa gán phòng"}
             </p>
             {(detail.tags ?? []).length > 0 && (
               <div className="mt-2"><GuestTagChips tags={detail.tags ?? []} /></div>
             )}
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-col items-end gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {headerStatusOptions.length > 0 ? (
+                <div ref={statusMenuRef} className="relative">
+                  <button onClick={() => setStatusMenuOpen((v) => !v)} className="flex items-center gap-1.5 rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold text-ink">
+                    <span className={`inline-block h-2 w-2 rounded-full ${STATUS_STYLES[detail.status].split(" ")[0]}`} />
+                    {STATUS_EN[detail.status]}
+                    <span className="text-muted">▾</span>
+                  </button>
+                  {statusMenuOpen && (
+                    <div className="absolute left-0 top-full z-40 mt-1 w-56 rounded-xl border border-line bg-surface py-1 shadow-lg">
+                      {headerStatusOptions.map((s) => (
+                        <button key={s} onClick={() => { setStatusMenuOpen(false); changeStatus(detail.id, s); }} className="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-ink hover:bg-[var(--nui-bg)]">
+                          <span className={`inline-block h-2.5 w-2.5 rounded-full ${STATUS_STYLES[s].split(" ")[0]}`} />
+                          {STATUS_EN[s]}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <span className="flex items-center gap-1.5 rounded-full bg-[var(--nui-bg)] px-3 py-1 text-xs font-semibold text-ink">
+                  <span className={`inline-block h-2 w-2 rounded-full ${STATUS_STYLES[detail.status].split(" ")[0]}`} />
+                  {STATUS_EN[detail.status]}
+                </span>
+              )}
+            <div className="relative">
+              <button onClick={() => setActionsOpen((v) => !v)} className="cb-btn-primary px-5 py-2 text-sm font-bold tracking-wide">ACTIONS ▾</button>
+              {actionsOpen && (
+                <>
+                  <button className="fixed inset-0 z-10 cursor-default" onClick={() => setActionsOpen(false)} aria-label="Đóng menu" />
+                  <div className="absolute right-0 top-11 z-20 max-h-[80vh] w-72 overflow-y-auto rounded-xl border border-line bg-surface py-1 shadow-lg">
+                    <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">INVOICE</div>
+                    <button onClick={() => { setActionsOpen(false); openInvoiceDrawer(); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Generate New Invoice</button>
+                    <button onClick={() => { setActionsOpen(false); setEmailInvoice(null); setEmailCompose("invoice"); }} disabled={!latestInvoice} title={!latestInvoice ? "Tạo hoá đơn trước rồi mới gửi email" : undefined} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:opacity-50">Email Invoice{latestInvoice ? ` (${latestInvoice.number})` : ""}</button>
+                    <div className="mx-4 my-1 border-t border-line" />
+                    <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">EMAIL</div>
+                    <button onClick={() => { setActionsOpen(false); setEmailCompose("folio"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Email Folio</button>
+                    <button onClick={() => { setActionsOpen(false); setEmailCompose("custom"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Compose Message</button>
+                    <button onClick={() => { setActionsOpen(false); setEmailCompose("confirmation"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Email Confirmation</button>
+                    <button onClick={() => { setActionsOpen(false); setTab("email"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Email Messages</button>
+                    <div className="mx-4 my-1 border-t border-line" />
+                    <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">PRINT</div>
+                    <button onClick={() => { setActionsOpen(false); window.open(`/print/folio/${detail.id}`, "_blank"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Print Folio</button>
+                    <button onClick={() => { setActionsOpen(false); printConfirmation(); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Print Confirmation</button>
+                    <button onClick={() => { setActionsOpen(false); printLatestInvoice(); }} disabled={!latestInvoice} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:opacity-50">Print Invoice{latestInvoice ? ` (${latestInvoice.number})` : ""}</button>
+                    <div className="mx-4 my-1 border-t border-line" />
+                    <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">EXPORT</div>
+                    <button onClick={() => { setActionsOpen(false); exportFolioXls(); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Export to XLS</button>
+                    <button onClick={() => { setActionsOpen(false); window.open(`/print/folio/${detail.id}`, "_blank"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Export to PDF</button>
+                  </div>
+                </>
+              )}
+            </div>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
             {detail.status === "pending" && (
               <button onClick={() => changeStatus(detail.id, "confirmed")} className="cb-btn-primary px-4 py-2 text-sm">Duyệt đơn</button>
             )}
@@ -4166,27 +4268,26 @@ export default function ReservationDetailPage() {
                 </button>
               );
             })}
-            <div className="relative">
-              <button onClick={() => setActionsOpen((v) => !v)} className="cb-btn-primary px-4 py-2 text-sm">ACTIONS ▾</button>
-              {actionsOpen && (
-                <>
-                  <button className="fixed inset-0 z-10 cursor-default" onClick={() => setActionsOpen(false)} aria-label="Đóng menu" />
-                  <div className="absolute right-0 top-11 z-20 w-64 overflow-hidden rounded-xl border border-line bg-surface py-1 shadow-lg">
-                    <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">INVOICE</div>
-                    <button onClick={() => { setActionsOpen(false); openInvoiceDrawer(); }} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)]">Generate New Invoice</button>
-                    <button disabled className="block w-full px-4 py-2.5 text-left text-sm opacity-50">Create pro forma invoice <span className="text-xs text-muted">(để sau)</span></button>
-                    <div className="mx-4 my-1 border-t border-line" />
-                    <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">PRINT</div>
-                    <button onClick={() => { setActionsOpen(false); window.open(`/print/folio/${detail.id}`, "_blank"); }} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)]">Print Folio</button>
-                    <button onClick={() => { setActionsOpen(false); printLatestInvoice(); }} disabled={!latestInvoice} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)] disabled:opacity-50">In hoá đơn mới nhất{latestInvoice ? ` (${latestInvoice.number})` : ""}</button>
-                  </div>
-                </>
-              )}
             </div>
           </div>
         </div>
+        {/* EMAIL3-20261216 — thanh thong tin Cloudbeds duoi header. */}
+        <div className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 border-t border-line pt-4 text-sm sm:grid-cols-3 lg:grid-cols-9">
+          {[
+            ["Check-In", fmtDate(detail.checkIn)],
+            ["Check-Out", fmtDate(detail.checkOut)],
+            ["Nights", String(detailNights)],
+            ["Reservation Date", fmtDate(detail.createdAt)],
+            ["Guests", `${detail.adults ?? detail.guests} người lớn${detail.children ? ` · ${detail.children} trẻ em` : ""}`],
+            ["ETA", "—"],
+            ["Source", bookingSourceLabel(detail.channelCode, detail.sourceId ? sourceNames.get(detail.sourceId) : null, detail.channexBookingId)],
+            ["Payment", detail.paymentCollector === "channel_collect" ? `${getChannelName(detail.channelCode)} thu hộ` : "Khách sạn thu"],
+            ["Rate Plan", detailPlan?.name ?? detail.ratePlanId ?? "—"],
+          ].map(([label, value]) => (
+            <div key={label} className="min-w-0"><div className="text-xs font-semibold uppercase tracking-wide text-muted">{label}</div><div className="mt-0.5 truncate font-semibold text-ink" title={value}>{value}</div></div>
+          ))}
+        </div>
       </div>
-
       {pendingChannex && (
         <div className="mt-4 rounded-xl border border-warning bg-warning-soft p-4 text-sm text-ink">
           <p className="font-bold">Kênh đã sửa đơn đang ở/đã trả — chưa áp dụng</p>
@@ -5303,6 +5404,48 @@ export default function ReservationDetailPage() {
           )}
         </div>
       )}
+
+
+      {/* EMAIL3-20261216 — Credit Cards/Documents/Email Messages dung vi tri Cloudbeds. */}
+      {tab === "credit_cards" && (
+        <div className="cb-card mt-4 p-5 text-sm">
+          <div className="text-base font-bold text-ink">Credit Cards</div>
+          <p className="mt-2 text-muted">PMS chưa bật cổng thanh toán và không lưu thẻ khách. Tiền thẻ ảo của kênh được ghi nhận trong Folio bằng hình thức chung với nhãn “Kênh trả tiền”; khách trả tại quầy ghi bằng Add Payment.</p>
+          <button onClick={() => setTab("folio")} className="cb-btn-ghost mt-3 px-3 py-1.5 text-xs">Mở Folio</button>
+        </div>
+      )}
+      {tab === "documents" && (
+        <div className="cb-card mt-4 p-5 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-base font-bold text-ink">Documents</div>
+            <div className="flex flex-wrap gap-2">
+              <button onClick={() => window.open(`/print/folio/${detail.id}`, "_blank")} className="cb-btn-ghost px-3 py-1.5 text-xs">Print Folio</button>
+              <button onClick={printConfirmation} className="cb-btn-ghost px-3 py-1.5 text-xs">Print Confirmation</button>
+            </div>
+          </div>
+          {invoices.length === 0 ? <p className="mt-3 rounded-lg bg-[var(--nui-bg)] px-3 py-3 text-muted">Chưa có hoá đơn nào cho đơn này.</p> : (
+            <div className="mt-3 space-y-2">{invoices.map((inv) => (
+              <div key={inv.id} className="flex flex-wrap items-center gap-2 rounded-xl border border-line px-3 py-2 transition hover:bg-surface-muted">
+                <span className="font-semibold text-ink">{inv.number}</span>
+                <span className="text-xs text-muted">{inv.kind === "credit_note" ? "Phiếu điều chỉnh" : "Hoá đơn"} · {invoiceFolioLabel(inv)} · {inv.createdAt ? fmtDate(localDateOf(inv.createdAt)) : ""}</span>
+                <span className="ml-auto font-semibold text-ink">{fmtM(inv.totalAmount)}</span>
+                <button onClick={() => window.open(`/print/invoice/${inv.id}`, "_blank")} className="text-sm text-primary underline transition hover:brightness-90 active:scale-95">Xem/In</button>
+                {inv.kind === "invoice" && inv.status !== "voided" && <button onClick={() => { setEmailInvoice({ id: inv.id, number: inv.number }); setEmailCompose("invoice"); }} className="text-sm text-primary underline transition hover:brightness-90 active:scale-95">Email Invoice</button>}
+              </div>
+            ))}</div>
+          )}
+        </div>
+      )}
+      {tab === "email" && (
+        <EmailMessagesTab hotelId={HOTEL_ID} reservationId={detail.id} guestName={detail.guestName} guestEmail={detail.guestEmail} latestInvoiceId={latestInvoice?.id} latestInvoiceNumber={latestInvoice?.number} refreshKey={emailRefresh} onCompose={setEmailCompose} />
+      )}
+      <EmailComposeModal
+        mode={emailCompose}
+        onClose={() => setEmailCompose(null)}
+        onSent={() => setEmailRefresh((v) => v + 1)}
+        folioSummary={`Nhận phòng: ${fmtDate(detail.checkIn)}\nTrả phòng: ${fmtDate(detail.checkOut)} (${detailNights} đêm)\nLoại phòng: ${roomTypeName(detail.roomTypeId)}${detail.roomNumbers.length ? ` · Phòng ${detail.roomNumbers.join(", ")}` : ""}\nTổng Folio: ${fmtM(totalDue)}\nĐã thanh toán: ${fmtM(detail.paidAmount)}\nCòn nợ: ${fmtM(Math.max(0, balance))}`}
+        hotelId={HOTEL_ID} reservationId={detail.id} guestName={detail.guestName} guestEmail={detail.guestEmail} latestInvoiceId={emailInvoice?.id ?? latestInvoice?.id} latestInvoiceNumber={emailInvoice?.number ?? latestInvoice?.number}
+      />
 
       {/* ---------- hop tach ky (SPLIT1) ---------- */}
       {splitOpen && detail && (
