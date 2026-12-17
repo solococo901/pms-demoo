@@ -1,4 +1,6 @@
 "use client";
+// NOMINUS2-20261217 — thu go dau tru: o do, khoa ghi tien toi khi xoa trong o.
+// FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // FOLIOFIX4-20261216 — AR ghi tien/xoa no/quyet dinh qua RPC nguyen tu; tien chinh xac.
 // CASE40FIX3-20261215 — AR khach bo di theo tung Folio; tong da thu/xoa no; mac dinh thu dung so con lai.
 
@@ -9,13 +11,14 @@
 // (folio đã về 0 lúc chuyển sang).
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, parseUnsignedMoney, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { DEFAULT_PAYMENT_METHODS, getChannelName, isChannelPayMethod, paymentMethodName, type ArEntry, type PaymentMethod } from "@/lib/mock-data";
 import { formatMoneyExact } from "@/lib/money"; // FOLIOFIX4-20261216
-import { callFolioRpc } from "@/lib/folio-rpc"; // FOLIOFIX4-20261216
+import { callFolioRpc, folioIdempotencyKey } from "@/lib/folio-rpc"; // FOLIOFIX4-20261216
 import { validatePayment } from "@/lib/booking-rules";
 import { useToast } from "@/components/Toast";
 import { useCurrentRole } from "@/lib/current-role";
@@ -42,6 +45,7 @@ export default function ReceivablesPage() {
   const params = useParams();
   const { showToast } = useToast();
   const role = useCurrentRole();
+  const minus = useMinusAttempt(); // NOMINUS2-20261217
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
   const [entries, setEntries] = useState<ArEntry[]>([]);
   const [resMap, setResMap] = useState<Map<string, ResInfo>>(new Map());
@@ -56,7 +60,10 @@ export default function ReceivablesPage() {
   const [voidReason, setVoidReason] = useState("");
   const [statusFilter, setStatusFilter] = useState("open");
   const [payingId, setPayingId] = useState<string | null>(null);
+  const intentKeys = useRef<Record<string, string>>({}); // FREEZE1-20261217: khoa theo y dinh, duc khi mo o thao tac
   const [payAmount, setPayAmount] = useState(0);
+  const [payAmountText, setPayAmountText] = useState(""); // FREEZE3FIX: khong cho nhap dau tru
+  const setPayAmountBoth = (v: number) => { setPayAmount(v); setPayAmountText(v ? String(v) : ""); };
   const [payMethod, setPayMethod] = useState("bank_transfer_custom");
   // FIN1 — phuong thuc thanh toan (bang payment_methods) + tien te.
   const [payMethods, setPayMethods] = useState<PaymentMethod[]>([]);
@@ -156,13 +163,14 @@ export default function ReceivablesPage() {
   async function recordArPayment(entry: ArEntry) {
     const remaining = entry.amount - entry.paidAmount;
     if (payMethod === "direct_bill") { showToast("“Công nợ” không phải tiền đã thu — chọn hình thức thu thật.", "error"); return; }
+    if (minus.minusAttempt || isNegativeMoneyText(payAmountText)) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; }
     if (payAmount <= 0) return;
     const check = validatePayment(payAmount, remaining);
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-    const { result, error } = await callFolioRpc("ar_record_payment_atomic", { arEntryId: entry.id, amount: payAmount, method: payMethod });
+    const { result, error } = await callFolioRpc("ar_record_payment_atomic", { idempotencyKey: intentKeys.current["pay:"+entry.id] ?? folioIdempotencyKey(), arEntryId: entry.id, amount: payAmount, method: payMethod });
     if (error || !result?.arEntry) { showToast("Ghi tiền không thành công: " + (error ?? "không có kết quả"), "error"); return; }
     mergeAr(result.arEntry as Record<string, unknown>);
-    setPayingId(null); setPayAmount(0);
+    setPayingId(null); setPayAmountBoth(0);
     const settled = (result.arEntry as Record<string, unknown>).status === "settled";
     showToast(`Đã ghi tiền trả ${formatMoneyExact(payAmount, currency)} (${paymentMethodName(payMethods, payMethod)}) — ${debtorLabel(entry)}.${settled ? " Khoản nợ đã nhận đủ." : ""}`, "success");
   }
@@ -171,7 +179,7 @@ export default function ReceivablesPage() {
     if (role !== "admin") { showToast("Chỉ admin/quản lí mới quyết định bồi thường.", "error"); return; }
     const note = decisionNote.trim();
     if (!note) { showToast("Nhập căn cứ quyết định bồi thường.", "error"); return; }
-    const { result, error } = await callFolioRpc("ar_compensation_atomic", { arEntryId: entry.id, decision, note });
+    const { result, error } = await callFolioRpc("ar_compensation_atomic", { idempotencyKey: intentKeys.current["decision:"+entry.id] ?? folioIdempotencyKey(), arEntryId: entry.id, decision, note });
     if (error || !result?.arEntry) { showToast("Chưa lưu được quyết định: " + (error ?? "không có kết quả"), "error"); return; }
     mergeAr(result.arEntry as Record<string, unknown>);
     setDecisionId(null); setDecisionNote("");
@@ -185,7 +193,7 @@ export default function ReceivablesPage() {
     const remaining = entry.amount - entry.paidAmount;
     if (entry.debtorType === "guest" && (!entry.compensationDecision || entry.compensationDecision === "pending_manager_decision" || entry.compensationDecision === "guest_still_liable")) { showToast("Chưa xoá nợ: quản lí phải quyết định nhân viên bù hoặc khách sạn chịu trước.", "error"); return; }
     if (!(await askConfirm(`Admin xoá nợ ${formatMoneyExact(remaining, currency)} còn lại của ${entry.debtorType === "guest" ? entry.debtorName : getChannelName(entry.debtorName)} (đơn ${entry.reservationId})? Lý do: ${reason}. Phần còn lại coi như không đòi nữa; tiền đã nhận (nếu có) vẫn giữ nguyên.`, "Xoá nợ"))) return;
-    const { result, error } = await callFolioRpc("ar_void_atomic", { arEntryId: entry.id, reason });
+    const { result, error } = await callFolioRpc("ar_void_atomic", { idempotencyKey: intentKeys.current["void:"+entry.id] ?? folioIdempotencyKey(), arEntryId: entry.id, reason });
     if (error || !result?.arEntry) { showToast("Hủy khoản nợ không thành công: " + (error ?? "không có kết quả"), "error"); return; }
     mergeAr(result.arEntry as Record<string, unknown>);
     setVoidingId(null); setVoidReason("");
@@ -307,18 +315,18 @@ export default function ReceivablesPage() {
                             <div className="flex flex-wrap items-center gap-2">
                               {payingId === e.id ? (
                                 <>
-                                  <input type="text" inputMode="numeric" value={payAmount ? fmt(payAmount) : ""} onChange={(ev) => setPayAmount(Number(ev.target.value.replace(/\D/g, "")) || 0)} placeholder="Số tiền trả" className="w-28 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary" />
+                                  <span><input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={payAmountText} aria-invalid={minus.minusAttempt || isNegativeMoneyText(payAmountText)} onChange={(ev) => { const t = unsignedIntegerText(ev.target.value); setPayAmountText(t); setPayAmount(parseUnsignedMoney(t)); }} placeholder="Số tiền trả" className={`w-28 rounded-lg border px-2 py-2 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(payAmountText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />{(minus.minusAttempt || isNegativeMoneyText(payAmountText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</span>
                                   <select value={payMethod} onChange={(ev) => setPayMethod(ev.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none">
                                     {payMethods.filter((m) => m.code !== "direct_bill" && m.name.trim().toLowerCase() !== "công nợ" && m.active && m.displayPms && (acceptCards || m.kind !== "card_brand") && (e.debtorType === "guest" || isChannelPayMethod(m))).map((m) => (
                                       <option key={m.code} value={m.code}>{m.name}</option>
                                     ))}
                                   </select>
-                                  <button onClick={() => recordArPayment(e)} className="cb-btn-primary px-3 py-2 text-sm">Ghi tiền</button>
-                                  <button onClick={() => { setPayingId(null); setPayAmount(0); }} className="cb-btn-ghost px-3 py-2 text-sm">Đóng</button>
+                                  <button onClick={() => recordArPayment(e)} disabled={minus.minusAttempt || isNegativeMoneyText(payAmountText)} className="cb-btn-primary px-3 py-2 text-sm disabled:opacity-50">Ghi tiền</button>
+                                  <button onClick={() => { minus.reset(); setPayingId(null); setPayAmountBoth(0); }} className="cb-btn-ghost px-3 py-2 text-sm">Đóng</button>
                                 </>
                               ) : (
                                 <>
-                                  <button onClick={() => { setPayingId(e.id); setPayAmount(Math.max(0, e.amount - e.paidAmount)); const methods = payMethods.filter((m) => m.code !== "direct_bill" && m.active && m.displayPms && (acceptCards || m.kind !== "card_brand")); const preferred = e.debtorType === "guest" ? (methods.find((m) => m.code === "cash") ?? methods[0]) : methods.find((m) => isChannelPayMethod(m)); if (preferred) setPayMethod(preferred.code); }} className="cb-btn-ghost px-3 py-2 text-sm">{e.debtorType === "guest" ? "Ghi tiền khách trả nợ" : "Ghi tiền kênh trả"}</button>
+                                  <button onClick={() => { minus.reset(); intentKeys.current["pay:"+e.id] = folioIdempotencyKey(); setPayingId(e.id); setPayAmountBoth(Math.max(0, e.amount - e.paidAmount)); const methods = payMethods.filter((m) => m.code !== "direct_bill" && m.active && m.displayPms && (acceptCards || m.kind !== "card_brand")); const preferred = e.debtorType === "guest" ? (methods.find((m) => m.code === "cash") ?? methods[0]) : methods.find((m) => isChannelPayMethod(m)); if (preferred) setPayMethod(preferred.code); }} className="cb-btn-ghost px-3 py-2 text-sm">{e.debtorType === "guest" ? "Ghi tiền khách trả nợ" : "Ghi tiền kênh trả"}</button>
                                   {e.debtorType === "guest" && (decisionId === e.id ? (<>
                                     <select value={decision} onChange={(ev) => setDecision(ev.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none">
                                       <option value="guest_still_liable">Khách vẫn chịu trách nhiệm trả</option>
@@ -328,13 +336,13 @@ export default function ReceivablesPage() {
                                     <input value={decisionNote} onChange={(ev) => setDecisionNote(ev.target.value)} placeholder="Căn cứ quyết định" className="w-44 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary" />
                                     <button onClick={() => void saveCompensationDecision(e)} disabled={role !== "admin" || !decisionNote.trim()} className="cb-btn-primary px-3 py-2 text-sm disabled:opacity-50">Lưu quyết định</button>
                                     <button onClick={() => { setDecisionId(null); setDecisionNote(""); }} className="cb-btn-ghost px-3 py-2 text-sm">Đóng</button>
-                                  </>) : <button onClick={() => { setDecisionId(e.id); setDecision(e.compensationDecision && e.compensationDecision !== "pending_manager_decision" ? e.compensationDecision : "guest_still_liable"); setDecisionNote(e.compensationNote ?? ""); }} disabled={role !== "admin"} title={role !== "admin" ? "Chỉ admin/quản lí mới quyết định" : undefined} className="cb-btn-ghost px-3 py-2 text-sm disabled:opacity-50">Quyết định bồi thường</button>)}
+                                  </>) : <button onClick={() => { intentKeys.current["decision:"+e.id] = folioIdempotencyKey(); setDecisionId(e.id); setDecision(e.compensationDecision && e.compensationDecision !== "pending_manager_decision" ? e.compensationDecision : "guest_still_liable"); setDecisionNote(e.compensationNote ?? ""); }} disabled={role !== "admin"} title={role !== "admin" ? "Chỉ admin/quản lí mới quyết định" : undefined} className="cb-btn-ghost px-3 py-2 text-sm disabled:opacity-50">Quyết định bồi thường</button>)}
                                   {voidingId === e.id ? (<>
                                   <input value={voidReason} onChange={(ev) => setVoidReason(ev.target.value)} placeholder="Lý do xoá nợ" className="w-44 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary" />
                                   <button onClick={() => voidEntry(e)} disabled={!voidReason.trim()} className="rounded-lg bg-danger px-3 py-2 text-sm font-semibold text-white disabled:opacity-50">Admin xoá nợ</button>
                                   <button onClick={() => { setVoidingId(null); setVoidReason(""); }} className="cb-btn-ghost px-3 py-2 text-sm">Đóng</button>
                                 </>) : (
-                                  <button onClick={() => { setVoidingId(e.id); setVoidReason(""); }} disabled={role !== "admin"} title={role !== "admin" ? "Chỉ admin mới được xoá nợ" : undefined} className="cb-btn-ghost px-3 py-2 text-sm disabled:opacity-50">Xoá nợ</button>
+                                  <button onClick={() => { intentKeys.current["void:"+e.id] = folioIdempotencyKey(); setVoidingId(e.id); setVoidReason(""); }} disabled={role !== "admin"} title={role !== "admin" ? "Chỉ admin mới được xoá nợ" : undefined} className="cb-btn-ghost px-3 py-2 text-sm disabled:opacity-50">Xoá nợ</button>
                                 )}
                                 </>
                               )}

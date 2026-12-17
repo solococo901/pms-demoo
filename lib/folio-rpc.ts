@@ -1,3 +1,4 @@
+// FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // FOLIOFIX4-20261216 — goi RPC Folio nguyen tu o may chu/database.
 // Trinh duyet chi gui y dinh thao tac; database khoa don, tinh lai han muc,
 // ghi dong tien + paid_amount + hoa don + nhat ky trong cung giao dich.
@@ -83,7 +84,33 @@ function normalizeResult(raw: Row): FolioRpcResult {
   return result;
 }
 
-export async function callFolioRpc(
+// FREEZE1-20261217: payload.idempotencyKey (khoa on dinh theo y dinh,
+// nguoi goi duc khi mo ngan/hanh dong) thang khoa mac dinh vi spread sau.
+// Cung 1 y dinh (ten + payload tru khoa) trong 10 giay chi goi RPC 1 lan:
+// bam dup / thu lai ngay tra cung ket qua, khong ghi trung. Loi thi xoa
+// cache de thu lai duoc.
+const rpcDedupe = new Map<string, { at: number; promise: Promise<{ result?: FolioRpcResult; error?: string }> }>();
+function stableKey(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}:${stableKey(v)}`).join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+export function callFolioRpc(
+  name: string,
+  payload: Record<string, unknown>,
+): Promise<{ result?: FolioRpcResult; error?: string }> {
+  const { idempotencyKey: _intentKey, ...intent } = payload;
+  const cacheKey = `${name}|${stableKey(intent)}`;
+  const now = Date.now();
+  const hit = rpcDedupe.get(cacheKey);
+  if (hit && now - hit.at < 10_000) return hit.promise;
+  const promise = callFolioRpcOnce(name, payload);
+  rpcDedupe.set(cacheKey, { at: now, promise });
+  void promise.then((r) => { if (r.error && rpcDedupe.get(cacheKey)?.promise === promise) rpcDedupe.delete(cacheKey); });
+  return promise;
+}
+async function callFolioRpcOnce(
   name: string,
   payload: Record<string, unknown>,
 ): Promise<{ result?: FolioRpcResult; error?: string }> {

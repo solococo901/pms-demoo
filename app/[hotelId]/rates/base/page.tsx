@@ -1,4 +1,5 @@
 "use client";
+// NOMINUS3-20261217 — thu nhap dau tru o gia goc/gia san-tran thi o do + khoa luu toi khi xoa trong o.
 // SPLITFIX1 — rate_prices ORDER BY on dinh khi phan trang.
 // BASERATE6 — app/[hotelId]/rates/base/page.tsx (Gia goc / Base Rate)
 // Trang rieng quan ly gia goc theo tung loai phong va tung giai doan.
@@ -21,6 +22,7 @@ import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
 import { DatePicker } from "@/components/DatePicker";
 import { formatMoney } from "@/lib/money";
+import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS3-20261217
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -36,9 +38,13 @@ const fmt = (n: number) => n.toLocaleString("vi-VN");
 
 // Nhap gia: "456.23" chi lay phan nguyen 456; dau "." sau 3 chu so van la phan cach nghin (1.050.000).
 const parsePriceInput = (raw: string) => {
+  // NOMINUS3-20261217: dau tru khong nhap duoc (chan o phim/dan), chi lay so.
   const m = raw.match(/^(\d+)[.,](\d{1,2})$/);
-  return m ? m[1] : raw.replace(/[^\d]/g, "");
+  const digits = m ? m[1] : raw.replace(/[^\d]/g, "");
+  return digits;
 };
+// Hien gia dang nhap co dau ngan cach hang nghin.
+const fmtPriceText = (v: string) => (v === "" ? v : fmt(Number(v))); // NOMINUS3-20261217
 // Sap xep giai doan theo ngay bat dau, roi theo loai phong, roi ngay ket thuc
 // (ham so sanh phai tra 0 khi bang nhau, neu khong thu tu se lech va
 // nut Xac nhan cu hien la "co thay doi" du khong doi gi).
@@ -74,6 +80,7 @@ export default function BaseRatePage() {
   const [plans, setPlans] = useState<RatePlan[]>([]);
   // Khoang gia an toan theo tung loai phong (room_types.min_price/max_price).
   const [guards, setGuards] = useState<Record<string, { min?: number; max?: number }>>({});
+  const [guardTexts, setGuardTexts] = useState<Record<string, { min?: string; max?: string }>>({}); // NOMINUS3-20261217: text gia san/tran dang go (khong co dau tru)
   const [savedGuards, setSavedGuards] = useState<Record<string, { min?: number; max?: number }>>({});
   // Tick de khi luu gia goc thi xoa luon gia sua tay trong khoang vua doi,
   // de gia moi ap dung cho ca cac ngay da sua tay (mac dinh: giu nguyen gia sua tay).
@@ -90,11 +97,27 @@ export default function BaseRatePage() {
   const [editPrice, setEditPrice] = useState("");
   // Tab theo loai phong: rong = loai phong dau tien trong danh sach.
   const [tabType, setTabType] = useState("");
+  const guardMinus = useMinusAttempt(); // NOMINUS3-20261217: gia san/tran
+  const addMinus = useMinusAttempt(); // NOMINUS3-20261217: form them giai doan
+  const editMinus = useMinusAttempt(); // NOMINUS3-20261217: form sua giai doan
 
   const dirty = useMemo(
     () => JSON.stringify(periods) !== JSON.stringify(saved) || JSON.stringify(guards) !== JSON.stringify(savedGuards) || deletedIds.length > 0,
     [periods, saved, guards, savedGuards, deletedIds]
   );
+
+  // NOMINUS3-20261217: banner dau tru tu tat khi o da xoa trong/nhap lai
+  // so duong; loi gia am that nap tu database thi giu nguyen.
+  useEffect(() => {
+    if (err !== NEGATIVE_MONEY_ERROR) return;
+    if (guardMinus.minusAttempt || addMinus.minusAttempt || editMinus.minusAttempt) return;
+    const hasNegative =
+      periods.some((p) => p.price < 0) ||
+      Object.values(guards).some((g) => (g.min !== undefined && g.min < 0) || (g.max !== undefined && g.max < 0)) ||
+      Object.values(guardTexts).some((g) => isNegativeMoneyText(g.min) || isNegativeMoneyText(g.max)) ||
+      isNegativeMoneyText(addPrice) || isNegativeMoneyText(editPrice);
+    if (!hasNegative) setErr("");
+  }, [err, guardMinus.minusAttempt, addMinus.minusAttempt, editMinus.minusAttempt, periods, guards, guardTexts, addPrice, editPrice]);
 
   useEffect(() => {
     loadAll();
@@ -119,6 +142,7 @@ export default function BaseRatePage() {
     const freshGuards: Record<string, { min?: number; max?: number }> = {};
     for (const r of typeRows) freshGuards[r.id] = { min: r.min_price ?? undefined, max: r.max_price ?? undefined };
     setGuards(freshGuards);
+    setGuardTexts({});
     setSavedGuards(freshGuards);
     const list = ((pRes.data ?? []) as { id: string; room_type_id: string; from_date: string; to_date: string; price: number }[]).map((r) => ({
       id: r.id, roomTypeId: r.room_type_id, from: r.from_date, to: r.to_date, price: Number(r.price),
@@ -145,6 +169,7 @@ export default function BaseRatePage() {
   }
 
   function openAdd(typeId: string) {
+    addMinus.reset(); // NOMINUS3-20261217: form moi, bo co cu
     setAddFor(typeId);
     setAddFrom(viewDate);
     setAddTo(viewDate);
@@ -156,6 +181,7 @@ export default function BaseRatePage() {
     if (!addFrom || !addTo) { setErr("Chọn đủ ngày bắt đầu và ngày kết thúc."); return; }
     if (addTo < addFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
     const price = Number(parsePriceInput(addPrice));
+    if (addMinus.minusAttempt || isNegativeMoneyText(addPrice)) { setErr(NEGATIVE_MONEY_ERROR); return; } // NOMINUS3-20261217
     if (!addPrice || price < 0) { setErr("Nhập giá cho giai đoạn (số tiền, tối thiểu 0)."); return; }
     // Chan giai doan trung nhau cua cung loai phong.
     const overlap = periods.some((p) => p.roomTypeId === typeId && !(addTo < p.from || addFrom > p.to));
@@ -167,6 +193,7 @@ export default function BaseRatePage() {
   }
 
   function openEdit(p: Period) {
+    editMinus.reset(); addMinus.reset(); // NOMINUS3-20261217: form sua moi, form them (neu co) bi bo
     setEditId(p.id);
     setEditFrom(p.from);
     setEditTo(p.to);
@@ -180,6 +207,7 @@ export default function BaseRatePage() {
     if (!editFrom || !editTo) { setErr("Chọn đủ ngày bắt đầu và ngày kết thúc."); return; }
     if (editTo < editFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
     const price = Number(parsePriceInput(editPrice));
+    if (editMinus.minusAttempt || isNegativeMoneyText(editPrice)) { setErr(NEGATIVE_MONEY_ERROR); return; } // NOMINUS3-20261217
     if (!editPrice || price < 0) { setErr("Nhập giá cho giai đoạn (số tiền, tối thiểu 0)."); return; }
     // Chan trung ngay voi giai doan KHAC cua cung loai phong (tru chinh no).
     const overlap = periods.some((p) => p.roomTypeId === typeId && p.id !== editId && !(editTo < p.from || editFrom > p.to));
@@ -194,14 +222,17 @@ export default function BaseRatePage() {
 
   // Khoang gia an toan: nhap gia dung chung cach nhap gia goc (dau "." sau 3 chu so la phan cach nghin).
   function setGuard(typeId: string, key: "min" | "max", raw: string) {
-    const v = raw === "" ? undefined : Number(raw);
-    if (v !== undefined && (!Number.isFinite(v) || v < 0)) return;
+    // NOMINUS3-20261217: dau tru khong nhap duoc (hook chan + khoa Xac nhan); raw o day chi con so duong/rong.
+    setGuardTexts((prev) => ({ ...prev, [typeId]: { ...prev[typeId], [key]: raw } }));
+    const v = raw === "" || raw === "-" ? undefined : Number(raw);
+    if (v !== undefined && !Number.isFinite(v)) return;
     setGuards((prev) => ({ ...prev, [typeId]: { ...prev[typeId], [key]: v } }));
   }
 
   function removePeriod(id: string) {
     const p = periods.find((x) => x.id === id);
     if (!p) return;
+    if (editId === id) editMinus.reset(); // NOMINUS3-20261217: xoa dung giai doan dang sua thi form sua bien mat
     setPeriods((prev) => prev.filter((x) => x.id !== id));
     if (!id.startsWith("tmp-")) setDeletedIds((prev) => [...prev, id]);
   }
@@ -302,10 +333,22 @@ export default function BaseRatePage() {
     // Cho phep chay rieng khi chi tick o "Ap dung cho ca cac ngay da sua
     // tay" ma khong sua giai doan nao (truoc day nut Xac nhan mo vi dirty
     // = false nen o tick khong bao gio chay duoc — do la goc loi BASERATE3).
+    if (guardMinus.minusAttempt || addMinus.minusAttempt || editMinus.minusAttempt) { setErr(NEGATIVE_MONEY_ERROR); return; } // NOMINUS3-20261217
     if ((!dirty && !clearOverrides) || saving) return;
     setSaving(true);
     setErr("");
     // Khoang gia an toan: san khong duoc cao hon tran — chan truoc khi luu bat cu thu gi.
+    // NOMINUS3-20261217: chan gia am o moi loai phong (ke ca tab khac) truoc khi luu bat cu thu gi.
+    if (periods.some((p) => p.price < 0)) { setErr(NEGATIVE_MONEY_ERROR); setSaving(false); return; }
+    for (const tid of Object.keys(guards)) {
+      const g = guards[tid];
+      const gt = guardTexts[tid] ?? {};
+      if ((g.min !== undefined && g.min < 0) || (g.max !== undefined && g.max < 0) || isNegativeMoneyText(gt.min) || isNegativeMoneyText(gt.max)) {
+        setErr(`Giá sàn/giá trần của loại "${types.find((t) => t.id === tid)?.name ?? tid}" đang âm — ${NEGATIVE_MONEY_ERROR}`);
+        setSaving(false);
+        return;
+      }
+    }
     const changedGuardIds = Object.keys(guards).filter((tid) => JSON.stringify(guards[tid]) !== JSON.stringify(savedGuards[tid]));
     for (const tid of changedGuardIds) {
       const g = guards[tid];
@@ -410,7 +453,7 @@ export default function BaseRatePage() {
         <div className="flex flex-col items-end gap-1.5">
           <button
             onClick={confirmSave}
-            disabled={(!dirty && !clearOverrides) || saving}
+            disabled={(!dirty && !clearOverrides) || saving || guardMinus.minusAttempt || addMinus.minusAttempt || editMinus.minusAttempt}
             className="cb-btn-primary px-5 py-2.5 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50"
             title={dirty || clearOverrides ? "Lưu các thay đổi vào cơ sở dữ liệu" : "Chưa có thay đổi nào để lưu"}
           >
@@ -517,29 +560,34 @@ export default function BaseRatePage() {
                 <div className="mt-2 flex flex-wrap items-center gap-3 text-sm text-ink">
                   <label className="flex items-center gap-2 font-medium">
                     Giá sàn
-                    <input
+                    <input onKeyDown={guardMinus.keyDown} onPaste={guardMinus.paste} onBeforeInput={guardMinus.beforeInput} onDrop={guardMinus.drop} onInput={guardMinus.input}
                       type="text"
                       inputMode="decimal"
-                      value={guard.min === undefined ? "" : fmt(guard.min)}
+                      value={guardTexts[activeType.id]?.min !== undefined ? fmtPriceText(guardTexts[activeType.id].min ?? "") : guard.min === undefined ? "" : fmt(guard.min)}
                       onChange={(e) => setGuard(activeType.id, "min", parsePriceInput(e.target.value))}
                       placeholder="Không giới hạn"
-                      className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
+                      aria-invalid={isNegativeMoneyText(guardTexts[activeType.id]?.min) || (guard.min !== undefined && guard.min < 0)}
+                      className={`cb-input-pill w-36 px-2 py-1.5 text-right font-semibold ${isNegativeMoneyText(guardTexts[activeType.id]?.min) || (guard.min !== undefined && guard.min < 0) ? "border-danger focus:border-danger" : ""}`}
                     />
                     <span className="text-[var(--cb-muted)]">{currency}</span>
                   </label>
                   <label className="flex items-center gap-2 font-medium">
                     Giá trần
-                    <input
+                    <input onKeyDown={guardMinus.keyDown} onPaste={guardMinus.paste} onBeforeInput={guardMinus.beforeInput} onDrop={guardMinus.drop} onInput={guardMinus.input}
                       type="text"
                       inputMode="decimal"
-                      value={guard.max === undefined ? "" : fmt(guard.max)}
+                      value={guardTexts[activeType.id]?.max !== undefined ? fmtPriceText(guardTexts[activeType.id].max ?? "") : guard.max === undefined ? "" : fmt(guard.max)}
                       onChange={(e) => setGuard(activeType.id, "max", parsePriceInput(e.target.value))}
                       placeholder="Không giới hạn"
-                      className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
+                      aria-invalid={isNegativeMoneyText(guardTexts[activeType.id]?.max) || (guard.max !== undefined && guard.max < 0)}
+                      className={`cb-input-pill w-36 px-2 py-1.5 text-right font-semibold ${isNegativeMoneyText(guardTexts[activeType.id]?.max) || (guard.max !== undefined && guard.max < 0) ? "border-danger focus:border-danger" : ""}`}
                     />
                     <span className="text-[var(--cb-muted)]">{currency}</span>
                   </label>
                 </div>
+                {(guardMinus.minusAttempt || isNegativeMoneyText(guardTexts[activeType.id]?.min) || isNegativeMoneyText(guardTexts[activeType.id]?.max) || (guard.min !== undefined && guard.min < 0) || (guard.max !== undefined && guard.max < 0)) && (
+                  <p className="mt-1.5 text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</p>
+                )}
                 {guard.min !== undefined && guard.max !== undefined && guard.min > guard.max && (
                   <p className="mt-1.5 text-xs font-medium text-danger">Giá sàn đang cao hơn giá trần — sửa lại trước khi bấm Xác nhận.</p>
                 )}
@@ -553,17 +601,19 @@ export default function BaseRatePage() {
                   <label className="font-medium">Đến</label>
                   <DatePicker value={editTo} onChange={setEditTo} min={editFrom} rangeStart={editFrom} />
                   <label className="font-medium">Giá</label>
-                  <input
+                  <input onKeyDown={editMinus.keyDown} onPaste={editMinus.paste} onBeforeInput={editMinus.beforeInput} onDrop={editMinus.drop} onInput={editMinus.input}
                     type="text"
                     inputMode="decimal"
-                    value={editPrice === "" ? "" : fmt(Number(editPrice))}
+                    value={fmtPriceText(editPrice)}
                     onChange={(e) => setEditPrice(parsePriceInput(e.target.value))}
                     placeholder="Nhập giá"
-                    className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
+                    aria-invalid={editMinus.minusAttempt || isNegativeMoneyText(editPrice)}
+                    className={`cb-input-pill w-36 px-2 py-1.5 text-right font-semibold ${editMinus.minusAttempt || isNegativeMoneyText(editPrice) ? "border-danger focus:border-danger" : ""}`}
                   />
                   <span className="text-[var(--cb-muted)]">{currency}</span>
-                  <button onClick={() => submitEdit(activeType.id)} className="cb-btn-primary px-4 py-1.5 text-sm">Lưu</button>
-                  <button onClick={() => { setEditId(null); setErr(""); }} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
+                  <button onClick={() => submitEdit(activeType.id)} disabled={editMinus.minusAttempt} className="cb-btn-primary px-4 py-1.5 text-sm disabled:opacity-50">Lưu</button>
+                  <button onClick={() => { editMinus.reset(); setEditId(null); setErr(""); }} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
+                  {(editMinus.minusAttempt || isNegativeMoneyText(editPrice)) && <span className="w-full text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
                   <span className="w-full text-xs text-[var(--cb-muted)]">Lưu vào danh sách tạm — bấm Xác nhận ở trên để lưu vào cơ sở dữ liệu.</span>
                 </div>
               ) : addFor === activeType.id ? (
@@ -573,17 +623,19 @@ export default function BaseRatePage() {
                   <label className="font-medium">Đến</label>
                   <DatePicker value={addTo} onChange={setAddTo} min={addFrom} rangeStart={addFrom} />
                   <label className="font-medium">Giá</label>
-                  <input
+                  <input onKeyDown={addMinus.keyDown} onPaste={addMinus.paste} onBeforeInput={addMinus.beforeInput} onDrop={addMinus.drop} onInput={addMinus.input}
                     type="text"
                     inputMode="decimal"
-                    value={addPrice === "" ? "" : fmt(Number(addPrice))}
+                    value={fmtPriceText(addPrice)}
                     onChange={(e) => setAddPrice(parsePriceInput(e.target.value))}
                     placeholder="Nhập giá"
-                    className="cb-input-pill w-36 px-2 py-1.5 text-right font-semibold"
+                    aria-invalid={addMinus.minusAttempt || isNegativeMoneyText(addPrice)}
+                    className={`cb-input-pill w-36 px-2 py-1.5 text-right font-semibold ${addMinus.minusAttempt || isNegativeMoneyText(addPrice) ? "border-danger focus:border-danger" : ""}`}
                   />
                   <span className="text-[var(--cb-muted)]">{currency}</span>
-                  <button onClick={() => submitAdd(activeType.id)} className="cb-btn-primary px-4 py-1.5 text-sm">Thêm</button>
-                  <button onClick={() => { setAddFor(null); setErr(""); }} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
+                  <button onClick={() => submitAdd(activeType.id)} disabled={addMinus.minusAttempt} className="cb-btn-primary px-4 py-1.5 text-sm disabled:opacity-50">Thêm</button>
+                  <button onClick={() => { addMinus.reset(); setAddFor(null); setErr(""); }} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
+                  {(addMinus.minusAttempt || isNegativeMoneyText(addPrice)) && <span className="w-full text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
                 </div>
               ) : (
                 <div className="border-t border-[var(--nui-bg)] px-4 py-3">

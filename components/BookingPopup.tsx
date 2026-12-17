@@ -1,4 +1,6 @@
 "use client";
+// QUICKEDIT4-20261217 — bo file cuoi Quick Edit Cloudbeds; popup Quick Edit/Show Split/Un-assign.
+// QUICKEDIT3-20261217 — tach ky chi o Quick Edit (Add/Remove); popup giu Show Split + Un-assign.
 
 // CASE29FIX-20261214 — popup hien ro don kenh da tra som.
 // CANCEL1 — components/BookingPopup.tsx (popup chi tiet don tren Lich phong, bo nut Huy don)
@@ -62,6 +64,9 @@ export default function BookingPopup({
   lockedRooms,
   onToggleLock,
   onUnassignRoom,
+  splitInfo,
+  onShowSplit,
+  onQuickEdit,
   canCheckOut = true,
 }: {
   reservation: Reservation;
@@ -83,6 +88,10 @@ export default function BookingPopup({
   lockedRooms?: string[];
   /** bam khoa/mo khoa 1 phong da gan */
   onToggleLock?: (roomNumber: string) => void;
+  /** SPLITSHOW1: thong tin ky tach + tong ca ky (Cloudbeds Grand Total/Balance Due) */
+  splitInfo?: { label: string; total: number; balance: number };
+  onShowSplit?: () => void;
+  onQuickEdit?: () => void;
   canCheckOut?: boolean;
 }) {
   const [tab, setTab] = useState<"info" | "notes" | "guestNotes">("info");
@@ -99,6 +108,12 @@ export default function BookingPopup({
       : `${Math.round(n).toLocaleString("vi-VN")}₫`;
   const totalDue = totalOverride ?? (r.totalAmount + (r.extrasTotal ?? 0)); // CASE23FIX2-20261213
   const balance = balanceOverride ?? (totalDue - r.paidAmount - (r.transferredAmount ?? 0));
+  const unassignDisabledReason = r.roomNumbers.length === 0 ? undefined
+    : r.status === "in_house" ? "Khách đang ở phòng này — muốn đổi phòng thì kéo sang phòng khác/Tách kỳ, không gỡ trống phòng."
+    : r.status === "checked_out" ? "Đơn đã trả phòng — giữ số phòng làm lịch sử, không gỡ nữa."
+    : r.status === "cancelled" || r.status === "no_show" ? "Đơn đã kết thúc — giữ số phòng làm lịch sử, không gỡ nữa."
+    : (lockedRooms ?? []).length > 0 ? `Phòng ${(lockedRooms ?? []).join(", ")} đang khoá — mở khoá ở ô khoá bên dưới trước rồi mới gỡ phòng được.`
+    : undefined;
 
   const loadNotes = async () => {
     const { data, error } = await supabase
@@ -281,6 +296,18 @@ export default function BookingPopup({
               <div className="text-xs text-muted">Còn nợ</div>
               <div className={`font-bold ${balance > 0 ? "text-danger" : "text-ink"}`}>{money(balance)}</div>
             </div>
+            {splitInfo && (
+              <>
+                <div>
+                  <div className="text-xs text-muted">Tách kỳ {splitInfo.label} · Tổng cả kỳ</div>
+                  <div className="font-medium text-ink">{money(splitInfo.total)}</div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted">Còn nợ cả kỳ</div>
+                  <div className={`font-bold ${splitInfo.balance > 0 ? "text-danger" : "text-ink"}`}>{money(splitInfo.balance)}</div>
+                </div>
+              </>
+            )}
             {groupTotals && groupTotals.count > 1 && (
               <>
                 <div>
@@ -356,8 +383,19 @@ export default function BookingPopup({
                   <IconChevronRight className="h-4 w-4 shrink-0" />
                   Chi tiết đặt phòng
                 </Link>
-                {(r.status === "pending" || r.status === "confirmed") && r.roomNumbers.length > 0 && onUnassignRoom && (
-                  <ActionLink label="Gỡ phòng đã gán" onClick={() => onUnassignRoom(r.id)} />
+                {onQuickEdit && (
+                  <ActionLink label="Quick Edit" onClick={onQuickEdit} />
+                )}
+                {splitInfo && onShowSplit && (
+                  <ActionLink label="Show Split" onClick={onShowSplit} />
+                )}
+                {r.roomNumbers.length > 0 && onUnassignRoom && (
+                  <div>
+                    <ActionLink label={`Un-assign room · Gỡ phòng ${r.roomNumbers.join(", ")}`} onClick={() => onUnassignRoom(r.id)} disabledReason={unassignDisabledReason} />
+                    <p className="pl-6 text-xs leading-snug text-muted">
+                      {unassignDisabledReason ?? "Chỉ bỏ số phòng vật lý; đơn vẫn giữ loại phòng, ngày và tiền. Phải gán lại phòng trước khi nhận phòng."}
+                    </p>
+                  </div>
                 )}
               </div>
             ) : tab === "notes" ? (
@@ -459,9 +497,9 @@ export default function BookingPopup({
 }
 
 // Link hanh dong kieu Cloudbeds: mui ten + chu xanh, bam mo ra viec tuong ung.
-function ActionLink({ label, onClick }: { label: string; onClick: () => void | Promise<void> }) {
+function ActionLink({ label, onClick, disabledReason }: { label: string; onClick: () => void | Promise<void>; disabledReason?: string }) {
   return (
-    <button onClick={onClick} className="flex w-full cursor-pointer items-center gap-1.5 py-1 text-left text-sm font-medium text-ink underline hover:text-primary">
+    <button onClick={() => { if (!disabledReason) void onClick(); }} title={disabledReason} aria-disabled={!!disabledReason} disabled={!!disabledReason} className={`flex w-full items-center gap-1.5 py-1 text-left text-sm font-medium underline ${disabledReason ? "cursor-not-allowed text-muted opacity-60" : "cursor-pointer text-ink hover:text-primary"}`}>
       <IconChevronRight className="h-4 w-4 shrink-0" />
       {label}
     </button>

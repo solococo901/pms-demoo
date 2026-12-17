@@ -1,3 +1,5 @@
+// FREEZE2-20261217 — Split Cloudbeds co ban: Quick Edit moi cua, Override, tra toan ky khong huy doan sau.
+// QUICKEDIT4-20261217 — xuat gia da chot tung dem cho Quick Edit mot lan luu.
 // REG40FIX-20261216 — doan dang o tra phong toan ky o chi tiet.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
 // CASE37FIX-20261215 — tien phong cho ghi khong khoa gia tach ky.
@@ -84,7 +86,7 @@ export function maxSplitDate(booking: Reservation): string {
 // va dem sua tay (nightlyRates) giu nguyen; dem con lai chia phan tien
 // phong con thieu cua totalAmount theo ti le gia goi hien tai, nen
 // tong luon bang totalAmount du gia goi da doi sau luc dat.
-function bookedNightlyRoomPrices(opts: {
+export function bookedNightlyRoomPrices(opts: {
   booking: Reservation;
   plan: RatePlan;
   allPlans: RatePlan[];
@@ -535,7 +537,7 @@ export function validateFolioItemMutation(
   if (item.kind === "payment" && item.amount > 0) {
     const transferredOut = fundedTransferOutAmount(items, item.reservationId);
     if (transferredOut > 0)
-      return fail(`Đoạn này đã chuyển ${fmtMoney(transferredOut)} tiền đã thu sang đoạn sau (tách kỳ) — huỷ khoản thu gốc sẽ làm tổng tiền 2 đoạn lệch trong khi đoạn sau vẫn giữ tiền. Gộp lại / huỷ đoạn để đảo chuyển tiền trước, rồi mới huỷ khoản thu gốc.`);
+      return fail(`Đoạn này đã chuyển ${fmtMoney(transferredOut)} tiền đã thu sang đoạn sau (tách kỳ) — huỷ khoản thu gốc sẽ làm tổng tiền 2 đoạn lệch trong khi đoạn sau vẫn giữ tiền. Quick Edit Remove đoạn để đảo chuyển tiền trước, rồi mới huỷ khoản thu gốc.`);
   }
   return pass();
 }

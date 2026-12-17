@@ -1,4 +1,6 @@
 "use client";
+// NEGMONEY1-20261217 — so khach/dien tich/so giuong am hoac 0: bao loi + chan luu/them.
+// NOMINUS2-20261217 — thu go dau tru thi o do + khoa luu/them toi khi xoa trong o.
 
 // ACCOM3 — app/hotels/[id]/room-types/[typeId]/page.tsx
 // Trang chi tiet 1 loai phong kieu Cloudbeds: 4 tab con + che do tao moi (typeId "new").
@@ -6,6 +8,7 @@
 // Included in rate chi luu, khong tinh phi them (gia theo phong/dem).
 
 import { use, useEffect, useRef, useState } from "react";
+import { NEGATIVE_MONEY_ERROR, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
@@ -225,6 +228,15 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
   const [listText, setListText] = useState("");
   const [autoStart, setAutoStart] = useState("");
   const [autoCount, setAutoCount] = useState(10);
+  // NOMINUS2-20261217: dien tich/so khach/so giuong da co khoa Luu; so giuong moi khoa
+  // nut Add, so phong tu dong khoa nut Them phong (rieng nhau). Xoa trong o thi go khoa
+  // ke ca khi o vua nap lai sau khi doi tab.
+  const minus = useMinusAttempt();
+  const minusSleep = useMinusAttempt();
+  const minusAuto = useMinusAttempt();
+  const minusInput = (e: Parameters<typeof minus.input>[0]) => { minus.input(e); if (e.currentTarget.value === "") minus.reset(); };
+  const minusSleepInput = (e: Parameters<typeof minusSleep.input>[0]) => { minusSleep.input(e); if (e.currentTarget.value === "") minusSleep.reset(); };
+  const minusAutoInput = (e: Parameters<typeof minusAuto.input>[0]) => { minusAuto.input(e); if (e.currentTarget.value === "") minusAuto.reset(); };
 
   // Mo ngan Distribution khi di tu menu ⋮ o bang Types (?distribution=1).
   useEffect(() => {
@@ -477,8 +489,18 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
   function setAreas(a: NonNullable<RoomType["areas"]>) {
     set("areas", a);
   }
+  // NEGMONEY1-20261217: gom loi so am/0 de chan Luu (ca tao moi + sua).
+  const numericError = (): string => {
+    if (minus.minusAttempt) return NEGATIVE_MONEY_ERROR; // NOMINUS2-20261217
+    if ((type.maxOccupancy ?? 0) < 1) return "Max occupancy (tổng số khách/phòng) phải từ 1 trở lên — không được nhập số âm.";
+    if (sizeDraft.trim() !== "" && !(Number(sizeDraft) > 0)) return "Diện tích phải là số lớn hơn 0 — không được nhập số âm.";
+    if ((type.areas?.sleeping ?? []).some((x) => !(x.qty >= 1))) return "Số lượng giường ở khu vực ngủ phải từ 1 trở lên — không được nhập số âm.";
+    if ((type.priceFloor !== undefined && type.priceFloor < 0) || (type.priceCeiling !== undefined && type.priceCeiling < 0)) return "Giá sàn/giá trần không được âm.";
+    return "";
+  };
   function addSleeping() {
-    if (newSleepQty < 1) return;
+    if (minusSleep.minusAttempt) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; } // NOMINUS2-20261217
+    if (!(newSleepQty >= 1)) { showToast("Số lượng giường phải từ 1 trở lên — không được nhập số âm.", "error"); return; }
     setAreas({ ...areas, sleeping: [...areas.sleeping, { bedType: newSleepBed, qty: newSleepQty }] });
     setNewSleepQty(1);
   }
@@ -524,6 +546,8 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
   }
 
   const save = async () => {
+    const numErr = numericError();
+    if (numErr) { setDbError(numErr); setSavedMsg(""); return; }
     const code = (type.code ?? "").trim().toUpperCase();
     if (!type.name.trim()) { setDbError("Chưa nhập tên loại phòng."); return; }
     if (!code) { setDbError("Chưa nhập mã loại phòng."); return; }
@@ -575,6 +599,8 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
 
   // ----- che do tao moi: kiem tra nhu form them cu (Types) roi INSERT + chuyen trang -----
   const createSave = async () => {
+    const numErr = numericError();
+    if (numErr) { setDbError(numErr); showToast(numErr, "error"); return; }
     if (!type.name.trim()) { showToast("Chưa nhập tên loại phòng.", "error"); return; }
     const newId = slugifyTypeName(type.name);
     if (allTypes.some((t) => t.id === newId)) { showToast("Loại phòng này đã tồn tại ở khách sạn này.", "error"); return; }
@@ -645,10 +671,11 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
               Distribution
             </button>
           )}
-          <button onClick={createMode ? createSave : save} className="cb-btn-primary px-5 py-2 text-sm transition hover:brightness-95 active:scale-95">Lưu</button>
+          <button onClick={createMode ? createSave : save} disabled={minus.minusAttempt} className="cb-btn-primary px-5 py-2 text-sm transition hover:brightness-95 active:scale-95 disabled:opacity-50">Lưu</button>
         </div>
       </div>
       {savedMsg && <p className="mt-1 text-sm text-[#0e7a56]">{savedMsg}</p>}
+      {minus.minusAttempt && <p className="mt-1 text-sm font-medium text-[#e5484d]">{NEGATIVE_MONEY_ERROR}</p>}
 
       {/* tab con */}
       <div className="mt-3 flex gap-1 border-b border-[var(--cb-border)]">
@@ -798,13 +825,15 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
                 <div>
                   <label className={labelCls}>Accommodation size</label>
                   <div className="flex gap-2">
-                    <input type="number" min={0} step="any" className={inputCls} value={sizeDraft} onChange={(e) => onSizeInput(e.target.value)} />
+                    <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" min={0} step="any" aria-invalid={sizeDraft.trim() !== "" && !(Number(sizeDraft) > 0)} className={`${inputCls} ${sizeDraft.trim() !== "" && !(Number(sizeDraft) > 0) ? "border-[#e5484d] focus:border-[#e5484d]" : ""}`} value={sizeDraft} onChange={(e) => onSizeInput(e.target.value)} />
                     <select className="w-28 rounded-lg border border-[var(--cb-border)] px-2 py-2 text-sm outline-none focus:border-[var(--cb-blue)]" value={sizeUnit} onChange={(e) => changeSizeUnit(e.target.value as "m2" | "sqft")}>
                       <option value="m2">m²</option>
                       <option value="sqft">sq ft</option>
                     </select>
                   </div>
-                  <p className="mt-1 text-[11px] text-[var(--cb-muted)]">Lưu theo m²{sizeUnit === "sqft" ? ` — đang nhập theo sq ft (1 sq ft = 0,092903 m²)` : ""}.</p>
+                  {sizeDraft.trim() !== "" && !(Number(sizeDraft) > 0)
+                    ? <p className="mt-1 text-[11px] font-medium text-[#e5484d]">Diện tích phải là số lớn hơn 0 — không được nhập số âm.</p>
+                    : <p className="mt-1 text-[11px] text-[var(--cb-muted)]">Lưu theo m²{sizeUnit === "sqft" ? ` — đang nhập theo sq ft (1 sq ft = 0,092903 m²)` : ""}.</p>}
                 </div>
               </div>
             </div>
@@ -815,7 +844,7 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
               <div>
                 <label className={labelCls}>Max occupancy (tổng số khách/phòng)</label>
                 <div className="mt-1 flex max-w-52 items-stretch">
-                  <input type="number" min={1} className={inputCls} value={type.maxOccupancy} onChange={(e) => set("maxOccupancy", Number(e.target.value))} />
+                  <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" min={1} aria-invalid={(type.maxOccupancy ?? 0) < 1} className={`${inputCls} ${(type.maxOccupancy ?? 0) < 1 ? "border-[#e5484d] focus:border-[#e5484d]" : ""}`} value={type.maxOccupancy} onChange={(e) => set("maxOccupancy", Number(e.target.value))} />
                   <div className="ml-1 flex flex-col justify-between py-0.5">
                     <button onClick={() => set("maxOccupancy", (type.maxOccupancy ?? 1) + 1)} title="Tăng 1 khách" className="cursor-pointer rounded px-1 text-[var(--cb-muted)] transition hover:bg-[var(--cb-blue-soft)] hover:text-[var(--cb-text)] active:scale-90">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><polyline points="6 15 12 9 18 15" /></svg>
@@ -826,6 +855,7 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
                   </div>
                 </div>
               </div>
+              {(type.maxOccupancy ?? 0) < 1 && <p className="mt-1 text-xs font-medium text-[#e5484d]">Tổng số khách/phòng phải từ 1 trở lên — không được nhập số âm.</p>}
               <table className="mt-4 w-full text-sm">
                 <thead>
                   <tr className="border-b border-[var(--cb-bg)] text-left text-xs text-[var(--cb-muted)]">
@@ -908,12 +938,13 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
                       <span className="ml-auto flex items-center gap-2">
                         <label className="flex items-center gap-1 text-xs text-[var(--cb-muted)]">
                           Số lượng
-                          <input
+                          <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput}
                             type="number"
                             min={1}
-                            className="w-16 rounded-lg border border-[var(--cb-border)] px-2 py-1 text-sm outline-none focus:border-[var(--cb-blue)]"
+                            aria-invalid={!(s.qty >= 1)}
+                            className={`w-16 rounded-lg border px-2 py-1 text-sm outline-none ${!(s.qty >= 1) ? "border-[#e5484d] focus:border-[#e5484d]" : "border-[var(--cb-border)] focus:border-[var(--cb-blue)]"}`}
                             value={s.qty}
-                            onChange={(e) => setAreas({ ...areas, sleeping: areas.sleeping.map((x, j) => (j === i ? { ...x, qty: Math.max(1, Number(e.target.value) || 1) } : x)) })}
+                            onChange={(e) => setAreas({ ...areas, sleeping: areas.sleeping.map((x, j) => (j === i ? { ...x, qty: Number(e.target.value) } : x)) })}
                           />
                         </label>
                         <button
@@ -927,6 +958,7 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
                   ))}
                 </div>
               )}
+              {areas.sleeping.some((x) => !(x.qty >= 1)) && <p className="mt-2 text-xs font-medium text-[#e5484d]">Số lượng giường phải từ 1 trở lên — không được nhập số âm, sửa lại trước khi bấm Lưu.</p>}
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <select className="rounded-lg border border-[var(--cb-border)] px-3 py-2 text-sm outline-none focus:border-[var(--cb-blue)]" value={newSleepBed} onChange={(e) => setNewSleepBed(e.target.value)}>
                   {BED_TYPES.map((b) => (
@@ -935,9 +967,10 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
                 </select>
                 <label className="flex items-center gap-1 text-sm text-[var(--cb-text)]">
                   Số lượng
-                  <input type="number" min={1} className="w-16 rounded-lg border border-[var(--cb-border)] px-2 py-1.5 text-sm outline-none focus:border-[var(--cb-blue)]" value={newSleepQty} onChange={(e) => setNewSleepQty(Number(e.target.value))} />
+                  <input onKeyDown={minusSleep.keyDown} onBeforeInput={minusSleep.beforeInput} onPaste={minusSleep.paste} onDrop={minusSleep.drop} onInput={minusSleepInput} type="number" min={1} aria-invalid={!(newSleepQty >= 1) || minusSleep.minusAttempt} className={`w-16 rounded-lg border px-2 py-1.5 text-sm outline-none ${!(newSleepQty >= 1) ? "border-[#e5484d] focus:border-[#e5484d]" : "border-[var(--cb-border)] focus:border-[var(--cb-blue)]"}`} value={newSleepQty} onChange={(e) => setNewSleepQty(Number(e.target.value))} />
                 </label>
-                <button onClick={addSleeping} className="cb-btn-primary px-4 py-2 text-sm transition hover:brightness-95 active:scale-95">Add / Manage</button>
+                <button onClick={addSleeping} disabled={minusSleep.minusAttempt} className="cb-btn-primary px-4 py-2 text-sm transition hover:brightness-95 active:scale-95 disabled:opacity-50">Add / Manage</button>
+                {(!(newSleepQty >= 1) || minusSleep.minusAttempt) && <span className="text-xs font-medium text-[#e5484d]">{minusSleep.minusAttempt ? NEGATIVE_MONEY_ERROR : "Số lượng phải từ 1 trở lên — không được nhập số âm."}</span>}
               </div>
             </div>
             {/* Bathrooms */}
@@ -1142,7 +1175,7 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
                     onChange={(e) => setAutoStart(e.target.value)}
                   />
                   <span>tạo</span>
-                  <input
+                  <input onKeyDown={minusAuto.keyDown} onBeforeInput={minusAuto.beforeInput} onPaste={minusAuto.paste} onDrop={minusAuto.drop} onInput={minusAutoInput}
                     type="number"
                     min={1}
                     max={500}
@@ -1151,11 +1184,12 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
                     onChange={(e) => setAutoCount(Number(e.target.value))}
                   />
                   <span>phòng</span>
-                  <button className="cb-btn-primary px-4 py-2 text-sm transition hover:brightness-95 active:scale-95 disabled:opacity-50" onClick={() => addRoomsBulk(fresh)} disabled={fresh.length === 0}>
+                  <button className="cb-btn-primary px-4 py-2 text-sm transition hover:brightness-95 active:scale-95 disabled:opacity-50" onClick={() => addRoomsBulk(fresh)} disabled={fresh.length === 0 || minusAuto.minusAttempt}>
                     + Thêm phòng
                   </button>
                 </div>
               )}
+              {minusAuto.minusAttempt && <p className="mt-1.5 text-[13px] font-medium text-[#e5484d]">{NEGATIVE_MONEY_ERROR}</p>}
               {fresh.length > 0 && (
                 <p className="mt-1.5 text-[13px] text-[#0e7a56]">Sẽ tạo {fresh.length} phòng: {preview}</p>
               )}
@@ -1209,7 +1243,7 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
         {/* bottom row */}
         <div className="flex items-center gap-3 border-t border-[var(--cb-bg)] pt-4">
           <Link href={`/${id}/room-types`} className="cb-btn-ghost px-4 py-2 text-sm transition hover:brightness-95 active:scale-95">← Quay lại</Link>
-          <button onClick={createMode ? createSave : save} className="cb-btn-primary px-5 py-2 text-sm transition hover:brightness-95 active:scale-95">Lưu</button>
+          <button onClick={createMode ? createSave : save} disabled={minus.minusAttempt} className="cb-btn-primary px-5 py-2 text-sm transition hover:brightness-95 active:scale-95 disabled:opacity-50">Lưu</button>
           {savedMsg && <span className="text-sm text-[#0e7a56]">{savedMsg}</span>}
         </div>
       </div>

@@ -1,4 +1,5 @@
 "use client";
+// NOMINUS2-20261217 — thu nhap dau tru o gia/so dem thi o do + khoa luu toi khi xoa trong o.
 // REG40FIX-20261216 — % kenh <=-100 bi chan, nhan am dung, ton thua ro rang.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh + map split fields.
 // RATES19 — components/RatesCalendar.tsx (Lich gia kieu ezCloud)
@@ -40,6 +41,7 @@ import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { availabilityBreakdown, type AvailabilityBreakdown } from "@/lib/booking-rules"; // REG40FIX-20261216
 import { DatePicker, DateRangePicker } from "@/components/DatePicker";
 import { IconEdit, IconZap } from "@/components/icons";
+import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -59,8 +61,10 @@ const markupErrorText = (pct: number) => !Number.isFinite(pct) ? "Nhập % là s
 
 // Nhap gia: "456.23" chi lay phan nguyen 456; dau "." sau 3 chu so van la phan cach nghin (1.050.000).
 const parsePriceInput = (raw: string) => {
+  // NOMINUS2-20261217: dau tru khong nhap duoc (chan o phim/dan), chi lay so.
   const m = raw.match(/^(\d+)[.,](\d{1,2})$/);
-  return m ? m[1] : raw.replace(/[^\d]/g, "");
+  const digits = m ? m[1] : raw.replace(/[^\d]/g, "");
+  return digits;
 };
 const WINDOW = 14;
 
@@ -113,6 +117,8 @@ export default function RatesCalendar() {
   const [editError, setEditError] = useState("");
   // Bang sua nhanh han che cua 1 o (hien dang popover gan o do).
   const [popCell, setPopCell] = useState<{ planId: string; date: string; x: number; y: number } | null>(null);
+  const [popRestrError, setPopRestrError] = useState(""); // NOMINUS2-20261217
+  const [popInvalidField, setPopInvalidField] = useState<"minStay" | "maxStay" | null>(null);
 
   // Popup Cap nhat nhanh (mo khi bam 1 o gia).
   const [quick, setQuick] = useState<{ planId: string; date: string } | null>(null);
@@ -126,6 +132,10 @@ export default function RatesCalendar() {
   const [quMinStay, setQuMinStay] = useState("1");
   const [quError, setQuError] = useState("");
   const [quSaving, setQuSaving] = useState(false);
+  const cellMinus = useMinusAttempt(); // NOMINUS2-20261217: o gia sua truc tiep
+  const quickMinus = useMinusAttempt(); // NOMINUS2-20261217: popup Cap nhat nhanh (gia + so dem)
+  const popMinus = useMinusAttempt(); // NOMINUS2-20261217: popover han che min/max stay
+  // % markup kenh + % tao gia kenh duoc am: khong gan hook vao 2 o do.
   // Popup doi % cong them cua kenh (RATES12): kenh nao dang doi, % hien tai, gia tri dang go, trang thai luu/loi.
   const [markup, setMarkup] = useState<{ channelCode: string; currentPct: number } | null>(null);
   const [markupDraft, setMarkupDraft] = useState("");
@@ -392,6 +402,11 @@ export default function RatesCalendar() {
   // ---------- Supabase: save one cell (price + restrictions) ----------
   async function persistCell(planId: string, date: string, price: number | null, restr?: Restriction): Promise<boolean> {
     const r = restr ?? restrictions[keyOf(planId, date)] ?? {};
+    // NOMINUS2-20261217: chan cuoi truoc khi ghi DB + day Channex.
+    if ((price !== null && price < 0) || (r.minStay !== undefined && r.minStay < 1) || (r.maxStay !== undefined && r.maxStay < 1) || (r.minStay !== undefined && r.maxStay !== undefined && r.maxStay < r.minStay)) {
+      setDbError("Không lưu được: giá không được âm, số đêm tối thiểu/tối đa phải từ 1 trở lên và tối đa không nhỏ hơn tối thiểu.");
+      return false;
+    }
     const { error } = await supabase.from("rate_prices").upsert({
       rate_plan_id: planId,
       date,
@@ -412,6 +427,7 @@ export default function RatesCalendar() {
   }
 
   async function setPrice(planId: string, date: string, price: number) {
+    if (price < 0) { setDbError(NEGATIVE_MONEY_ERROR); return; } // NOMINUS2-20261217
     const plan = plans.find((p) => p.id === planId);
     if (!plan) return;
     const oldPrice = priceForCell(plan, date);
@@ -488,7 +504,10 @@ export default function RatesCalendar() {
   }
 
   function setRestriction(planId: string, date: string, patch: Restriction) {
+    // NOMINUS2-20261217: so dem am/0 hoac toi da < toi thieu thi khong luu.
+    if ((patch.minStay !== undefined && patch.minStay < 1) || (patch.maxStay !== undefined && patch.maxStay < 1)) return;
     const merged = { ...restrictions[keyOf(planId, date)], ...patch };
+    if (merged.minStay !== undefined && merged.maxStay !== undefined && merged.maxStay < merged.minStay) return;
     setRestrictions((prev) => ({ ...prev, [keyOf(planId, date)]: merged }));
     const plan = plans.find((p) => p.id === planId);
     if (plan) {
@@ -614,6 +633,7 @@ export default function RatesCalendar() {
     const plan = await ensureStandardPlan(channelCode, roomTypeId);
     if (!plan) return;
     const cur = priceForCell(plan, date);
+    cellMinus.reset(); // NOMINUS2-20261217: o sua moi, bo co cu
     setEditing({ planId: plan.id, date });
     setEditValue(cur !== undefined ? String(cur) : "");
     setEditError("");
@@ -622,6 +642,7 @@ export default function RatesCalendar() {
   // Luu o dang sua: bao ro gia cu -> gia moi + nut Hoan tac (tranh bam nham luu sai gia).
   function commitEdit(moveNext: boolean) {
     if (!editing) return;
+    if (cellMinus.minusAttempt) { setEditError(NEGATIVE_MONEY_ERROR); return; } // NOMINUS2-20261217: khong luu so duong sau dau tru
     const plan = plans.find((p) => p.id === editing.planId);
     const raw = editValue.trim();
     const v = parsePriceInput(raw);
@@ -649,8 +670,8 @@ export default function RatesCalendar() {
           () => { restoreOld(); showToast("Đã hoàn tác."); }
         );
       }
-    } else if (!/^\d+$/.test(v) || Number(v) < 0) {
-      setEditError("Chỉ nhập số tiền (không âm)");
+    } else if (isNegativeMoneyText(raw) || !/^\d+$/.test(v)) {
+      setEditError(isNegativeMoneyText(raw) ? NEGATIVE_MONEY_ERROR : "Chỉ nhập số tiền (không âm)");
       return;
     } else {
       if (plan) {
@@ -681,6 +702,7 @@ export default function RatesCalendar() {
   }
 
   function cancelEdit() {
+    cellMinus.reset(); // NOMINUS2-20261217: huy sua = bo form, gia cu giu nguyen
     setEditing(null);
     setEditError("");
   }
@@ -691,6 +713,7 @@ export default function RatesCalendar() {
     if (!plan) return;
     const cur = priceForCell(plan, date);
     const r = restrictions[keyOf(plan.id, date)] ?? {};
+    quickMinus.reset(); // NOMINUS2-20261217: popup moi, bo co cu
     setQuick({ planId: plan.id, date });
     setQuKind("price");
     setQuFrom(date);
@@ -709,7 +732,7 @@ export default function RatesCalendar() {
   // Xoá giá riêng trong khoảng ngày đã chọn — về lại giá tự tính (RATES14, theo layout mới).
   // Giong thao tac "xoá trắng ô giá" nhung la nut rieng 1 bam, khong can nhap lai gia.
   async function resetOverrideToDerived() {
-    if (!quick || quSaving) return;
+    if (!quick || quSaving || quickMinus.minusAttempt) return; // NOMINUS2-20261217
     const plan = plans.find((p) => p.id === quick.planId);
     if (!plan) return;
     const from = quFrom || quick.date;
@@ -852,6 +875,7 @@ export default function RatesCalendar() {
 
   async function applyQuickUpdate() {
     if (!quick || quSaving) return;
+    if (quickMinus.minusAttempt) { setQuError(NEGATIVE_MONEY_ERROR); return; } // NOMINUS2-20261217
     const plan = plans.find((p) => p.id === quick.planId);
     if (!plan) return;
     const from = quFrom || quick.date;
@@ -867,6 +891,7 @@ export default function RatesCalendar() {
 
     if (quKind === "price") {
       const v = parsePriceInput(quPrice);
+      if (isNegativeMoneyText(quPrice)) { setQuError(NEGATIVE_MONEY_ERROR); setQuSaving(false); return; } // NOMINUS2-20261217
       // Anh cu cho hoan tac + mo ta gia cu (1 muc gia duy nhat thi hien so, khac nhau thi ghi "nhieu muc gia").
       const snap = new Map<string, { price: number | undefined; had: boolean }>();
       dates.forEach((d) => {
@@ -987,7 +1012,7 @@ export default function RatesCalendar() {
     // Ngung ban / So dem toi thieu: doi han che tung ngay trong khoang (1 log chung).
     if (quKind === "stop_sell" || quKind === "min_stay") {
       if (quKind === "min_stay" && (!/^\d+$/.test(quMinStay.trim()) || Number(quMinStay) < 1)) { setQuError("Số đêm tối thiểu phải là số nguyên từ 1 trở lên."); setQuSaving(false); return; }
-      const patch: Restriction = quKind === "stop_sell" ? { stopSell: quStopSell === "on" } : { minStay: Math.max(1, Number(quMinStay) || 1) };
+      const patch: Restriction = quKind === "stop_sell" ? { stopSell: quStopSell === "on" } : { minStay: Number(quMinStay) }; // NOMINUS2-20261217: da chan <1 o tren, khong kep ve 1
       for (const d of dates) setRestriction(plan.id, d, patch);
       flashSaved(dates.map((d) => keyOf(plan.id, d)));
       const label = quKind === "stop_sell"
@@ -1398,26 +1423,35 @@ export default function RatesCalendar() {
             >
               {r.stopSell ? "✓ Đang ngừng bán — bấm để mở bán lại" : "Đang bán — bấm để ngừng bán ngày này"}
             </button>
-            <label className="flex items-center gap-2">
-              Ở tối thiểu
-              <input
-                type="number" min={1} placeholder="—" defaultValue={r.minStay ?? ""}
-                onBlur={(e) => setRestriction(plan.id, popCell.date, { minStay: e.target.value ? Number(e.target.value) : undefined })}
-                onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
-                className={`${inputCls} w-20`}
-              />
-              đêm
-            </label>
-            <label className="flex items-center gap-2">
-              Ở tối đa
-              <input
-                type="number" min={1} placeholder="—" defaultValue={r.maxStay ?? ""}
-                onBlur={(e) => setRestriction(plan.id, popCell.date, { maxStay: e.target.value ? Number(e.target.value) : undefined })}
-                onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
-                className={`${inputCls} w-20`}
-              />
-              đêm
-            </label>
+            {([
+              { field: "minStay" as const, label: "Ở tối thiểu", cur: r.minStay },
+              { field: "maxStay" as const, label: "Ở tối đa", cur: r.maxStay },
+            ]).map(({ field, label, cur }) => (
+              <label key={field} className="flex items-center gap-2">
+                {label}
+                <input onPaste={popMinus.paste} onBeforeInput={popMinus.beforeInput} onDrop={popMinus.drop} onInput={popMinus.input}
+                  type="number" min={1} placeholder="—" defaultValue={cur ?? ""}
+                  aria-invalid={popMinus.minusAttempt || popInvalidField === field}
+                  onBlur={(e) => {
+                    // NOMINUS2-20261217: am/0 hoac toi da < toi thieu thi bao loi, khong luu; de trong = xoa han che.
+                    if (popMinus.minusAttempt) { setPopInvalidField(field); setPopRestrError(NEGATIVE_MONEY_ERROR); return; } // NOMINUS2-20261217: khong luu so duong, ke ca o trong
+                    const raw = e.target.value.trim();
+                    if (raw === "") { setPopRestrError(""); setPopInvalidField(null); setRestriction(plan.id, popCell.date, { [field]: undefined }); return; }
+                    const n = Number(raw);
+                    if (!/^\d+$/.test(raw) || n < 1) { setPopInvalidField(field); setPopRestrError(`${label} phải là số nguyên từ 1 trở lên — không được nhập số âm.`); return; }
+                    const nextMin = field === "minStay" ? n : r.minStay;
+                    const nextMax = field === "maxStay" ? n : r.maxStay;
+                    if (nextMin !== undefined && nextMax !== undefined && nextMax < nextMin) { setPopInvalidField(field); setPopRestrError("Ở tối đa không được nhỏ hơn ở tối thiểu."); return; }
+                    setPopRestrError(""); setPopInvalidField(null);
+                    setRestriction(plan.id, popCell.date, { [field]: n });
+                  }}
+                  onKeyDown={(e) => { popMinus.keyDown(e); if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+                  className={`${inputCls} w-20 ${popMinus.minusAttempt || popInvalidField === field ? "border-danger focus:border-danger" : ""}`}
+                />
+                đêm
+              </label>
+            ))}
+            {popRestrError && <p className="text-xs font-medium text-danger">{popRestrError}</p>}
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={!!r.cta} onChange={(e) => setRestriction(plan.id, popCell.date, { cta: e.target.checked })} />
               Không nhận khách đến ngày này (CTA)
@@ -1454,11 +1488,13 @@ export default function RatesCalendar() {
       } else if (quKind === "stop_sell") {
         hasChange = quStopSell !== "keep" && quDates.some((d) => !!(restrictions[keyOf(plan.id, d)]?.stopSell) !== (quStopSell === "on"));
       } else {
-        const ms = Math.max(1, Number(quMinStay) || 1);
-        hasChange = quDates.some((d) => (restrictions[keyOf(plan.id, d)]?.minStay ?? 1) !== ms);
+        const ms = Number(quMinStay);
+        hasChange = /^\d+$/.test(quMinStay.trim()) && ms >= 1 && quDates.some((d) => (restrictions[keyOf(plan.id, d)]?.minStay ?? 1) !== ms);
       }
     }
-    const quDisabled = quSaving || quToEff < quFromEff || !hasChange;
+    // NOMINUS2-20261217: gia am / so dem am-0 hien loi ngay + khoa nut Cap nhat.
+    const quInvalid = (quKind === "price" ? isNegativeMoneyText(quPrice) : quKind === "min_stay" ? !(/^\d+$/.test(quMinStay.trim()) && Number(quMinStay) >= 1) : false) || quickMinus.minusAttempt; // NOMINUS2-20261217
+    const quDisabled = quSaving || quToEff < quFromEff || !hasChange || quInvalid;
     // So ngay dang ngung ban trong khoang — de hien goi y o tab Ngung ban.
     const stoppedCount = quDates.filter((d) => restrictions[keyOf(plan.id, d)]?.stopSell).length;
     // Gia tu tinh (khong sua tay) cua o vua bam — de nguoi dung biet gia hien tai la gia tu tinh hay gia sua tay.
@@ -1515,16 +1551,17 @@ export default function RatesCalendar() {
               <div className="flex items-center justify-between gap-3">
                 <span className="text-muted">Giá</span>
                 <div className="flex items-center gap-2">
-                  <input
+                  <input onKeyDown={quickMinus.keyDown} onPaste={quickMinus.paste} onBeforeInput={quickMinus.beforeInput} onDrop={quickMinus.drop} onInput={quickMinus.input}
                     type="text"
                     inputMode="decimal"
                     autoFocus
-                    value={quPrice === "" ? "" : (quPriceFocus || /[.,]/.test(quPrice)) ? quPrice : fmt(Number(quPrice))}
-                    onChange={(e) => setQuPrice(e.target.value.replace(/[^\d.,]/g, ""))}
+                    value={quPrice === "" ? quPrice : (quPriceFocus || /[.,]/.test(quPrice)) ? quPrice : fmt(Number(quPrice))}
+                    onChange={(e) => { setQuPrice(e.target.value.replace(/[^\d.,]/g, "")); setQuError(""); }}
                     onFocus={() => setQuPriceFocus(true)}
                     onBlur={() => setQuPriceFocus(false)}
                     placeholder="Nhập giá mới"
-                    className="cb-input-pill w-48 px-2 py-1.5 text-right font-semibold"
+                    aria-invalid={quickMinus.minusAttempt || isNegativeMoneyText(quPrice)}
+                    className={`cb-input-pill w-48 px-2 py-1.5 text-right font-semibold ${quickMinus.minusAttempt || isNegativeMoneyText(quPrice) ? "border-danger focus:border-danger" : ""}`}
                   />
                   <span className="text-muted">{currency}</span>
                 </div>
@@ -1561,12 +1598,13 @@ export default function RatesCalendar() {
             {quKind === "min_stay" && (
               <div className="flex items-center justify-between gap-3">
                 <span className="text-muted">Số đêm tối thiểu</span>
-                <input
+                <input onKeyDown={quickMinus.keyDown} onPaste={quickMinus.paste} onBeforeInput={quickMinus.beforeInput} onDrop={quickMinus.drop} onInput={quickMinus.input}
                   type="text"
                   inputMode="numeric"
                   value={quMinStay}
-                  onChange={(e) => setQuMinStay(e.target.value.replace(/[^\d]/g, ""))}
-                  className="cb-input-pill w-24 px-2 py-1.5 text-right font-semibold"
+                  onChange={(e) => { setQuMinStay(unsignedIntegerText(e.target.value)); setQuError(""); }}
+                  aria-invalid={quInvalid}
+                  className={`cb-input-pill w-24 px-2 py-1.5 text-right font-semibold ${quInvalid ? "border-danger focus:border-danger" : ""}`}
                 />
               </div>
             )}
@@ -1588,11 +1626,12 @@ export default function RatesCalendar() {
               <p className="text-right text-xs text-muted">Áp dụng cho {rangeDates(quFrom, quTo).length} ngày</p>
             )}
             {quKind === "price" && (hasOverrideInRange || hasBaseOverrideInRange) && (
-              <button onClick={() => void resetOverrideToDerived()} disabled={quSaving} className="cb-btn-ghost w-full px-4 py-2 text-sm font-semibold text-danger">
+              <button onClick={() => void resetOverrideToDerived()} disabled={quSaving || quickMinus.minusAttempt} className="cb-btn-ghost w-full px-4 py-2 text-sm font-semibold text-danger">
                 ↩ Xoá giá riêng — {isDerivedPlan ? "về giá tự tính" : "về giá gốc"} ({quDates.length} ngày)
               </button>
             )}
             </div>
+            {quInvalid && <p className="text-sm font-medium text-danger">{quKind === "price" || quickMinus.minusAttempt ? NEGATIVE_MONEY_ERROR : "Số đêm tối thiểu phải là số nguyên từ 1 trở lên — không được nhập số âm."}</p>}
             {quError && <p className="text-sm font-medium text-danger">{quError}</p>}
           </div>
           <div className="mt-5 flex gap-3">
@@ -1809,23 +1848,24 @@ export default function RatesCalendar() {
       const hasValue = plan.derivedFromId ? isOverride : plan.prices[date] !== undefined;
       return (
         <div key={date} className="border-b border-l border-[var(--nui-bg)] bg-surface px-1 py-1 text-center outline outline-2 -outline-offset-2 outline-primary">
-          <input
+          <input onPaste={cellMinus.paste} onBeforeInput={cellMinus.beforeInput} onDrop={cellMinus.drop} onInput={cellMinus.input}
             autoFocus
             type="text"
             inputMode="numeric"
             value={editValue}
-            onChange={(e) => { setEditValue(e.target.value); setEditError(""); }}
+            onChange={(e) => { setEditValue(unsignedIntegerText(e.target.value)); setEditError(""); }}
             onFocus={(e) => e.target.select()}
             onBlur={() => commitEdit(false)}
-            onKeyDown={(e) => {
+            onKeyDown={(e) => { cellMinus.keyDown(e);
               if (e.key === "Enter") { e.preventDefault(); commitEdit(false); }
               else if (e.key === "Escape") cancelEdit();
               else if (e.key === "Tab") { e.preventDefault(); commitEdit(true); }
             }}
-            className={`w-full rounded-md border px-1 py-1 text-center text-sm font-semibold tabular-nums text-ink outline-none ${editError ? "border-danger" : "border-primary"}`}
+            aria-invalid={!!editError || cellMinus.minusAttempt || isNegativeMoneyText(editValue)}
+            className={`w-full rounded-md border px-1 py-1 text-center text-sm font-semibold tabular-nums text-ink outline-none ${editError || cellMinus.minusAttempt || isNegativeMoneyText(editValue) ? "border-danger" : "border-primary"}`}
           />
           {price !== undefined && <div className="mt-0.5 text-[10px] text-muted">Giá cũ: {fmt(price)}</div>}
-          {editError && <div className="mt-0.5 text-[10px] font-medium text-danger">{editError}</div>}
+          {(editError || cellMinus.minusAttempt || isNegativeMoneyText(editValue)) && <div className="mt-0.5 text-[10px] font-medium text-danger">{editError || NEGATIVE_MONEY_ERROR}</div>}
           {hasValue && (
             <button
               onMouseDown={(e) => e.preventDefault()}
@@ -1875,7 +1915,7 @@ export default function RatesCalendar() {
                 onClick={(e) => {
                   e.stopPropagation();
                   const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                  if (plan) setPopCell({ planId: plan.id, date, x: rect.left, y: rect.bottom + 6 });
+                  if (plan) { popMinus.reset(); setPopRestrError(""); setPopInvalidField(null); setPopCell({ planId: plan.id, date, x: rect.left, y: rect.bottom + 6 }); }
                 }}
                 className="mt-0.5 rounded bg-warning-soft px-1 text-[10px] font-bold text-warning"
                 title="Có hạn chế ngày này — bấm để xem và sửa"

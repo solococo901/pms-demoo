@@ -1,4 +1,6 @@
 "use client";
+// FREEZE3FIX-20261217 — khong cho nhap dau tru (NOMINUS2-20261217: thu go dau tru thi o do + khoa luu toi khi xoa trong o).
+// NEGMONEY1-20261217 — so bat dau hoa don am/0 hien loi + chan luu, khong kep ve 1.
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
 
 // FIN1c — app/[hotelId]/finance/page.tsx (Finance, layout lai theo Cloudbeds)
@@ -7,6 +9,7 @@
 // tien da thu, khong tru the that — tru that lam o GD5 (OnePay/VietQR).
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, unsignedDecimalText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
@@ -253,6 +256,12 @@ export default function FinancePage() {
   const [assignTaxId, setAssignTaxId] = useState<string | null>(null);
   const [taxMenu, setTaxMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [taxDelete, setTaxDelete] = useState<TaxFee | null>(null);
+  // NOMINUS2-20261217: o so bat dau hoa don va o tien thue rieng khoa luu cua phan do.
+  // Xoa trong o thi go khoa ke ca khi o vua nap lai sau khi doi tab/mo lai form.
+  const minusInv = useMinusAttempt();
+  const minusTax = useMinusAttempt();
+  const minusInvInput = (e: Parameters<typeof minusInv.input>[0]) => { minusInv.input(e); if (e.currentTarget.value === "") minusInv.reset(); };
+  const minusTaxInput = (e: Parameters<typeof minusTax.input>[0]) => { minusTax.input(e); if (e.currentTarget.value === "") minusTax.reset(); };
 
   useEffect(() => {
     if (!HOTEL_ID) return;
@@ -371,6 +380,7 @@ export default function FinancePage() {
     if (!f) return;
     const title = f.title.trim();
     if (!title) { showToast("Nhập tên thuế/phí trước đã.", "error"); return; }
+    if (minusTax.minusAttempt || isNegativeMoneyText(f.amount)) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; } // NOMINUS2-20261217
     const amount = Number(f.amount);
     if (!Number.isFinite(amount)) { showToast("Nhập số tiền thuế/phí.", "error"); return; }
     if (f.amountType === "percent" && (amount <= 0 || amount > 100)) { showToast("Thuế % phải lớn hơn 0 và không quá 100%.", "error"); return; }
@@ -482,6 +492,12 @@ export default function FinancePage() {
   }
 
   async function updateSettings(patch: Record<string, unknown>) {
+    // NEGMONEY1-20261217: chan cuoi truoc khi ghi DB. NOMINUS2: da thu go dau tru thi khong ghi so duong con lai.
+    if (patch.invoice_start !== undefined && minusInv.minusAttempt) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; }
+    if (patch.invoice_start !== undefined && !(Number(patch.invoice_start) >= 1)) {
+      showToast("Số bắt đầu hoá đơn phải từ 1 trở lên — không được nhập số âm.", "error");
+      return;
+    }
     const { error } = await supabase
       .from("finance_settings")
       .upsert({ hotel_id: HOTEL_ID, account_id: ACCOUNT_ID, ...patch }, { onConflict: "hotel_id" });
@@ -646,7 +662,7 @@ export default function FinancePage() {
   const bank = methods.find((m) => m.kind === "bank_transfer");
   const alternatives = methods.filter((m) => m.kind === "alternative");
   const customs = methods.filter((m) => m.kind === "custom" && m.code !== "card");
-  const nextInv = formatInvoiceNumber(invCount + 1, invPrefix, invStart, invSuffix);
+  const nextInv = invStart >= 1 ? formatInvoiceNumber(invCount + 1, invPrefix, invStart, invSuffix) : "— (số bắt đầu chưa hợp lệ)"; // NEGMONEY1-20261217
   // Tick "Display in" o hang Accept credit cards = bat/tat cho TAT CA hang the
   // (khong co cot rieng cho muc nay — dung lai ham luu cua tung hang).
   const allCardsPms = cards.length > 0 && cards.every((m) => m.displayPms);
@@ -925,14 +941,21 @@ export default function FinancePage() {
                       </label>
                       <label className="block">
                         <span className="font-medium text-ink">Starting index number</span>
-                        <input
+                        <input onKeyDown={minusInv.keyDown} onBeforeInput={minusInv.beforeInput} onPaste={minusInv.paste} onDrop={minusInv.drop} onInput={minusInvInput}
                           type="number"
+                          min={1}
                           value={invStart}
                           disabled={invCount > 0}
-                          onChange={(e) => setInvStart(Math.max(1, Number(e.target.value) || 1))}
-                          onBlur={() => void updateSettings({ invoice_start: invStart })}
-                          className="mt-1 w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary disabled:opacity-50"
+                          aria-invalid={!(invStart >= 1) || minusInv.minusAttempt}
+                          onChange={(e) => setInvStart(Number(e.target.value))}
+                          onBlur={() => {
+                            if (minusInv.minusAttempt) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; }
+                            if (!(invStart >= 1)) { showToast("Số bắt đầu hoá đơn phải từ 1 trở lên — không được nhập số âm.", "error"); return; }
+                            void updateSettings({ invoice_start: invStart });
+                          }}
+                          className={`mt-1 w-full rounded-lg border px-3 py-2 text-sm outline-none disabled:opacity-50 ${!(invStart >= 1) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`}
                         />
+                        {(!(invStart >= 1) || minusInv.minusAttempt) && <span className="mt-1 block text-xs font-medium text-danger">{minusInv.minusAttempt ? NEGATIVE_MONEY_ERROR : "Số bắt đầu phải từ 1 trở lên — không được nhập số âm."}</span>}
                       </label>
                       <label className="block">
                         <span className="font-medium text-ink">Suffix</span>
@@ -1118,7 +1141,7 @@ export default function FinancePage() {
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 <button
-                  onClick={() => { setTaxForm(emptyTaxForm()); setAssignTaxId(null); }}
+                  onClick={() => { minusTax.reset(); setTaxForm(emptyTaxForm()); setAssignTaxId(null); }}
                   className="rounded-full bg-primary px-4 py-2 text-sm font-medium text-white transition hover:bg-primary-hover active:scale-95"
                 >+ New tax or fee</button>
                 {taxForm && (
@@ -1146,12 +1169,13 @@ export default function FinancePage() {
                     <label className="block">
                       <span className="font-medium text-ink">Amount *</span>
                       <div className="mt-1 flex gap-2">
-                        <input type="number" min="0" value={taxForm.amount} onChange={(e) => setTaxForm({ ...taxForm, amount: e.target.value })} className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary" />
+                        <input onKeyDown={minusTax.keyDown} onBeforeInput={minusTax.beforeInput} onPaste={minusTax.paste} onDrop={minusTax.drop} onInput={minusTaxInput} type="text" inputMode="decimal" value={taxForm.amount} aria-invalid={isNegativeMoneyText(taxForm.amount)} onChange={(e) => setTaxForm({ ...taxForm, amount: unsignedDecimalText(e.target.value) })} className={`w-full rounded-lg border bg-surface px-3 py-2 text-sm outline-none ${isNegativeMoneyText(taxForm.amount) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />
                         <select value={taxForm.amountType} onChange={(e) => setTaxForm({ ...taxForm, amountType: e.target.value as "percent" | "fixed" })} className="rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
                           <option value="percent">Percent</option>
                           <option value="fixed">Fixed</option>
                         </select>
                       </div>
+                      {(isNegativeMoneyText(taxForm.amount) || minusTax.minusAttempt) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
                       {taxForm.amountType === "fixed" && <span className="mt-1 block text-xs text-muted">Thuế/phí cố định lưu ở đây, chưa tự tính trong đợt này — chỉ thuế % mới tự tính.</span>}
                     </label>
                     <label className="block">
@@ -1202,7 +1226,7 @@ export default function FinancePage() {
                     <p className="mt-2 text-xs text-muted">Thuế cộng dồn chưa tự tính trong đợt này — chỉ lưu.</p>
                   )}
                   <div className="mt-4 flex gap-2">
-                    <button onClick={() => void saveTaxForm()} disabled={taxBusy} className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white transition hover:bg-primary-hover active:scale-95 disabled:opacity-50">{taxBusy ? "Đang lưu..." : "Lưu"}</button>
+                    <button onClick={() => void saveTaxForm()} disabled={taxBusy || minusTax.minusAttempt || isNegativeMoneyText(taxForm.amount)} className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white transition hover:bg-primary-hover active:scale-95 disabled:opacity-50">{taxBusy ? "Đang lưu..." : "Lưu"}</button>
                     <button onClick={() => setTaxForm(null)} className="cb-btn-ghost px-4 py-2 text-sm">Huỷ</button>
                   </div>
                 </div>
@@ -1320,7 +1344,7 @@ export default function FinancePage() {
                 <>
                   <button className="fixed inset-0 z-[70] cursor-default" onClick={() => setTaxMenu(null)} aria-label="Đóng menu" />
                   <div className="fixed z-[80] w-56 overflow-hidden rounded-xl border border-line bg-surface py-1 shadow-xl" style={{ left: taxMenu.x, top: taxMenu.y }}>
-                    <button onClick={() => { setTaxMenu(null); setTaxForm({ id: menuTax.id, type: menuTax.type, title: menuTax.title, category: menuTax.category, availableFor: menuTax.availableFor, classification: menuTax.classification, amount: String(menuTax.amount), amountType: menuTax.amountType, onTopOfFees: menuTax.onTopOfFees, onTopOfTaxes: menuTax.onTopOfTaxes, chargeBase: menuTax.chargeBase }); }} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)]">Sửa</button>
+                    <button onClick={() => { minusTax.reset(); setTaxMenu(null); setTaxForm({ id: menuTax.id, type: menuTax.type, title: menuTax.title, category: menuTax.category, availableFor: menuTax.availableFor, classification: menuTax.classification, amount: String(menuTax.amount), amountType: menuTax.amountType, onTopOfFees: menuTax.onTopOfFees, onTopOfTaxes: menuTax.onTopOfTaxes, chargeBase: menuTax.chargeBase }); }} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)]">Sửa</button>
                     {menuTax.availableFor.includes("reservations") && !productAssigns.some((a) => a.taxId === menuTax.id) && (
                       <button onClick={() => { setTaxMenu(null); setAssignTaxId(menuTax.id); }} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)]">Gán nguồn đặt phòng</button>
                     )}

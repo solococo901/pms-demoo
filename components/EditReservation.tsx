@@ -1,15 +1,22 @@
 "use client";
+// FREEZE2-20261217 — Override chi admin + don truc tiep that.
+// CASE39FIX-20261215 — the bi tu choi + go ma ban sua khoi giao dien.
+// CASE35FIX5-20261215 — Cloudbeds OTA: chan doi loai don kenh trong PMS.
+// CASE35FIX4-20261215 — khoa goi gia sau nhan phong + Base/OTA.
 // CASE20FIX-20261213 — Search/Edit kiem tra phong vat ly da gan tren ton moi.
 // EDITRES1 — Edit Reservation dung chung cho chi tiet don + panel danh sach.
 // Chi sua ky o; thong tin khach o tab Khach, yeu cau dac biet o chi tiet don.
 
 import { useEffect, useMemo, useState } from "react";
+import { NEGATIVE_MONEY_ERROR, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import { DatePicker } from "@/components/DatePicker";
 import { getChannelName, type BaseRatePeriod, type FolioItem, type RatePlan, type Reservation, type RoomType, type TaxSnapshot } from "@/lib/mock-data";
 import {
   applyNightlyRates,
   channelPreservedBreakdown,
+  channelRoomTypeChangeError,
   channelSameNights,
+  isTrueChannelBooking,
   editNightlyRatesFor,
   buildRoomTaxSnapshot,
   canEdit,
@@ -63,7 +70,7 @@ export function editFinalTotal(oldTotal: number, computedTotal: number, mode: Ed
   return stayUnchanged || channelPreserved || mode === "override" ? oldTotal : computedTotal;
 }
 export function canUseOverride(role: string | null, booking: Reservation): boolean {
-  return role === "admin" && !booking.channexBookingId;
+  return role === "admin" && !isTrueChannelBooking(booking); // FREEZE2
 }
 
 const fmtDate = (d: string) => d.split("-").reverse().join("/");
@@ -97,6 +104,7 @@ export default function EditReservation(props: {
   onSave: (draft: EditReservationDraft) => Promise<string | null>;
 }) {
   const { booking } = props;
+  const minus = useMinusAttempt(); // NOMINUS2-20261217
   const initialCriteria: Criteria = {
     checkIn: booking.checkIn,
     checkOut: booking.checkOut,
@@ -175,9 +183,13 @@ export default function EditReservation(props: {
         // hien tong tien kenh cu, khong hien gia goi PMS ngay moi.
         const breakdown = channelPreservedBreakdown(booking, searched.checkIn, searched.checkOut, rawBreakdown) ?? rawBreakdown;
         const left = roomsLeftRange(dataWithoutSelf, roomType.id, searched.checkIn, searched.checkOut, booking.channelCode);
-        const typeBlock = booking.status === "in_house" && roomType.id !== booking.roomTypeId
+        const channelTypeBlock = channelRoomTypeChangeError(booking, roomType.id);
+        const typeBlock = !channelTypeBlock.ok ? channelTypeBlock.error
+          : booking.status === "in_house" && roomType.id !== booking.roomTypeId
           ? "Đơn đang ở không đổi loại phòng cho cả kỳ — dùng Tách kỳ cho các đêm còn lại."
-          : undefined;
+          : booking.status === "in_house" && plan.id !== booking.ratePlanId
+            ? "Gói giá đã khoá sau khi nhận phòng — không đổi gói/giá ở đây. Giảm giá dùng Điều chỉnh (Adjustment), phát sinh dùng Thêm sản phẩm/dịch vụ (Add Products) và Thu tiền (Add Payment) trong Folio."
+            : undefined;
         out.push({
           key: `${roomType.id}|${plan.id}`,
           roomType,
@@ -221,6 +233,7 @@ export default function EditReservation(props: {
   const balance = finalTotal + extrasTotal + taxLines.vatService + taxLines.roomExclusive - booking.paidAmount - (booking.transferredAmount ?? 0);
 
   async function runSearch() {
+    if (minus.minusAttempt) { setError(NEGATIVE_MONEY_ERROR); return; }
     setError("");
     if (!criteria.checkIn || !criteria.checkOut || criteria.checkOut <= criteria.checkIn) {
       setError("Ngày đi phải sau ngày đến.");
@@ -240,7 +253,7 @@ export default function EditReservation(props: {
     const fresh = await loadFreshAvailabilityData(props.hotelId, props.availData.checkInTime);
     setSearching(false);
     if (!fresh.data) {
-      setError(`Không kiểm tra được tồn phòng mới nhất (${fresh.error ?? "lỗi tải dữ liệu"}) — chưa Search để tránh báo còn phòng giả. [CASE20FIX-20261213]`);
+      setError(`Không kiểm tra được tồn phòng mới nhất (${fresh.error ?? "lỗi tải dữ liệu"}) — chưa Search để tránh báo còn phòng giả.`);
       return;
     }
     setFreshAvail(fresh.data);
@@ -248,6 +261,7 @@ export default function EditReservation(props: {
   }
 
   function updateDraft() {
+    if (minus.minusAttempt) { setError(NEGATIVE_MONEY_ERROR); return; }
     if (criteriaDirty) {
       setError("Tiêu chí đã đổi — bấm Search để kiểm tra phòng trống và giá mới trước khi Update.");
       return;
@@ -266,6 +280,7 @@ export default function EditReservation(props: {
   }
 
   async function save() {
+    if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR); // NOMINUS2-20261217
     // CASE5FIX-20261213: ban nhap 0 nguoi lon khong bao gio luu duoc,
     // ke ca khi tieu chi Search bi sua sau khi da Update.
     if (!Number.isFinite(draft.adults) || draft.adults < 1) return setError("Phải có ít nhất 1 người lớn.");
@@ -274,6 +289,10 @@ export default function EditReservation(props: {
     if (criteriaDirty) return setError("Tiêu chí Search đã đổi nhưng chưa bấm Search/Update — bản nháp chưa gồm thay đổi đó.");
     if (selectedKey !== `${draft.roomTypeId}|${draft.ratePlanId}` || searched.checkIn !== draft.checkIn || searched.checkOut !== draft.checkOut || searched.adults !== draft.adults || searched.children !== draft.children)
       return setError("Lựa chọn trong kết quả Search chưa vào bản nháp — bấm Update trước khi Save Updates.");
+    const channelTypeErr = channelRoomTypeChangeError(booking, draft.roomTypeId); // CASE35FIX5-20261215
+    if (!channelTypeErr.ok) return setError(channelTypeErr.error ?? "Đơn kênh không đổi loại phòng trong PMS được.");
+    if (booking.status === "in_house" && draft.ratePlanId !== booking.ratePlanId)
+      return setError("Gói giá đã khoá sau khi nhận phòng — không đổi gói/giá ở đây. Giảm giá dùng Điều chỉnh (Adjustment), phát sinh dùng Thêm sản phẩm/dịch vụ (Add Products) và Thu tiền (Add Payment) trong Folio.");
     if (priceMode === "override" && !overrideAllowed) return setError("Override giữ giá cũ chỉ admin làm được; đơn kênh không sửa giá tay.");
     if (taxMode === "recalculate" && !newTaxSnapshot) return setError("Chưa tải được bảng thuế hiện tại — giữ cấu hình thuế hiện tại hoặc tải lại trang.");
     const invWarn = issuedInvoiceEditWarning(props.issuedInvoices ?? []);
@@ -293,6 +312,7 @@ export default function EditReservation(props: {
   }
 
   async function selectAccommodation(next: Reservation) {
+    if (minus.minusAttempt) { setError(NEGATIVE_MONEY_ERROR); return; }
     if (next.id === booking.id || !props.onSelectAccommodation) return;
     if (draftChanged && !(await props.askConfirm("Bản nháp sửa kỳ ở chưa lưu sẽ bị bỏ khi chuyển sang phòng/đoạn khác. Vẫn chuyển?", "Chuyển phòng/đoạn"))) return;
     props.onSelectAccommodation(next);
@@ -314,9 +334,17 @@ export default function EditReservation(props: {
       {issuedInvoiceEditWarning(props.issuedInvoices ?? []) && (
         <p className="mb-4 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">⚠ {issuedInvoiceEditWarning(props.issuedInvoices ?? [])}</p>
       )}
-      {booking.channexBookingId && (
+      {booking.status === "in_house" && (
         <p className="mb-4 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">
-          Đơn kênh {getChannelName(booking.channelCode)}: đổi ngày giữ nguyên số đêm sửa trong PMS được và giữ nguyên tổng tiền kênh; đổi số đêm phải request trên kênh rồi kéo đơn về. Không Override giá kênh. [CASE2FIX-20261213]
+          Gói giá đã khoá sau khi nhận phòng — Edit Reservation không đổi gói/giá cho đơn đang ở. Giảm giá: Folio → Điều chỉnh (Adjustment). Phát sinh: Folio → Thêm sản phẩm/dịch vụ (Add Products) rồi Thu tiền (Add Payment). Đơn trực tiếp đổi loại phòng các đêm còn lại: dùng Tách kỳ, đoạn sau theo gói Base của loại mới hoặc Override giữ giá cũ. Đơn kênh đổi loại phòng phải sửa trên OTA rồi kéo revision về.
+        </p>
+      )}
+      {booking.status !== "in_house" && (
+        <p className="mb-4 rounded-lg bg-primary-soft px-3 py-2 text-xs text-muted">Khách chưa nhận phòng: đơn trực tiếp có thể đổi gói Base áp dụng cho kỳ ở/đoạn sau; gói chỉ khoá sau khi nhận phòng. Đơn kênh không đổi loại phòng trong PMS.</p>
+      )}
+      {isTrueChannelBooking(booking) && (
+        <p className="mb-4 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">
+          Đơn kênh {getChannelName(booking.channelCode)}: không đổi loại phòng trong PMS. Hãy sửa loại phòng trên extranet {getChannelName(booking.channelCode)} hoặc để khách sửa trên cổng khách của kênh, rồi kéo revision về PMS; giá lấy theo revision của kênh. Trong PMS chỉ gán/đổi phòng vật lý cùng loại phòng. Đổi số đêm cũng phải sửa trên kênh rồi kéo revision về.
         </p>
       )}
 
@@ -356,22 +384,23 @@ export default function EditReservation(props: {
               </label>
               <label className="block">
                 <span className="mb-1 block text-xs font-medium text-muted">Người lớn</span>
-                <input type="number" min={1} className={inputCls} value={criteria.adults} onChange={(e) => setCriteria((c) => ({ ...c, adults: Number(e.target.value) }))} />
+                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="number" min={1} className={inputCls} value={criteria.adults} onChange={(e) => setCriteria((c) => ({ ...c, adults: Number(e.target.value) }))} />
               </label>
               <label className="block">
                 <span className="mb-1 block text-xs font-medium text-muted">Trẻ em</span>
-                <input type="number" min={0} className={inputCls} value={criteria.children} onChange={(e) => setCriteria((c) => ({ ...c, children: Number(e.target.value) }))} />
+                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="number" min={0} className={inputCls} value={criteria.children} onChange={(e) => setCriteria((c) => ({ ...c, children: Number(e.target.value) }))} />
               </label>
-              <button type="button" onClick={() => void runSearch()} disabled={searching} className="cb-btn-primary self-end px-5 py-2.5 text-sm disabled:opacity-60">{searching ? "Đang kiểm tra…" : "Search"}</button>
+              <button type="button" onClick={() => void runSearch()} disabled={searching || minus.minusAttempt} className="cb-btn-primary self-end px-5 py-2.5 text-sm disabled:opacity-60">{searching ? "Đang kiểm tra…" : "Search"}</button>
             </div>
             {criteriaDirty && <p className="mt-2 text-xs text-warning">Tiêu chí đã đổi — bấm Search để cập nhật kết quả.</p>}
             {(!Number.isFinite(criteria.adults) || criteria.adults < 1) && <p className="mt-2 text-xs font-medium text-danger">Phải có ít nhất 1 người lớn.</p>}
+            {minus.minusAttempt && <p className="mt-2 text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</p>}
           </section>
 
           <section className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-semibold text-ink">Kết quả · {fmtDate(searched.checkIn)} → {fmtDate(searched.checkOut)} · {nightsBetween(searched.checkIn, searched.checkOut)} đêm</div>
-              <button type="button" onClick={updateDraft} disabled={criteriaDirty || !selectedResult?.ok} className="cb-btn-primary px-4 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-50">Update</button>
+              <button type="button" onClick={updateDraft} disabled={minus.minusAttempt || criteriaDirty || !selectedResult?.ok} className="cb-btn-primary px-4 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-50">Update</button>
             </div>
             {results.length === 0 && <p className="rounded-xl border border-line p-4 text-muted">Kênh này chưa có gói giá nào cho các loại phòng đang bán.</p>}
             {results.map((result) => {
@@ -427,7 +456,7 @@ export default function EditReservation(props: {
                 </label>
                 <label className={`flex items-start gap-2 rounded-lg bg-surface p-3 transition ${overrideAllowed ? "cursor-pointer hover:border-primary" : "cursor-not-allowed opacity-60"}`}>
                   <input type="radio" name="edit-price-mode" checked={priceMode === "override"} disabled={!overrideAllowed} onChange={() => setPriceMode("override")} className="mt-1" />
-                  <span><b>Override · giữ giá cũ</b><span className="block text-xs text-muted">{booking.channexBookingId ? "Đơn kênh không Override giá." : overrideAllowed ? `Giữ tổng cũ ${props.formatMoney(booking.totalAmount)}.` : "Chỉ admin mới Override được."}</span></span>
+                  <span><b>Override · giữ giá cũ</b><span className="block text-xs text-muted">{isTrueChannelBooking(booking) ? "Đơn kênh không Override giá." : overrideAllowed ? `Giữ tổng cũ ${props.formatMoney(booking.totalAmount)}.` : "Chỉ admin mới Override được."}</span></span>
                 </label>
               </fieldset>
             )}
@@ -450,7 +479,7 @@ export default function EditReservation(props: {
           )}
           {error && <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">{error}</p>}
           <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={() => void save()} disabled={saving || criteriaDirty} className="cb-btn-primary flex-1 px-5 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50">{saving ? "Đang lưu..." : "Save Updates"}</button>
+            <button type="button" onClick={() => void save()} disabled={saving || criteriaDirty || minus.minusAttempt} className="cb-btn-primary flex-1 px-5 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50">{saving ? "Đang lưu..." : "Save Updates"}</button>
             <button type="button" onClick={props.onCancel} disabled={saving} className="cb-btn-ghost px-5 py-2.5 text-sm disabled:opacity-50">Huỷ</button>
           </div>
           <p className="text-xs text-muted">Update chỉ đưa lựa chọn vào bản nháp. Save Updates mới ghi xuống dữ liệu; Huỷ bỏ toàn bộ bản nháp.</p>

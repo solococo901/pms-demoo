@@ -1,4 +1,8 @@
-// CALENDARCB3-20261216 — thanh binh hanh Cloudbeds; ten khach uu tien, doan tach ky co nhan x/y.
+// QUICKEDIT4-20261217 — bo file cuoi Quick Edit Cloudbeds; vien den tach ky giu nguyen.
+// SPLITEDGE3-20261217 — bo bieu tuong tach ky; chi vien den o cho chuyen doan.
+// SPLITEDGE2-20261217 — vien den: doan truoc o canh phai, doan sau o canh trai, doan giua ca hai canh.
+// SPLITSHOW2-20261217 — chi Show Split moi sang cac doan; re chuot khong sang nua.
+// CALENDARCB4-20261216 — thanh don cao 30px; ten khach uu tien, doan tach ky co nhan x/y.
 // CASE29FIX6-20261214 — don da tra trung nhau gom 1 thanh mo +N, khong che don dang hoat dong.
 // SPLITFIX1 — components/ReservationBar.tsx (thanh don tren Lich phong)
 // Tra su kien keo de lich biet cot cam thanh; hover/an ro theo quy tac chung.
@@ -49,9 +53,9 @@ type Props = {
   dimmed?: boolean;
   /** true = don thuoc nhom nhieu phong (hien dau + truoc ten khach, kieu Cloudbeds) */
   isGroup?: boolean;
-  /** true = doan cua ky tach (hien co nho truoc ten, kieu Cloudbeds) */
+  /** true = doan cua ky tach (chi vien den o cho chuyen doan, khong bieu tuong) */
   isSplit?: boolean;
-  /** CALENDARCB1: nhan doan tach ky, vd "1/2" / "2/3" */
+  /** SPLITICON1: nhan doan "1/2" chi con dung trong tooltip, khong hien tren thanh */
   splitLabel?: string;
   /** CALENDARCB1: mo ta nguon goc + doan truoc/sau cho tooltip */
   splitDetail?: string;
@@ -59,8 +63,11 @@ type Props = {
   startsBeforeWindow?: boolean;
   endsAfterWindow?: boolean;
   splitHighlighted?: boolean;
+  /** SPLITEDGE2: co doan truoc -> vien den canh trai (dau doan nay) */
+  splitEdgeStart?: boolean;
+  /** SPLITEDGE2: co doan sau -> vien den canh phai (cuoi doan nay) */
+  splitEdgeEnd?: boolean;
   splitMuted?: boolean;
-  onSplitHover?: (hovering: boolean) => void;
   balanceOverride?: number; // CASE6FIX-20261213
   earlyCheckoutLabel?: string;
   lane?: number;
@@ -70,7 +77,7 @@ type Props = {
   onClick: (e: { clientX: number; clientY: number }) => void;
 };
 
-export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, isSplit, splitLabel, splitDetail, roomNumber, startsBeforeWindow, endsAfterWindow, splitHighlighted, splitMuted, onSplitHover, balanceOverride, earlyCheckoutLabel, lane = 0, collapsedCheckedOutCount = 0, onDragStart, onDragEnd, onClick }: Props) {
+export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, isSplit, splitLabel, splitDetail, roomNumber, startsBeforeWindow, endsAfterWindow, splitHighlighted, splitEdgeStart, splitEdgeEnd, splitMuted, balanceOverride, earlyCheckoutLabel, lane = 0, collapsedCheckedOutCount = 0, onDragStart, onDragEnd, onClick }: Props) {
   const balance = balanceOverride ?? (reservation.totalAmount + (reservation.extrasTotal ?? 0) - reservation.paidAmount - (reservation.transferredAmount ?? 0));
   const showRight = balance > 0 || !!hasNotes || locked;
   const shortBar = span < 1.5;
@@ -81,7 +88,7 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
     `${showPlus ? "+ " : ""}${reservation.guestName} · ${reservation.id}`,
     `${fmtDate(reservation.checkIn)} → ${fmtDate(reservation.checkOut)}${roomNumber ? ` · Phòng ${roomNumber}` : reservation.roomNumbers.length ? ` · Phòng ${reservation.roomNumbers.join(", ")}` : " · Chưa gán phòng"}`,
     `${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${balance.toLocaleString("vi-VN")}₫` : ""}`,
-    splitDetail,
+    splitDetail ?? (isSplit && splitLabel ? `Tách kỳ đoạn ${splitLabel}` : undefined),
     collapsedCheckedOutCount > 0 ? `+${collapsedCheckedOutCount} đã trả (bấm để chọn đơn)` : undefined,
     earlyCheckoutLabel,
     locked ? "Phòng đã khoá" : undefined,
@@ -101,13 +108,11 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
 
   return (
     <div
+      data-reservation-id={reservation.id}
+      data-split-stay-id={reservation.splitStayId ?? undefined}
       draggable={draggable}
       onDragStart={draggable ? onDragStart : undefined}
       onDragEnd={draggable ? onDragEnd : undefined}
-      onMouseEnter={() => onSplitHover?.(true)}
-      onMouseLeave={() => onSplitHover?.(false)}
-      onFocus={() => onSplitHover?.(true)}
-      onBlur={() => onSplitHover?.(false)}
       onClick={onClick}
       onKeyDown={(e) => {
         if (e.key !== "Enter" && e.key !== " ") return;
@@ -121,7 +126,7 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
       title={tooltip}
       className={`absolute flex items-center overflow-hidden whitespace-nowrap leading-tight outline-none transition duration-150 hover:brightness-95 focus-visible:brightness-95 active:scale-[0.99] active:brightness-90 ${splitHighlighted ? "z-30" : "z-10"} ${draggable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${shortBar ? "pl-[11px] pr-[6px] text-[10.5px]" : "pl-3 pr-1.5 text-[11px]"} ${STATUS_STYLES[reservation.status]}`}
       style={{
-        top: 3 + lane * 34, height: 27,
+        top: 3.5 + lane * 37, height: 30,
         left: startHalf ? `calc(50% + ${1 - slantExt}px)` : "2px",
         width: `calc(${span * 100}% ${widthAdjust >= 0 ? "+" : "-"} ${Math.abs(widthAdjust)}px)`,
         clipPath,
@@ -130,24 +135,13 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
         ...(splitHighlighted ? { filter: "brightness(1.08) drop-shadow(0 0 3px rgba(16,28,66,.75))" } : {}),
       }}
     >
-      {isSplit && splitLabel && shortBar && (
-        <span title={splitDetail} className="absolute left-[12px] top-[1px] rounded-full bg-black/25 px-1 py-[2px] text-[8px] font-bold leading-none text-white">
-          {splitLabel}
-        </span>
+      {isSplit && splitEdgeStart && !startsBeforeWindow && (
+        <span aria-hidden="true" className="pointer-events-none absolute bottom-0 left-0 top-0 z-10 bg-black" style={{ width: slant + 3, clipPath: `polygon(${slant}px 0, ${slant + 3}px 0, 3px 100%, 0 100%)` }} />
       )}
-      <div className={`flex min-w-0 flex-1 items-center gap-1 font-semibold ${shortBar && isSplit ? "pt-[7px]" : ""}`}>
-        {isSplit && splitLabel && !shortBar && (
-          <span
-            title={splitDetail}
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-black/25 px-1.5 py-1 text-[9px] font-bold leading-none text-white"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" className="h-2.5 w-2.5 shrink-0" aria-hidden="true">
-                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
-            </svg>
-            {splitLabel}
-          </span>
-        )}
+      {isSplit && splitEdgeEnd && !endsAfterWindow && (
+        <span aria-hidden="true" className="pointer-events-none absolute bottom-0 right-0 top-0 z-10 bg-black" style={{ width: slant + 6, clipPath: "polygon(100% 0, calc(100% - 3px) 0, 3px 100%, 6px 100%)" }} />
+      )}
+      <div className="relative z-0 flex min-w-0 flex-1 items-center gap-1.5 font-semibold">
         {/* Ten khach la noi dung chinh: cham bao nam o goc tren, khong
             chiem chieu ngang; nhan phu chi hien khi thanh du dai. */}
         <span className="min-w-0 flex-1 truncate">{showPlus ? "+" : ""}{reservation.guestName}{!shortBar && collapsedCheckedOutCount > 0 ? ` · +${collapsedCheckedOutCount} đã trả` : ""}{!shortBar && earlyCheckoutLabel ? ` · ${earlyCheckoutLabel}` : ""}</span>

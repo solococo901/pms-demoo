@@ -1,3 +1,4 @@
+// FREEZE2-20261217 — Split Cloudbeds co ban: Quick Edit moi cua, Override, tra toan ky khong huy doan sau.
 // FOLIOFIX4-20261216 — dieu chinh giam VAT dung phan, hoa don co thue cong them tren phong.
 // REG40FIX-20261216 — tra phong toan ky tu doan dang o, ton am giai thich duoc.
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
@@ -252,9 +253,9 @@ export function validateSplitDateChange(
   if (!nb.known)
     return fail("Đoạn này thuộc kỳ tách nhưng chưa tải được các đoạn còn lại — tải lại trang rồi sửa ngày, tránh làm đứt nối ngày giữa các đoạn.");
   if (nb.prev && newCheckIn !== booking.checkIn && newCheckIn !== nb.prev.checkOut)
-    return fail(`Ngày đến của đoạn này là ngày chuyển phòng chung với đoạn trước (${fmtDateShort(booking.checkIn)}) — không đổi riêng được. Muốn đổi ngày chuyển thì Gộp lại rồi tách lại, hoặc huỷ cả kỳ.`);
+    return fail(`Ngày đến của đoạn này là ngày chuyển phòng chung với đoạn trước (${fmtDateShort(booking.checkIn)}) — không đổi riêng được. Muốn đổi ngày chuyển thì mở Quick Edit chuyển đêm giữa các đoạn, hoặc huỷ cả kỳ.`);
   if (nb.next && newCheckOut !== booking.checkOut && newCheckOut !== nb.next.checkIn)
-    return fail(`Ngày đi của đoạn này là ngày chuyển phòng chung với đoạn sau (${fmtDateShort(booking.checkOut)}) — không đổi riêng được, gia hạn cũng chỉ cho đoạn cuối. Muốn đổi ngày chuyển thì Gộp lại rồi tách lại.`);
+    return fail(`Ngày đi của đoạn này là ngày chuyển phòng chung với đoạn sau (${fmtDateShort(booking.checkOut)}) — không đổi riêng được, gia hạn cũng chỉ cho đoạn cuối. Muốn đổi ngày chuyển thì mở Quick Edit chuyển đêm giữa các đoạn.`);
   return pass();
 }
 
@@ -875,7 +876,7 @@ export function validateExtend(
   if (booking.splitStayId && !nb.known)
     return fail("Đoạn này thuộc kỳ tách nhưng chưa tải được các đoạn còn lại — tải lại trang rồi gia hạn.");
   if (nb.next)
-    return fail("Đoạn này còn đoạn ở tiếp theo (tách kỳ) — chỉ gia hạn được đoạn cuối. Muốn khách ở thêm ở loại phòng này thì Gộp lại rồi tách lại, hoặc gia hạn đoạn cuối.");
+    return fail("Đoạn này còn đoạn ở tiếp theo (tách kỳ) — chỉ gia hạn được đoạn cuối. Muốn khách ở thêm ở loại phòng này thì mở Quick Edit chuyển đêm giữa các đoạn, hoặc gia hạn đoạn cuối.");
   if (nightsBetween(booking.checkOut, newCheckOut) <= 0)
     return fail("Ngày đi mới phải sau ngày đi hiện tại.");
   // CASE20FIX-20261213: goi gia phai dung loai phong cua don.
@@ -1496,7 +1497,7 @@ export type FreshCheckoutGuard = RuleResult & { deskDue: number; channelDue: num
 export async function validateFreshCheckout(
   hotelId: string,
   reservationId: string,
-  opts?: { shorten?: { actualCheckOut: string; newTotal: number; trimmedNightlyRates: Record<string, number> }; walkOut?: boolean; wholeStayDeparture?: { actualCheckOut: string; newTotal: number; trimmedNightlyRates: Record<string, number>; includeRetainedFrom?: string } },
+  opts?: { shorten?: { actualCheckOut: string; newTotal: number; trimmedNightlyRates: Record<string, number> }; walkOut?: boolean; wholeStayDeparture?: { actualCheckOut: string; newTotal: number; trimmedNightlyRates: Record<string, number>; includeRetainedFrom?: string; segmentTotals?: Record<string, { newTotal: number; checkOut: string; nightlyRates: Record<string, number> }> } },
 ): Promise<FreshCheckoutGuard> {
   const blocked = (error: string, deskDue = 0, channelDue = 0): FreshCheckoutGuard =>
     ({ ok: false, error, warnings: [], deskDue, channelDue, balance: deskDue + channelDue });
@@ -1562,16 +1563,16 @@ export async function validateFreshCheckout(
   let channelDue = 0;
   for (const r of rows) {
     const own = items.filter((f) => f.reservationId === r.id);
-    const shorten = r.id === reservationId ? (opts?.wholeStayDeparture ?? opts?.shorten) : undefined;
+    const shorten = opts?.wholeStayDeparture?.segmentTotals?.[r.id] ?? (r.id === reservationId ? (opts?.wholeStayDeparture ?? opts?.shorten) : undefined); // FREEZE2
     const booking: Reservation = {
       id: r.id, guestName: r.guest_name, guestPhone: r.guest_phone ?? "",
       channelCode: r.channel_code, channexBookingId: r.channex_booking_id ?? undefined,
       paymentCollector: r.payment_collector, roomNumbers: [], roomTypeId: r.room_type_id,
       ratePlanId: r.rate_plan_id ?? "", checkIn: String(r.check_in).slice(0, 10),
-      checkOut: shorten?.actualCheckOut ?? String(r.check_out).slice(0, 10),
+      checkOut: (shorten && "actualCheckOut" in shorten ? shorten.actualCheckOut : shorten?.checkOut) ?? String(r.check_out).slice(0, 10),
       guests: (r.adults ?? 0) + (r.children ?? 0), adults: r.adults, children: r.children,
       totalAmount: shorten?.newTotal ?? Number(r.total_amount ?? 0),
-      nightlyRates: shorten?.trimmedNightlyRates ?? r.nightly_rates ?? undefined,
+      nightlyRates: (shorten && "trimmedNightlyRates" in shorten ? shorten.trimmedNightlyRates : shorten?.nightlyRates) ?? r.nightly_rates ?? undefined,
       paidAmount: Number(r.paid_amount ?? 0), status: r.status,
       createdAt: String(r.booked_at ?? "").slice(0, 10), taxSnapshot: r.tax_snapshot ?? undefined,
       splitStayId: r.split_stay_id ?? undefined, splitIndex: r.split_index ?? undefined,

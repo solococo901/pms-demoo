@@ -40,6 +40,7 @@
 // ============================================================
 
 import { useEffect, useMemo, useState } from "react";
+import { NEGATIVE_MONEY_ERROR, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import Link from "next/link";
 import { DEFAULT_PAYMENT_METHODS, DEFAULT_TAXES, extraFeesPerNight, resolvePlanPrice, splitGuestName, type BaseRatePeriod, type InventoryBlock, type PaymentMethod, type RatePlan, type Reservation, type Room, type RoomBlock, type RoomHold, type RoomType, type SourceTaxAssignment, type TaxFee } from "@/lib/mock-data";
 import { formatMoney } from "@/lib/money";
@@ -75,6 +76,7 @@ export default function BookingPage() {
   // Khach san dang chon theo tab (giong moi trang khac); chua
   // chon thi chuoi rong — trang se chan lai bang thong bao.
   const HOTEL_ID = currentHotelId();
+  const minus = useMinusAttempt(); // NOMINUS2-20261217
   const [step, setStep] = useState(1);
   const [todayStr, setTodayStr] = useState("");
   const [checkIn, setCheckIn] = useState("");
@@ -366,6 +368,7 @@ export default function BookingPage() {
   const grandTotal = total + feesTotal;
 
   async function confirm() {
+    if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR); // NOMINUS2-20261217
     // CASE5FIX-20261213: 0 khach (0 nguoi lon) khong dat duoc,
     // khong am tham chuan hoa thanh 1.
     if (!Number.isFinite(guests) || guests < 1) return setError("Phải có ít nhất 1 người lớn.");
@@ -627,7 +630,8 @@ export default function BookingPage() {
           <div className="cb-card flex flex-wrap gap-3 p-4">
             <label className="text-sm text-[var(--cb-text)]">Ngày đến<input type="date" value={checkIn} onChange={(e) => setCheckIn(e.target.value)} className={`${inputCls} mt-1 block`} /></label>
             <label className="text-sm text-[var(--cb-text)]">Ngày đi<input type="date" value={checkOut} onChange={(e) => setCheckOut(e.target.value)} className={`${inputCls} mt-1 block`} /></label>
-            <label className="text-sm text-[var(--cb-text)]">Số khách<input type="number" min={1} value={guests} onChange={(e) => setGuests(Number(e.target.value))} className={`${inputCls} mt-1 block w-24`} /></label>
+            <label className="text-sm text-[var(--cb-text)]">Số khách<input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="number" min={1} value={guests} onChange={(e) => setGuests(Number(e.target.value))} className={`${inputCls} mt-1 block w-24`} /></label>
+            {minus.minusAttempt && <span className="self-end pb-2 text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
             <div className="ml-auto self-end text-sm text-[var(--cb-muted)]">{nights > 0 ? `${nights} đêm · ${fmtDate(checkIn)} → ${fmtDate(checkOut)}` : "Ngày đi phải sau ngày đến"}</div>
           </div>
 
@@ -656,7 +660,7 @@ export default function BookingPage() {
                     const tooManyGuests = guests > type.maxOccupancy;
                     const noGuest = !Number.isFinite(guests) || guests < 1; // CASE5FIX-20261213
                     const blockErr = arrivalError(restrictionsDb, p.id, checkIn) ?? departureError(restrictionsDb, p.id, checkOut);
-                    const disabled = left <= 0 || nights === 0 || unpriced.length > 0 || tooManyGuests || noGuest || !!blockErr; // CASE5FIX-20261213
+                    const disabled = left <= 0 || nights === 0 || unpriced.length > 0 || tooManyGuests || noGuest || !!blockErr || minus.minusAttempt; // CASE5FIX-20261213 + NOMINUS2
                     return (
                       <div key={p.id} className="flex items-center justify-between rounded-lg border border-[var(--cb-bg)] px-4 py-3">
                         <div>
@@ -732,7 +736,7 @@ export default function BookingPage() {
             {error && <p className="mt-3 text-sm text-[#e5484d]">{error}</p>}
             <div className="mt-5 flex gap-2">
               <button onClick={() => setStep(2)} className="cb-btn-ghost px-4 py-2.5 text-sm">← Quay lại</button>
-              <button onClick={confirm} disabled={saving} className="cb-btn-primary flex-1 py-2.5 text-sm disabled:opacity-50">{saving ? "Đang lưu đơn..." : "Xác nhận đặt phòng"}</button>
+              <button onClick={confirm} disabled={saving || minus.minusAttempt} className="cb-btn-primary flex-1 py-2.5 text-sm disabled:opacity-50">{saving ? "Đang lưu đơn..." : "Xác nhận đặt phòng"}</button>
             </div>
           </div>
 

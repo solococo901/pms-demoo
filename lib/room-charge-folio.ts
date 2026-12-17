@@ -1,7 +1,8 @@
+// FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // CASE37FIX-20261215 — tien phong tung dem theo folio (Cloudbeds Move Transactions).
 // Dong cho ghi chua co folio_items thi nam Folio 1; chuyen lan dau tao dong
 // kind=room posted_at=null de luu folio + pending_moves, kiem dem ghi de len.
-import type { FolioItem } from "@/lib/mock-data";
+import type { Folio, FolioItem } from "@/lib/mock-data";
 
 export type RoomNightCharge = { date: string; price: number | null };
 
@@ -45,4 +46,17 @@ export function roomChargeTotalForFolio(
   return nights
     .filter((n) => roomChargeFolioId(items, n.date, defaultFolioId) === folioId)
     .reduce((a, n) => a + (n.price ?? 0), 0);
+}
+
+// FREEZE1-20261217: Folio goc = ten "Folio 1" truoc, roi created_at som
+// nhat, roi id — mot dinh nghia duy nhat cho moi man hinh.
+export type FolioLike = Pick<Folio, "id" | "name"> & { createdAt?: string };
+export function sortFolios<T extends FolioLike>(folios: T[]): T[] {
+  return [...folios].sort((a, b) =>
+    (a.name === "Folio 1" ? 0 : 1) - (b.name === "Folio 1" ? 0 : 1)
+    || String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? ""))
+    || a.id.localeCompare(b.id));
+}
+export function firstFolioOf<T extends FolioLike>(folios: T[]): T | undefined {
+  return sortFolios(folios)[0];
 }

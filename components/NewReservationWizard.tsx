@@ -1,4 +1,5 @@
 "use client";
+// NOMINUS2-20261217 — thu go dau tru: o do, khoa luu toi khi xoa trong o.
 // EMAIL1-20261216 — tao don truc tiep xong gui xac nhan email, loi khong lam hong don.
 // CASE38FIX3-20261215 — helper theo han muc ben tra; sentinel chi trong comment.
 // CASE38FIX2-20261215 — nhan thu tien dung ben thu (OTA: kenh thu ho).
@@ -10,6 +11,7 @@
 // Doi sang token toi gian 2026-11-21; moi buoc kiem tra qua lib/booking-rules.ts truoc khi luu.
 
 import { useEffect, useMemo, useState } from "react";
+import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, parseUnsignedMoney, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { writeAuditLog } from "@/lib/audit-log";
@@ -95,7 +97,7 @@ type CartItem = {
   nightlyRates?: Record<string, number>;
 };
 
-type AddOn = { id: string; name: string; basis: "night" | "stay"; qty: number; unitPrice: number };
+type AddOn = { id: string; name: string; basis: "night" | "stay"; qty: number; unitPrice: number; qtyText?: string; unitPriceText?: string }; // FREEZE3FIX: khong cho nhap dau tru
 
 const ADDON_NAMES = ["Ăn sáng", "Giường phụ", "Đưa đón sân bay", "Trả phòng muộn"];
 // Don gia mac dinh cho tung dich vu them — chi ghi gia nao da biet
@@ -145,6 +147,7 @@ export default function NewReservationWizard({
   restrictions,
 }: WizardProps) {
   const { showToast } = useToast();
+  const minus = useMinusAttempt(); // NOMINUS2-20261217
   const [step, setStep] = useState(1);
 // Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
   const [confirmReq, setConfirmReq] = useState<{ message: string; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
@@ -423,6 +426,7 @@ export default function NewReservationWizard({
   const balanceDue = grandTotal; // chua thu tien — thu o buoc Payment (sau) hoac tai quay
 
   function goTo(n: number) {
+    if (minus.minusAttempt && n !== step) return setError(NEGATIVE_MONEY_ERROR); // NOMINUS2: o chua xoa trong thi khong roi buoc (o bi go khoi man hinh se ket co)
     if (n <= maxStep && n <= 4) {
       setStep(n);
       setError("");
@@ -430,6 +434,7 @@ export default function NewReservationWizard({
   }
 
   function runSearch() {
+    if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     if (!checkIn || !checkOut) return setError("Chọn ngày đến / ngày đi.");
     if (nightsBetween(checkIn, checkOut) <= 0) return setError("Ngày đi phải sau ngày đến.");
     if (todayStr && checkIn < todayStr) return setError("Ngày đến đã qua — không đặt được đơn vào ngày quá khứ.");
@@ -450,6 +455,7 @@ export default function NewReservationWizard({
   }
 
   function addToCart(offer: (typeof offers)[number]) {
+    if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     const plan = offer.plan;
     if (!plan || !offer.bd || offer.bd.unpriced.length > 0) return;
     const g = offer.guests;
@@ -479,6 +485,7 @@ export default function NewReservationWizard({
   // Mo bang sua gia tung dem cho 1 loai phong (dien san gia theo goi).
   function openRateEditor(o: (typeof offers)[number]) {
     if (!o.bd) return;
+    minus.reset(); // NOMINUS2: ban nhap gia cu bi bo, nap lai gia goc/gia da luu
     const current = rateEdits[o.type.id];
     const draft: Record<string, string> = {};
     o.bd.perNight.forEach((n) => { draft[n.date] = String(current?.[n.date] ?? n.price ?? ""); });
@@ -488,6 +495,7 @@ export default function NewReservationWizard({
   // Kiem tra roi luu gia sua: moi dem phai co gia la so >= 0.
   function applyRateEdit(o: (typeof offers)[number]) {
     if (!o.bd) return;
+    if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     const rates: Record<string, number> = {};
     for (const n of o.bd.perNight) {
       const raw = editDraft[n.date];
@@ -515,6 +523,7 @@ export default function NewReservationWizard({
   }
 
   function goStep2() {
+    if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     if (cart.length === 0) return setError("Chưa thêm phòng nào — bấm ADD ở danh sách bên phải.");
     setError("");
     setStep(2);
@@ -547,6 +556,7 @@ export default function NewReservationWizard({
   }
 
   async function goStep3() {
+    if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     if (cart.length === 0) return setError("Chưa thêm phòng nào — bấm ADD ở bước 1.");
     for (const item of cart) {
       const t = roomTypes.find((x) => x.id === item.roomTypeId);
@@ -579,6 +589,7 @@ export default function NewReservationWizard({
   }
 
   async function createBooking() {
+    if (minus.minusAttempt || addOns.some((a) => isNegativeMoneyText(a.qtyText ?? a.qty) || isNegativeMoneyText(a.unitPriceText ?? a.unitPrice))) return setError(NEGATIVE_MONEY_ERROR);
     const pErr = phoneError(guestPhone, true); if (pErr) return setError(pErr);
     const dErr = dobError(guestDob, localToday()); if (dErr) return setError(dErr);
     if (cart.length === 0) return setError("Chưa thêm phòng nào — bấm ADD ở bước 1.");
@@ -732,6 +743,7 @@ export default function NewReservationWizard({
   }
 
   function resetWizard() {
+    minus.reset(); // NOMINUS2
     setStep(1);
     setMaxStep(1);
     setSearched(false);
@@ -955,7 +967,7 @@ export default function NewReservationWizard({
           </label>
           <label className="text-sm text-ink">
             Người lớn
-            <input
+            <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
               type="number" min={1} value={adults}
               onChange={(e) => {
                 setAdults(Number(e.target.value));
@@ -966,7 +978,7 @@ export default function NewReservationWizard({
           </label>
           <label className="text-sm text-ink">
             Trẻ em
-            <input
+            <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
               type="number" min={0} value={children}
               onChange={(e) => {
                 setChildren(Number(e.target.value));
@@ -975,9 +987,10 @@ export default function NewReservationWizard({
               className={`${inputCls} mt-1 block w-20`}
             />
           </label>
-          <button onClick={runSearch} className="inline-flex items-center gap-2 rounded-lg bg-success px-6 py-2.5 text-sm font-bold text-white hover:brightness-95">
+          <button onClick={runSearch} disabled={minus.minusAttempt} className="inline-flex items-center gap-2 rounded-lg bg-success px-6 py-2.5 text-sm font-bold text-white hover:brightness-95 disabled:opacity-50">
             <IconSearch className="h-4 w-4" /> SEARCH
           </button>
+          {minus.minusAttempt && <span className="pb-2 text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
           <span className="pb-2 text-xs text-muted">
             Kênh quyết định giá, nguồn đặt phòng và bên thu tiền: OTA do kênh thu hộ tiền phòng (quầy chỉ thu dịch vụ phát sinh), Lễ tân / Website do khách sạn tự thu.
           </span>
@@ -1003,7 +1016,7 @@ export default function NewReservationWizard({
                   <div key={item.key} className="rounded-lg border border-line p-3">
                     <div className="flex items-start justify-between gap-2">
                       <b className="text-ink">{t?.name ?? item.roomTypeId}</b>
-                      <button onClick={() => removeFromCart(item.key)} className="text-danger hover:underline" title="Xoá phòng này khỏi đơn">✕</button>
+                      <button onClick={() => removeFromCart(item.key)} disabled={minus.minusAttempt} className="text-danger hover:underline disabled:opacity-50" title="Xoá phòng này khỏi đơn">✕</button>
                     </div>
                     <div className="mt-1 text-muted">
                       {fmtDate(checkIn)} → {fmtDate(checkOut)} · {nights} đêm · {item.adults + item.children} khách
@@ -1154,7 +1167,7 @@ export default function NewReservationWizard({
                             Sửa giá
                           </button>
                           <button
-                            disabled={disabled}
+                            disabled={disabled || minus.minusAttempt}
                             onClick={() => addToCart(o)}
                             className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-40"
                           >
@@ -1169,21 +1182,23 @@ export default function NewReservationWizard({
                               {o.bd.perNight.map((n) => (
                                 <label key={n.date} className="w-28 shrink-0 space-y-1 text-xs text-muted">
                                   <span className="block text-center">Đêm {fmtDate(n.date)}</span>
-                                  <input
-                                    type="number"
-                                    min={0}
+                                  <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
+                                    type="text"
+                                    inputMode="numeric"
                                     value={editDraft[n.date] ?? ""}
-                                    onChange={(e) => setEditDraft((prev) => ({ ...prev, [n.date]: e.target.value }))}
-                                    className={`${inputCls} w-full px-2 py-1.5 text-right`}
+                                    aria-invalid={minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "")}
+                                    onChange={(e) => setEditDraft((prev) => ({ ...prev, [n.date]: unsignedIntegerText(e.target.value) }))}
+                                    className={`${inputCls} w-full px-2 py-1.5 text-right ${minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "") ? "border-danger focus:border-danger" : ""}`}
                                   />
                                 </label>
                               ))}
                             </div>
+                            {(minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))) && <p className="text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</p>}
                             <p className="text-xs text-muted">Giá sửa chỉ áp cho đơn này, không đổi giá của gói.</p>
                             <div className="flex flex-wrap justify-end gap-2">
-                              <button onClick={() => { setRateEdits((prev) => { const next = { ...prev }; delete next[o.type.id]; return next; }); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Về giá gốc</button>
-                              <button onClick={() => setEditingTypeId(null)} className="cb-btn-ghost px-3 py-1.5 text-xs">Huỷ</button>
-                              <button onClick={() => applyRateEdit(o)} className="cb-btn-primary px-3 py-1.5 text-xs">Áp dụng</button>
+                              <button onClick={() => { minus.reset(); setRateEdits((prev) => { const next = { ...prev }; delete next[o.type.id]; return next; }); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Về giá gốc</button>
+                              <button onClick={() => { minus.reset(); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Huỷ</button>
+                              <button onClick={() => applyRateEdit(o)} disabled={minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))} className="cb-btn-primary px-3 py-1.5 text-xs disabled:opacity-50">Áp dụng</button>
                             </div>
                           </div>
                         )}
@@ -1215,11 +1230,11 @@ export default function NewReservationWizard({
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="text-ink">
                         Người lớn
-                        <input type="number" min={1} value={item.adults} onChange={(e) => updateCartItem(item.key, { adults: Number(e.target.value) })} className={`${inputCls} mt-1 block w-full`} />
+                        <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="number" min={1} value={item.adults} onChange={(e) => updateCartItem(item.key, { adults: Number(e.target.value) })} className={`${inputCls} mt-1 block w-full`} />
                       </label>
                       <label className="text-ink">
                         Trẻ em
-                        <input type="number" min={0} value={item.children} onChange={(e) => updateCartItem(item.key, { children: Number(e.target.value) })} className={`${inputCls} mt-1 block w-full`} />
+                        <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="number" min={0} value={item.children} onChange={(e) => updateCartItem(item.key, { children: Number(e.target.value) })} className={`${inputCls} mt-1 block w-full`} />
                       </label>
                       <label className="text-ink">
                         Gói giá (kênh {getChannelName(source)})
@@ -1287,7 +1302,7 @@ export default function NewReservationWizard({
                       </div>
                     )}
                     <div className="flex justify-end">
-                      <button onClick={() => removeFromCart(item.key)} className="text-sm text-danger hover:underline">Xoá phòng này</button>
+                      <button onClick={() => removeFromCart(item.key)} disabled={minus.minusAttempt} className="text-sm text-danger hover:underline disabled:opacity-50">Xoá phòng này</button>
                     </div>
                   </div>
                 );
@@ -1298,9 +1313,10 @@ export default function NewReservationWizard({
                   <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Tầng cao, phòng yên tĩnh..." className={`${inputCls} mt-1 block w-full`} />
                 </label>
               </div>
+              {minus.minusAttempt && <p className="text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</p>}
               <div className="flex gap-2">
                 <button onClick={() => goTo(1)} className="cb-btn-ghost px-4 py-2.5 text-sm">← Quay lại</button>
-                <button onClick={goStep3} disabled={cart.some((i) => !Number.isFinite(i.adults) || i.adults < 1 || !Number.isFinite(i.children) || i.children < 0)} className="cb-btn-primary flex-1 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50">Tiếp tục → Guests</button>
+                <button onClick={goStep3} disabled={minus.minusAttempt || cart.some((i) => !Number.isFinite(i.adults) || i.adults < 1 || !Number.isFinite(i.children) || i.children < 0)} className="cb-btn-primary flex-1 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50">Tiếp tục → Guests</button>
               </div>
             </div>
           )}
@@ -1396,27 +1412,29 @@ export default function NewReservationWizard({
                   </label>
                   <label className="text-ink">
                     Số lượng
-                    <input
-                      type="number" min={1} value={a.qty}
-                      onChange={(e) => setAddOns((prev) => prev.map((x) => (x.id === a.id ? { ...x, qty: Number(e.target.value) } : x)))}
-                      className={`${inputCls} mt-1 block w-20`}
+                    <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
+                      type="text" inputMode="numeric" value={a.qtyText ?? a.qty} aria-invalid={minus.minusAttempt || isNegativeMoneyText(a.qtyText ?? a.qty)}
+                      onChange={(e) => { const t = unsignedIntegerText(e.target.value); setAddOns((prev) => prev.map((x) => (x.id === a.id ? { ...x, qtyText: t, qty: parseUnsignedMoney(t) } : x))); }}
+                      className={`${inputCls} mt-1 block w-20 ${minus.minusAttempt || isNegativeMoneyText(a.qtyText ?? a.qty) ? "border-danger focus:border-danger" : ""}`}
                     />
                   </label>
                   <label className="text-ink">
                     Đơn giá
-                    <input
-                      type="number" min={0} value={a.unitPrice}
-                      onChange={(e) => setAddOns((prev) => prev.map((x) => (x.id === a.id ? { ...x, unitPrice: Number(e.target.value) } : x)))}
-                      className={`${inputCls} mt-1 block w-32`}
+                    <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
+                      type="text" inputMode="numeric" value={a.unitPriceText ?? (a.unitPrice || "")} aria-invalid={minus.minusAttempt || isNegativeMoneyText(a.unitPriceText ?? a.unitPrice)}
+                      onChange={(e) => { const t = unsignedIntegerText(e.target.value); setAddOns((prev) => prev.map((x) => (x.id === a.id ? { ...x, unitPriceText: t, unitPrice: parseUnsignedMoney(t) } : x))); }}
+                      className={`${inputCls} mt-1 block w-32 ${minus.minusAttempt || isNegativeMoneyText(a.unitPriceText ?? a.unitPrice) ? "border-danger focus:border-danger" : ""}`}
                     />
                   </label>
+                  {(minus.minusAttempt || isNegativeMoneyText(a.qtyText ?? a.qty) || isNegativeMoneyText(a.unitPriceText ?? a.unitPrice)) && <span className="pb-2 text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
                   <span className="pb-2 text-right">
                     <span className="block font-semibold text-ink">{money(addonAmount(a))}</span>
                     {addonVat(a) > 0 && <span className="block text-xs text-muted">+ VAT 10%: {money(addonVat(a))}</span>}
                   </span>
                   <button
                     onClick={() => setAddOns((prev) => prev.filter((x) => x.id !== a.id))}
-                    className="pb-2 text-danger"
+                    disabled={minus.minusAttempt}
+                    className="pb-2 text-danger disabled:opacity-50"
                     title="Xoá dịch vụ này"
                   >
                     ✕
@@ -1434,7 +1452,7 @@ export default function NewReservationWizard({
               </div>
               <div className="flex gap-2">
                 <button onClick={() => goTo(3)} className="cb-btn-ghost px-4 py-2.5 text-sm">← Quay lại</button>
-                <button onClick={createBooking} disabled={creating} className="cb-btn-primary flex-1 py-2.5 text-sm disabled:opacity-50">
+                <button onClick={createBooking} disabled={creating || minus.minusAttempt} className="cb-btn-primary flex-1 py-2.5 text-sm disabled:opacity-50">
                   {creating ? "Đang tạo đơn..." : cart.length > 1 ? `Tạo ${cart.length} đơn` : "Tạo đơn"}
                 </button>
               </div>
@@ -1455,7 +1473,7 @@ export default function NewReservationWizard({
         {step === 1 && (
           <button
             onClick={goStep2}
-            disabled={cart.length === 0}
+            disabled={cart.length === 0 || minus.minusAttempt}
             className="cb-btn-primary px-5 py-2.5 text-sm disabled:opacity-40"
             title={cart.length === 0 ? "Thêm ít nhất 1 phòng bằng nút ADD" : "Sang bước Details"}
           >

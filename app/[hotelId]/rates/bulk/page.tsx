@@ -1,4 +1,5 @@
 "use client";
+// NOMINUS2-20261217 — thu nhap dau tru o gia/so dem/so phong thi o do + khoa luu toi khi xoa trong o.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh.
 // BULK12 — app/[hotelId]/rates/bulk/page.tsx (Trang rieng Cap nhat gia hang loat, toi gian kieu ezCloud + chon nhanh khoang ngay)
 // BULK12 (2026-11-25): them tab "Han che" (ngay o toi thieu + dong ban) ben canh tab "Gia"; mo thang tab Han che bang ?tab=restrictions&mode=stop_sell|min_stay.
@@ -37,6 +38,7 @@ import { currentHotelId } from "@/lib/current-hotel";
 import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { DateRangePicker } from "@/components/DatePicker";
 import { IconZap } from "@/components/icons";
+import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -51,11 +53,13 @@ const fmt = (n: number) => n.toLocaleString("vi-VN");
 
 // Nhap gia: "456.23" chi lay phan nguyen 456; dau "." sau 3 chu so van la phan cach nghin (1.050.000).
 const parsePriceInput = (raw: string) => {
+  // NOMINUS2-20261217: dau tru khong nhap duoc (chan o phim/dan), chi lay so.
   const m = raw.match(/^(\d+)[.,](\d{1,2})$/);
-  return m ? m[1] : raw.replace(/[^\d]/g, "");
+  const digits = m ? m[1] : raw.replace(/[^\d]/g, "");
+  return digits;
 };
 // Hien gia dang nhap co dau cham ngan cach hang nghin (1.500.000) de doc duoc ngay so tien dang go.
-const fmtInput = (v: string) => (v === "" ? "" : Number(v).toLocaleString("vi-VN"));
+const fmtInput = (v: string) => (v === "" ? v : Number(v).toLocaleString("vi-VN")); // NOMINUS2-20261217
 const isoLocal = (d: Date) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 // Dich ngay d them n ngay (n am duoc) — dung khi tach block dong ban.
@@ -133,6 +137,9 @@ export default function BulkRatesPage() {
   const [progress, setProgress] = useState(0);
   const { showToast } = useToast();
   const ensuringRef = useRef<Set<string>>(new Set());
+  const priceMinus = useMinusAttempt(); // NOMINUS2-20261217: tab Gia
+  const restrMinus = useMinusAttempt(); // NOMINUS2-20261217: tab Han che (so dem min/max)
+  const availMinus = useMinusAttempt(); // NOMINUS2-20261217: tab Phong trong (so phong dong)
 
   const selectedTypes = typeIds.length === 0 ? roomTypesDb : roomTypesDb.filter((t) => typeIds.includes(t.id));
   const chName = CHANNELS.find((c) => c.code === channel)?.name ?? channel;
@@ -521,8 +528,27 @@ export default function BulkRatesPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTypes, range, values]);
 
+  // NOMINUS2-20261217: o nao am (gia/so dem/so phong) hoac so dem = 0 thi
+  // hien loi + chan ca dot luu, khong luu phan con lai roi bo qua o sai.
+  const bulkInvalidCells = (map: Record<string, string>, min: number) =>
+    Object.entries(map).filter(([, v]) => v.trim() !== "" && (isNegativeMoneyText(v) || Number(v) < min));
+  const bulkError =
+    (bigTab === "price" && priceMinus.minusAttempt) || (bigTab === "restrictions" && restrMinus.minusAttempt) || (bigTab === "availability" && availMinus.minusAttempt)
+      ? NEGATIVE_MONEY_ERROR // NOMINUS2-20261217: khoa nut Cap nhat + chan ca 3 ham luu qua bulkError
+      : bigTab === "price" && bulkInvalidCells(values, 0).length > 0
+      ? `Có ${bulkInvalidCells(values, 0).length} ô giá âm — ${NEGATIVE_MONEY_ERROR}`
+      : bigTab === "restrictions" && restrMode === "min_stay" && bulkInvalidCells(restrValues, 1).length > 0
+        ? `Có ${bulkInvalidCells(restrValues, 1).length} ô số đêm tối thiểu không hợp lệ — phải là số nguyên từ 1 trở lên, không được nhập số âm.`
+        : bigTab === "restrictions" && restrMode === "max_stay" && bulkInvalidCells(maxValues, 1).length > 0
+          ? `Có ${bulkInvalidCells(maxValues, 1).length} ô số đêm tối đa không hợp lệ — phải là số nguyên từ 1 trở lên, không được nhập số âm.`
+          : bigTab === "availability" && bulkInvalidCells(availValues, 0).length > 0
+            ? `Có ${bulkInvalidCells(availValues, 0).length} ô số phòng đóng âm — không được nhập số âm, nhập số phòng từ 0 trở lên.`
+            : "";
+
   // ---------- luu hang loat (co tien trinh + Hoan tac) ----------
   async function saveAll() {
+    if (priceMinus.minusAttempt) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; } // NOMINUS2-20261217
+    if (bulkError) { showToast(bulkError, "error"); return; }
     if (targets.length === 0 || saving) return;
     setSaving(true);
     setProgress(0);
@@ -719,6 +745,7 @@ export default function BulkRatesPage() {
   // Doi tab / doi che do thi xoa gia tri da nhap o tab/che do cu de khong luu nham.
   function switchBigTab(tab: "price" | "restrictions" | "availability") {
     if (tab === bigTab) return;
+    priceMinus.reset(); restrMinus.reset(); availMinus.reset(); // NOMINUS2-20261217: doi tab xoa gia tri da nhap o tab cu
     if (tab === "restrictions") { setValues({}); setAvailValues({}); }
     else if (tab === "availability") { setValues({}); setRestrValues({}); setMaxValues({}); setCtaValues({}); setCtdValues({}); setStopValues({}); }
     else { setRestrValues({}); setMaxValues({}); setCtaValues({}); setCtdValues({}); setStopValues({}); setAvailValues({}); }
@@ -726,6 +753,7 @@ export default function BulkRatesPage() {
   }
   function switchRestrMode(mode: RestrMode) {
     if (mode === restrMode) return;
+    restrMinus.reset(); // NOMINUS2-20261217: doi che do xoa so dem da nhap o che do cu
     if (mode !== "min_stay") setRestrValues({});
     if (mode !== "max_stay") setMaxValues({});
     if (mode !== "cta") setCtaValues({});
@@ -890,6 +918,8 @@ export default function BulkRatesPage() {
 
   // ---------- luu hang loat tab Han che (co Hoan tac) ----------
   async function saveRestrictions() {
+    if (restrMinus.minusAttempt) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; } // NOMINUS2-20261217
+    if (bulkError) { showToast(bulkError, "error"); return; }
     if (saving || restrTargets.length === 0) return;
     setSaving(true);
     setProgress(0);
@@ -1221,6 +1251,8 @@ export default function BulkRatesPage() {
   // Dong N phong / loai phong / thu: tao 1 dong room_blocks cho moi phong moi ngay.
   // Phong co khach hoac da bi chan thi bo qua (validateBlock) va bao lai o thong bao.
   async function saveAvailability() {
+    if (availMinus.minusAttempt) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; } // NOMINUS2-20261217
+    if (bulkError) { showToast(bulkError, "error"); return; }
     if (saving || availTargets.list.length === 0) return;
     setSaving(true);
     setProgress(0);
@@ -1302,12 +1334,13 @@ export default function BulkRatesPage() {
           </Link>
           <h1 className="mt-1 flex items-center gap-1.5 text-xl font-bold text-ink"><IconZap className="h-5 w-5" /> Cập nhật giá hàng loạt</h1>
         </div>
-        <button onClick={() => void (bigTab === "price" ? saveAll() : bigTab === "availability" ? saveAvailability() : saveRestrictions())} disabled={saving || (bigTab === "price" ? targets.length === 0 : bigTab === "availability" ? availTargets.list.length === 0 : restrTargets.length === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
+        <button onClick={() => void (bigTab === "price" ? saveAll() : bigTab === "availability" ? saveAvailability() : saveRestrictions())} disabled={saving || !!bulkError || (bigTab === "price" ? priceMinus.minusAttempt : bigTab === "availability" ? availMinus.minusAttempt : restrMinus.minusAttempt) || (bigTab === "price" ? targets.length === 0 : bigTab === "availability" ? availTargets.list.length === 0 : restrTargets.length === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
           {saving ? `Đang lưu… ${progress}%` : "Cập nhật"}
         </button>
       </div>
 
       {dbError && <div className="mt-3 rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger">{dbError}</div>}
+      {bulkError && <div className="mt-3 rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger">{bulkError}</div>} {/* NOMINUS2-20261217 */}
 
       {/* Tab lon — ca 3 tab sua ngay trong trang nay, khong con tab nao nhay sang trang khac */}
       <div className="mt-4 grid grid-cols-3 border-b border-line text-center text-sm font-semibold">
@@ -1499,9 +1532,10 @@ export default function BulkRatesPage() {
                 </button>
                 {visibleDows.map((dow) => {
                   const cur = currentWeekdayPrice(type.id, dow);
+                  const cellBad = isNegativeMoneyText(values[`${type.id}|${dow}`] ?? "");
                   return (
                     <div key={dow} className="w-[104px]">
-                      <input
+                      <input onKeyDown={priceMinus.keyDown} onPaste={priceMinus.paste} onBeforeInput={priceMinus.beforeInput} onDrop={priceMinus.drop} onInput={priceMinus.input}
                         type="text"
                         inputMode="decimal"
                         value={fmtInput(values[`${type.id}|${dow}`] ?? "")}
@@ -1511,10 +1545,11 @@ export default function BulkRatesPage() {
                         }}
                         disabled={saving}
                         placeholder="—"
-                        className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums`}
+                        aria-invalid={cellBad}
+                        className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums ${cellBad ? "border-danger focus:border-danger" : ""}`}
                       />
-                      <span className="mt-0.5 block text-center text-[11px] text-subtle">
-                        {cur !== undefined ? fmt(cur) : "—"}
+                      <span className={`mt-0.5 block text-center text-[11px] ${cellBad ? "font-semibold text-danger" : "text-subtle"}`}>
+                        {cellBad ? "Giá âm — không lưu được" : cur !== undefined ? fmt(cur) : "—"}
                       </span>
                     </div>
                   );
@@ -1553,22 +1588,25 @@ export default function BulkRatesPage() {
                     </button>
                     {visibleDows.map((dow) => {
                       const cur = currentWeekdayMinStay(type.id, dow);
+                      const cellRaw = restrValues[`${type.id}|${dow}`] ?? "";
+                      const cellBad = cellRaw.trim() !== "" && (isNegativeMoneyText(cellRaw) || Number(cellRaw) < 1);
                       return (
                         <div key={dow} className="w-[104px]">
-                          <input
+                          <input onKeyDown={restrMinus.keyDown} onPaste={restrMinus.paste} onBeforeInput={restrMinus.beforeInput} onDrop={restrMinus.drop} onInput={restrMinus.input}
                             type="text"
                             inputMode="numeric"
-                            value={restrValues[`${type.id}|${dow}`] ?? ""}
+                            value={cellRaw}
                             onChange={(e) => {
-                              const v = e.target.value.replace(/[^\d]/g, "");
+                              const v = unsignedIntegerText(e.target.value);
                               setRestrValues((prev) => ({ ...prev, [`${type.id}|${dow}`]: v }));
                             }}
                             disabled={saving}
                             placeholder="—"
-                            className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums`}
+                            aria-invalid={cellBad}
+                            className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums ${cellBad ? "border-danger focus:border-danger" : ""}`}
                           />
-                          <span className="mt-0.5 block text-center text-[11px] text-subtle">
-                            {cur !== undefined ? `${cur} đêm` : "—"}
+                          <span className={`mt-0.5 block text-center text-[11px] ${cellBad ? "font-semibold text-danger" : "text-subtle"}`}>
+                            {cellBad ? "Phải từ 1 đêm" : cur !== undefined ? `${cur} đêm` : "—"}
                           </span>
                         </div>
                       );
@@ -1594,22 +1632,25 @@ export default function BulkRatesPage() {
                     </button>
                     {visibleDows.map((dow) => {
                       const cur = currentWeekdayMaxStay(type.id, dow);
+                      const cellRaw = maxValues[`${type.id}|${dow}`] ?? "";
+                      const cellBad = cellRaw.trim() !== "" && (isNegativeMoneyText(cellRaw) || Number(cellRaw) < 1);
                       return (
                         <div key={dow} className="w-[104px]">
-                          <input
+                          <input onKeyDown={restrMinus.keyDown} onPaste={restrMinus.paste} onBeforeInput={restrMinus.beforeInput} onDrop={restrMinus.drop} onInput={restrMinus.input}
                             type="text"
                             inputMode="numeric"
-                            value={maxValues[`${type.id}|${dow}`] ?? ""}
+                            value={cellRaw}
                             onChange={(e) => {
-                              const v = e.target.value.replace(/[^\d]/g, "");
+                              const v = unsignedIntegerText(e.target.value);
                               setMaxValues((prev) => ({ ...prev, [`${type.id}|${dow}`]: v }));
                             }}
                             disabled={saving}
                             placeholder="—"
-                            className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums`}
+                            aria-invalid={cellBad}
+                            className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums ${cellBad ? "border-danger focus:border-danger" : ""}`}
                           />
-                          <span className="mt-0.5 block text-center text-[11px] text-subtle">
-                            {cur !== undefined ? `${cur} đêm` : "—"}
+                          <span className={`mt-0.5 block text-center text-[11px] ${cellBad ? "font-semibold text-danger" : "text-subtle"}`}>
+                            {cellBad ? "Phải từ 1 đêm" : cur !== undefined ? `${cur} đêm` : "—"}
                           </span>
                         </div>
                       );
@@ -1721,23 +1762,26 @@ export default function BulkRatesPage() {
                 </button>
                 {visibleDows.map((dow) => {
                   const cur = currentWeekdayAvail(type.id, dow);
+                  const cellBad = isNegativeMoneyText(availValues[`${type.id}|${dow}`] ?? "");
                   return (
                     <div key={dow} className="w-[104px]">
-                      <input
+                      <input onKeyDown={availMinus.keyDown} onPaste={availMinus.paste} onBeforeInput={availMinus.beforeInput} onDrop={availMinus.drop} onInput={availMinus.input}
                         type="text"
                         inputMode="numeric"
                         value={availValues[`${type.id}|${dow}`] ?? ""}
                         onChange={(e) => {
-                          const v = e.target.value.replace(/[^\d]/g, "");
-                          const n = v === "" ? "" : String(Math.min(Number(v), total));
+                          // NOMINUS2-20261217: khong cho nhap dau tru; chi kep tran khi so duong vuot tong phong.
+                          const v = unsignedIntegerText(e.target.value);
+                          const n = v === "" || isNegativeMoneyText(v) ? v : String(Math.min(Number(v), total));
                           setAvailValues((prev) => ({ ...prev, [`${type.id}|${dow}`]: n }));
                         }}
                         disabled={saving || total === 0}
                         placeholder="—"
-                        className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums`}
+                        aria-invalid={cellBad}
+                        className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums ${cellBad ? "border-danger focus:border-danger" : ""}`}
                       />
-                      <span className="mt-0.5 block text-center text-[11px] text-subtle">
-                        {cur !== undefined ? `còn ${cur} phòng` : "—"}
+                      <span className={`mt-0.5 block text-center text-[11px] ${cellBad ? "font-semibold text-danger" : "text-subtle"}`}>
+                        {cellBad ? "Số phòng âm" : cur !== undefined ? `còn ${cur} phòng` : "—"}
                       </span>
                     </div>
                   );
@@ -1773,7 +1817,7 @@ export default function BulkRatesPage() {
             </span>
           )
         )}
-        <button onClick={() => void (bigTab === "price" ? saveAll() : bigTab === "availability" ? saveAvailability() : saveRestrictions())} disabled={saving || (bigTab === "price" ? targets.length === 0 : bigTab === "availability" ? availTargets.list.length === 0 : restrTargets.length === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
+        <button onClick={() => void (bigTab === "price" ? saveAll() : bigTab === "availability" ? saveAvailability() : saveRestrictions())} disabled={saving || !!bulkError || (bigTab === "price" ? priceMinus.minusAttempt : bigTab === "availability" ? availMinus.minusAttempt : restrMinus.minusAttempt) || (bigTab === "price" ? targets.length === 0 : bigTab === "availability" ? availTargets.list.length === 0 : restrTargets.length === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
           {saving ? `Đang lưu… ${progress}%` : "Cập nhật"}
         </button>
       </div>

@@ -1,10 +1,13 @@
 "use client";
+// NOMINUS2-20261217 — thu go dau tru: o do, khoa luu toi khi xoa trong o.
+// CASE39FIX-20261215 — the bi tu choi + go ma ban sua khoi giao dien.
 
 // LOGINHOME2 — link Tat ca khach san ve /hotels. Nen PROP5 — app/[hotelId]/property/page.tsx (Thong tin khach san, giong het Cloudbeds)
 // 4 tab Details/Amenities/Sources/Policies; dot 3 lam tab Policies 6 muc con.
 // Chi cac truong Cloudbeds co o nhap; gia tri cu khong co o nhap giu trong state va ghi lai khi luu.
 
 import { useEffect, useRef, useState } from "react";
+import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, parseUnsignedMoney, unsignedDecimalText, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import type { Map as LeafletMap, Marker as LeafletMarker } from "leaflet";
@@ -259,6 +262,7 @@ export default function PropertyPage() {
   const params = useParams();
   const id = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
   const [tab, setTab] = useState<Tab>("details");
+  const minus = useMinusAttempt(); // NOMINUS2-20261217
 
   // ----- state: profile (loaded from DB; unedited parts are kept as-is for save) -----
   const [hotel, setHotel] = useState<Hotel>({
@@ -302,6 +306,7 @@ export default function PropertyPage() {
   const [currency, setCurrency] = useState("VND");
   const [smartPolicies, setSmartPolicies] = useState<SmartPolicy[]>([]);
   const [deposit, setDeposit] = useState<ChannelDeposit>(DEFAULT_DEPOSIT);
+  const [depositText, setDepositText] = useState(""); // FREEZE3FIX: khong cho nhap dau tru
   const [termsVi, setTermsVi] = useState("");
   const [termsEn, setTermsEn] = useState("");
   const [privacyVi, setPrivacyVi] = useState("");
@@ -382,7 +387,7 @@ export default function PropertyPage() {
       // POLICIES: cac key moi (dot 3); thieu thi dung mac dinh, khong ghi de du lieu cu.
       const sp = Array.isArray(profile.smartPolicies) ? (profile.smartPolicies as SmartPolicy[]) : [];
       setSmartPolicies(sp.length > 0 ? sp : DEFAULT_SMART_POLICIES);
-      setDeposit((profile.channelDeposit ?? DEFAULT_DEPOSIT) as ChannelDeposit);
+      setDeposit((profile.channelDeposit ?? DEFAULT_DEPOSIT) as ChannelDeposit); setDepositText(String(((profile.channelDeposit ?? DEFAULT_DEPOSIT) as ChannelDeposit).amount ?? ""));
       const regs = ((profile.config ?? {}) as { regulations?: string }).regulations ?? "";
       setTermsVi(profile.termsVi ?? (regs || ""));
       setTermsEn(profile.termsEn ?? "");
@@ -504,13 +509,16 @@ export default function PropertyPage() {
 
   // ----- SAVE: one update of the hotels row (whole profile, so nothing is lost) -----
   const validate = (): string | null => {
+    if (minus.minusAttempt) return NEGATIVE_MONEY_ERROR; // NOMINUS2-20261217
     if (!hotel.name.trim()) return "Chưa nhập Tên khách sạn.";
     if (!hotel.phone.trim()) return "Chưa nhập Số điện thoại liên hệ.";
     if (!hotel.email.trim()) return "Chưa nhập Email.";
     if (!hotel.address.trim()) return "Chưa nhập Street Address (Địa chỉ).";
     if (!hotel.city?.trim()) return "Chưa nhập City (Tỉnh / Thành phố).";
-    if (lateOffer && (!lateTime || lateTime <= hotel.checkOutTime)) return "Giờ trả muộn phải sau giờ trả phòng thường. [CASE23FIX-20261213]";
-    if (lateOffer && (Number(lateFee || 0) < 0 || (lateFeeType === "percent" && Number(lateFee || 0) > 100))) return "Phí trả muộn chưa đúng — % phải từ 0 đến 100. [CASE23FIX-20261213]";
+    if (lateOffer && (!lateTime || lateTime <= hotel.checkOutTime)) return "Giờ trả muộn phải sau giờ trả phòng thường.";
+    if ((deposit.type === "percent" || deposit.type === "fixed") && isNegativeMoneyText(depositText)) return NEGATIVE_MONEY_ERROR;
+    if (isNegativeMoneyText(lateFee)) return NEGATIVE_MONEY_ERROR;
+    if (lateOffer && (Number(lateFee || 0) < 0 || (lateFeeType === "percent" && Number(lateFee || 0) > 100))) return "Phí trả muộn chưa đúng — % phải từ 0 đến 100.";
     if (hotel.latitude != null && (hotel.latitude < -90 || hotel.latitude > 90)) return "Vĩ độ phải từ -90 đến 90.";
     if (hotel.longitude != null && (hotel.longitude < -180 || hotel.longitude > 180)) return "Kinh độ phải từ -180 đến 180.";
     return null;
@@ -674,6 +682,7 @@ export default function PropertyPage() {
 
   // ----- POLICIES: form them/sua chinh sach -----
   const openNewPolForm = () => {
+    minus.reset(); // NOMINUS2: form nap gia tri mac dinh, bo gia tri da thu dau tru
     setEditingPolId(null);
     setPolName("");
     setPolGuaranteeType("card_only");
@@ -685,6 +694,7 @@ export default function PropertyPage() {
     setShowPolForm(true);
   };
   const openEditPolForm = (p: SmartPolicy) => {
+    minus.reset(); // NOMINUS2: form nap lai gia tri da luu
     setEditingPolId(p.id);
     setPolName(p.name);
     setPolGuaranteeType(p.guarantee.type);
@@ -698,6 +708,7 @@ export default function PropertyPage() {
   const savePolForm = async () => {
     const name = polName.trim();
     if (!name) { showToast("Chưa nhập tên chính sách.", "error"); return; }
+    if (minus.minusAttempt || (polGuaranteeType === "percent" && isNegativeMoneyText(polGuaranteePercent)) || (polGuaranteeType === "fixed" && isNegativeMoneyText(polGuaranteeAmount))) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; }
     const pct = Number(polGuaranteePercent);
     const amt = Number(polGuaranteeAmount);
     const val = Number(polCancelValue);
@@ -969,10 +980,10 @@ export default function PropertyPage() {
 
       {/* ===== 4 tab kieu Cloudbeds (dot 2 lam lai tab Sources dang cay) ===== */}
       <div className="mt-5 flex flex-wrap border-b border-line">
-        <button className={tabBtn(tab === "details")} onClick={() => setTab("details")}>Details</button>
-        <button className={tabBtn(tab === "amenities")} onClick={() => setTab("amenities")}>Amenities</button>
-        <button className={tabBtn(tab === "sources")} onClick={() => setTab("sources")}>Sources</button>
-        <button className={tabBtn(tab === "policies")} onClick={() => setTab("policies")}>Policies</button>
+        <button className={tabBtn(tab === "details")} disabled={minus.minusAttempt && tab !== "details"} onClick={() => setTab("details")}>Details</button>
+        <button className={tabBtn(tab === "amenities")} disabled={minus.minusAttempt && tab !== "amenities"} onClick={() => setTab("amenities")}>Amenities</button>
+        <button className={tabBtn(tab === "sources")} disabled={minus.minusAttempt && tab !== "sources"} onClick={() => setTab("sources")}>Sources</button>
+        <button className={tabBtn(tab === "policies")} disabled={minus.minusAttempt && tab !== "policies"} onClick={() => setTab("policies")}>Policies</button>
       </div>
 
       {/* ----- TAB DETAILS ----- */}
@@ -1201,7 +1212,7 @@ export default function PropertyPage() {
 
         {/* Luu: 1 nut cuoi trang, ghi ca hotels + profile */}
         <div className="mt-5 flex items-center gap-3 border-t border-[var(--nui-bg)] pt-4">
-          <button onClick={save} disabled={saving || loading} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">
+          <button onClick={save} disabled={saving || loading || minus.minusAttempt} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">
             {saving ? "Đang lưu..." : "Lưu"}
           </button>
           <span className="text-sm text-muted">Lưu ghi cả thông tin khách sạn + hồ sơ — phần chưa sửa không bị mất.</span>
@@ -1328,7 +1339,7 @@ export default function PropertyPage() {
 
         {/* Luu: rieng tab nay, ghi profile.amenities nhu trang cu */}
         <div className="mt-5 flex items-center gap-3 border-t border-[var(--nui-bg)] pt-4">
-          <button onClick={save} disabled={saving || loading} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">
+          <button onClick={save} disabled={saving || loading || minus.minusAttempt} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">
             {saving ? "Đang lưu..." : "Lưu"}
           </button>
           <span className="text-sm text-muted">Lưu ghi cả thông tin khách sạn + hồ sơ — phần chưa sửa không bị mất.</span>
@@ -1404,19 +1415,19 @@ export default function PropertyPage() {
         <div className="cb-card mt-5 p-5">
           <CardTitle>Policies</CardTitle>
           <div className="mt-3 flex flex-wrap border-b border-line">
-            <button className={tabBtn(polTab === "payment")} onClick={() => setPolTab("payment")}>Payment &amp; Cancellation</button>
-            <button className={tabBtn(polTab === "deposit")} onClick={() => setPolTab("deposit")}>Channel Deposit</button>
-            <button className={tabBtn(polTab === "terms")} onClick={() => setPolTab("terms")}>Terms &amp; Conditions</button>
-            <button className={tabBtn(polTab === "privacy")} onClick={() => setPolTab("privacy")}>Privacy Policy</button>
-            <button className={tabBtn(polTab === "arrival")} onClick={() => setPolTab("arrival")}>Arrival &amp; Departure</button>
-            <button className={tabBtn(polTab === "pending")} onClick={() => setPolTab("pending")}>Confirmation Pending</button>
+            <button className={tabBtn(polTab === "payment")} disabled={minus.minusAttempt && polTab !== "payment"} onClick={() => setPolTab("payment")}>Payment &amp; Cancellation</button>
+            <button className={tabBtn(polTab === "deposit")} disabled={minus.minusAttempt && polTab !== "deposit"} onClick={() => setPolTab("deposit")}>Channel Deposit</button>
+            <button className={tabBtn(polTab === "terms")} disabled={minus.minusAttempt && polTab !== "terms"} onClick={() => setPolTab("terms")}>Terms &amp; Conditions</button>
+            <button className={tabBtn(polTab === "privacy")} disabled={minus.minusAttempt && polTab !== "privacy"} onClick={() => setPolTab("privacy")}>Privacy Policy</button>
+            <button className={tabBtn(polTab === "arrival")} disabled={minus.minusAttempt && polTab !== "arrival"} onClick={() => setPolTab("arrival")}>Arrival &amp; Departure</button>
+            <button className={tabBtn(polTab === "pending")} disabled={minus.minusAttempt && polTab !== "pending"} onClick={() => setPolTab("pending")}>Confirmation Pending</button>
           </div>
 
           {polTab === "payment" && (
             <div>
               <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
                 <p className="max-w-2xl text-sm text-muted">Chỉ để định nghĩa và xem chính sách. Khi huỷ đơn trong PMS vẫn chỉ đổi trạng thái — phí (nếu có) lễ tân ghi tay vào Folio, không tự tính phí.</p>
-                <button onClick={openNewPolForm} className="cb-btn-primary shrink-0 px-4 py-2 text-sm">+ Policy</button>
+                <button onClick={openNewPolForm} disabled={minus.minusAttempt && !showPolForm} className="cb-btn-primary shrink-0 px-4 py-2 text-sm disabled:opacity-50">+ Policy</button>
               </div>
               {showPolForm && (
                 <div className="mt-4 rounded-lg border border-line bg-surface p-4">
@@ -1430,23 +1441,23 @@ export default function PropertyPage() {
                   <div className="mt-2 space-y-2 text-sm text-ink">
                     <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={polGuaranteeType === "card_only"} onChange={() => setPolGuaranteeType("card_only")} className="accent-primary" /> Chỉ cần thẻ — không thu trước</label>
                     <label className="flex cursor-pointer flex-wrap items-center gap-2"><input type="radio" checked={polGuaranteeType === "percent"} onChange={() => setPolGuaranteeType("percent")} className="accent-primary" /> Thu
-                      <input type="number" min={1} max={100} value={polGuaranteePercent} onChange={(e) => setPolGuaranteePercent(e.target.value)} className="w-20 rounded-lg border border-line bg-surface px-2 py-1 text-sm outline-none focus:border-primary" /> % tổng tiền lúc đặt</label>
+                      <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="decimal" value={polGuaranteePercent} aria-invalid={minus.minusAttempt || isNegativeMoneyText(polGuaranteePercent)} onChange={(e) => setPolGuaranteePercent(unsignedDecimalText(e.target.value))} className={`w-20 rounded-lg border bg-surface px-2 py-1 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(polGuaranteePercent) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} /> % tổng tiền lúc đặt{(minus.minusAttempt || isNegativeMoneyText(polGuaranteePercent)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</label>
                     <label className="flex cursor-pointer flex-wrap items-center gap-2"><input type="radio" checked={polGuaranteeType === "fixed"} onChange={() => setPolGuaranteeType("fixed")} className="accent-primary" /> Thu số cố định mỗi đêm
-                      <input type="number" min={0} value={polGuaranteeAmount} onChange={(e) => setPolGuaranteeAmount(e.target.value)} className="w-28 rounded-lg border border-line bg-surface px-2 py-1 text-sm outline-none focus:border-primary" /> {currency}</label>
+                      <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={polGuaranteeAmount} aria-invalid={minus.minusAttempt || isNegativeMoneyText(polGuaranteeAmount)} onChange={(e) => setPolGuaranteeAmount(unsignedIntegerText(e.target.value))} className={`w-28 rounded-lg border bg-surface px-2 py-1 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(polGuaranteeAmount) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} /> {currency}{(minus.minusAttempt || isNegativeMoneyText(polGuaranteeAmount)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</label>
                   </div>
                   <label className="mt-3 flex cursor-pointer items-center gap-2 text-sm text-ink"><input type="checkbox" checked={polTaxesIncluded} onChange={(e) => setPolTaxesIncluded(e.target.checked)} className="accent-primary" /> Taxes and fees are included</label>
                   <p className="mt-4 text-sm font-bold text-ink">Huỷ (Cancellation)</p>
                   <div className="mt-2 space-y-2 text-sm text-ink">
                     <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={polCancelType === "until_arrival"} onChange={() => setPolCancelType("until_arrival")} className="accent-primary" /> Miễn phí đến ngày đến</label>
                     <label className="flex cursor-pointer flex-wrap items-center gap-2"><input type="radio" checked={polCancelType === "days_before"} onChange={() => setPolCancelType("days_before")} className="accent-primary" /> Miễn phí đến
-                      <input type="number" min={1} value={polCancelValue} onChange={(e) => setPolCancelValue(e.target.value)} className="w-20 rounded-lg border border-line bg-surface px-2 py-1 text-sm outline-none focus:border-primary" /> ngày trước ngày đến</label>
+                      <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="number" min={1} value={polCancelValue} onChange={(e) => setPolCancelValue(e.target.value)} className="w-20 rounded-lg border border-line bg-surface px-2 py-1 text-sm outline-none focus:border-primary" /> ngày trước ngày đến</label>
                     <label className="flex cursor-pointer flex-wrap items-center gap-2"><input type="radio" checked={polCancelType === "hours_before"} onChange={() => setPolCancelType("hours_before")} className="accent-primary" /> Miễn phí đến
-                      <input type="number" min={1} value={polCancelValue} onChange={(e) => setPolCancelValue(e.target.value)} className="w-20 rounded-lg border border-line bg-surface px-2 py-1 text-sm outline-none focus:border-primary" /> giờ trước ngày đến</label>
+                      <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="number" min={1} value={polCancelValue} onChange={(e) => setPolCancelValue(e.target.value)} className="w-20 rounded-lg border border-line bg-surface px-2 py-1 text-sm outline-none focus:border-primary" /> giờ trước ngày đến</label>
                     <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={polCancelType === "non_refundable"} onChange={() => setPolCancelType("non_refundable")} className="accent-primary" /> Không hoàn tiền</label>
                   </div>
                   <div className="mt-4 flex gap-2">
-                    <button onClick={savePolForm} className="cb-btn-primary px-4 py-2 text-sm">{editingPolId ? "Lưu chính sách" : "Thêm chính sách"}</button>
-                    <button onClick={() => { setShowPolForm(false); setEditingPolId(null); }} className="cb-btn-ghost px-4 py-2 text-sm">Huỷ</button>
+                    <button onClick={savePolForm} disabled={minus.minusAttempt} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">{editingPolId ? "Lưu chính sách" : "Thêm chính sách"}</button>
+                    <button onClick={() => { minus.reset(); setShowPolForm(false); setEditingPolId(null); }} className="cb-btn-ghost px-4 py-2 text-sm">Huỷ</button>
                   </div>
                 </div>
               )}
@@ -1478,7 +1489,7 @@ export default function PropertyPage() {
                               <>
                                 <div className="fixed inset-0 z-40" onClick={() => setPolMenuId(null)} />
                                 <div className="absolute right-0 z-50 mt-1 w-44 overflow-hidden rounded-lg border border-line bg-surface shadow">
-                                  <button onClick={() => { setPolMenuId(null); openEditPolForm(p); }} className="block w-full px-3 py-2 text-left text-sm text-ink hover:bg-primary-soft">Sửa</button>
+                                  <button onClick={() => { setPolMenuId(null); openEditPolForm(p); }} disabled={minus.minusAttempt && !showPolForm} className="block w-full px-3 py-2 text-left text-sm text-ink hover:bg-primary-soft disabled:opacity-50">Sửa</button>
                                   {!p.isDefault && <button onClick={() => { setPolMenuId(null); setPolDefault(p); }} className="block w-full px-3 py-2 text-left text-sm text-ink hover:bg-primary-soft">Đặt làm mặc định</button>}
                                   {!p.isDefault && <button onClick={() => { setPolMenuId(null); setDeletePolTarget(p); }} className="block w-full px-3 py-2 text-left text-sm text-danger hover:bg-primary-soft">Xoá</button>}
                                 </div>
@@ -1499,14 +1510,14 @@ export default function PropertyPage() {
               <p className="mt-4 text-sm font-bold text-ink">Muốn thu cọc của khách bao nhiêu?</p>
               <p className="mt-1 text-sm text-muted">Chỉ lưu cài đặt — chưa thu cọc thật lúc đặt phòng.</p>
               <div className="mt-3 space-y-2 text-sm text-ink">
-                <label className="flex cursor-pointer flex-wrap items-center gap-2"><input type="radio" checked={deposit.type === "percent"} onChange={() => setDeposit({ ...deposit, type: "percent" })} className="accent-primary" /> Theo phần trăm
-                  {deposit.type === "percent" && <span className="flex items-center gap-2">Thu <input type="number" min={0} max={100} value={deposit.amount ?? ""} onChange={(e) => setDeposit({ ...deposit, amount: Number(e.target.value) })} className="w-20 rounded-lg border border-line bg-surface px-2 py-1 text-sm outline-none focus:border-primary" /> % tổng tiền đặt phòng</span>}
+                <label className="flex cursor-pointer flex-wrap items-center gap-2"><input type="radio" disabled={minus.minusAttempt} checked={deposit.type === "percent"} onChange={() => setDeposit({ ...deposit, type: "percent" })} className="accent-primary" /> Theo phần trăm
+                  {deposit.type === "percent" && <span className="flex items-center gap-2">Thu <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="decimal" value={depositText} aria-invalid={minus.minusAttempt || isNegativeMoneyText(depositText)} onChange={(e) => { const t = unsignedDecimalText(e.target.value); setDepositText(t); setDeposit({ ...deposit, amount: parseUnsignedMoney(t) }); }} className={`w-20 rounded-lg border bg-surface px-2 py-1 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(depositText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} /> % tổng tiền đặt phòng{(minus.minusAttempt || isNegativeMoneyText(depositText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</span>}
                 </label>
-                <label className="flex cursor-pointer flex-wrap items-center gap-2"><input type="radio" checked={deposit.type === "fixed"} onChange={() => setDeposit({ ...deposit, type: "fixed" })} className="accent-primary" /> Số tiền cố định
-                  {deposit.type === "fixed" && <span className="flex items-center gap-2">Thu <input type="number" min={0} value={deposit.amount ?? ""} onChange={(e) => setDeposit({ ...deposit, amount: Number(e.target.value) })} className="w-28 rounded-lg border border-line bg-surface px-2 py-1 text-sm outline-none focus:border-primary" /> {currency}</span>}
+                <label className="flex cursor-pointer flex-wrap items-center gap-2"><input type="radio" disabled={minus.minusAttempt} checked={deposit.type === "fixed"} onChange={() => setDeposit({ ...deposit, type: "fixed" })} className="accent-primary" /> Số tiền cố định
+                  {deposit.type === "fixed" && <span className="flex items-center gap-2">Thu <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={depositText} aria-invalid={minus.minusAttempt || isNegativeMoneyText(depositText)} onChange={(e) => { const t = unsignedIntegerText(e.target.value); setDepositText(t); setDeposit({ ...deposit, amount: parseUnsignedMoney(t) }); }} className={`w-28 rounded-lg border bg-surface px-2 py-1 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(depositText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} /> {currency}{(minus.minusAttempt || isNegativeMoneyText(depositText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</span>}
                 </label>
-                <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={deposit.type === "first_day"} onChange={() => setDeposit({ ...deposit, type: "first_day" })} className="accent-primary" /> Giá đêm đầu tiên</label>
-                <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={deposit.type === "none"} onChange={() => setDeposit({ ...deposit, type: "none" })} className="accent-primary" /> Không thu cọc lúc đặt phòng</label>
+                <label className="flex cursor-pointer items-center gap-2"><input type="radio" disabled={minus.minusAttempt} checked={deposit.type === "first_day"} onChange={() => setDeposit({ ...deposit, type: "first_day" })} className="accent-primary" /> Giá đêm đầu tiên</label>
+                <label className="flex cursor-pointer items-center gap-2"><input type="radio" disabled={minus.minusAttempt} checked={deposit.type === "none"} onChange={() => setDeposit({ ...deposit, type: "none" })} className="accent-primary" /> Không thu cọc lúc đặt phòng</label>
               </div>
               <p className="mt-4 text-sm font-bold text-ink">Có tính thuế và phí vào tiền cọc không?</p>
               <div className="mt-2 flex gap-4 text-sm text-ink">
@@ -1514,7 +1525,7 @@ export default function PropertyPage() {
                 <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={deposit.includeTaxes} onChange={() => setDeposit({ ...deposit, includeTaxes: true })} className="accent-primary" /> Có</label>
               </div>
               <div className="mt-5 flex items-center gap-3 border-t border-[var(--nui-bg)] pt-4">
-                <button onClick={save} disabled={saving || loading} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">{saving ? "Đang lưu..." : "Lưu"}</button>
+                <button onClick={save} disabled={saving || loading || minus.minusAttempt} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">{saving ? "Đang lưu..." : "Lưu"}</button>
               </div>
             </div>
           )}
@@ -1555,7 +1566,7 @@ export default function PropertyPage() {
                 )}
               </div>
               <div className="mt-5 flex items-center gap-3 border-t border-[var(--nui-bg)] pt-4">
-                <button onClick={save} disabled={saving || loading} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">{saving ? "Đang lưu..." : "Lưu"}</button>
+                <button onClick={save} disabled={saving || loading || minus.minusAttempt} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">{saving ? "Đang lưu..." : "Lưu"}</button>
               </div>
             </div>
           )}
@@ -1592,7 +1603,7 @@ export default function PropertyPage() {
                 )}
               </div>
               <div className="mt-5 flex items-center gap-3 border-t border-[var(--nui-bg)] pt-4">
-                <button onClick={save} disabled={saving || loading} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">{saving ? "Đang lưu..." : "Lưu"}</button>
+                <button onClick={save} disabled={saving || loading || minus.minusAttempt} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">{saving ? "Đang lưu..." : "Lưu"}</button>
               </div>
             </div>
           )}
@@ -1608,10 +1619,10 @@ export default function PropertyPage() {
                 </BoxField>
               </div>
               <p className="mt-4 text-sm font-bold text-ink">Có cho trả phòng muộn không?</p>
-              <p className="mt-1 text-sm text-muted">Kiểu Cloudbeds: giờ + phí này chỉ để thông tin và tính phí mặc định khi duyệt cho từng đơn; không đổi ngày đi, không giữ thêm phòng/tồn. Phí 0 = miễn phí. [CASE23FIX-20261213]</p>
+              <p className="mt-1 text-sm text-muted">Kiểu Cloudbeds: giờ + phí này chỉ để thông tin và tính phí mặc định khi duyệt cho từng đơn; không đổi ngày đi, không giữ thêm phòng/tồn. Phí 0 = miễn phí.</p>
               <div className="mt-2 flex gap-4 text-sm text-ink">
-                <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={!lateOffer} onChange={() => setLateOffer(false)} className="accent-primary" /> Không</label>
-                <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={lateOffer} onChange={() => setLateOffer(true)} className="accent-primary" /> Có</label>
+                <label className="flex cursor-pointer items-center gap-2"><input type="radio" disabled={minus.minusAttempt} checked={!lateOffer} onChange={() => setLateOffer(false)} className="accent-primary" /> Không</label>
+                <label className="flex cursor-pointer items-center gap-2"><input type="radio" disabled={minus.minusAttempt} checked={lateOffer} onChange={() => setLateOffer(true)} className="accent-primary" /> Có</label>
               </div>
               {lateOffer && (
                 <div className="mt-3 grid max-w-xl grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1619,7 +1630,7 @@ export default function PropertyPage() {
                     <input type="time" className={boxInputCls} value={lateTime} onChange={(e) => setLateTime(e.target.value)} />
                   </BoxField>
                   <BoxField label="Phí trả muộn">
-                    <input type="number" min={0} className={boxInputCls} value={lateFee} onChange={(e) => setLateFee(e.target.value)} placeholder="0" />
+                    <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="decimal" aria-invalid={minus.minusAttempt || isNegativeMoneyText(lateFee)} className={`${boxInputCls} ${minus.minusAttempt || isNegativeMoneyText(lateFee) ? "border-danger focus:border-danger" : ""}`} value={lateFee} onChange={(e) => setLateFee(unsignedDecimalText(e.target.value))} placeholder="0" />{(minus.minusAttempt || isNegativeMoneyText(lateFee)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
                   </BoxField>
                   <div className="flex gap-4 text-sm text-ink sm:col-span-2">
                     <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={lateFeeType === "percent"} onChange={() => setLateFeeType("percent")} className="accent-primary" /> % tổng tiền phòng</label>
@@ -1648,7 +1659,7 @@ export default function PropertyPage() {
                 ))}
               </div>
               <div className="mt-5 flex items-center gap-3 border-t border-[var(--nui-bg)] pt-4">
-                <button onClick={save} disabled={saving || loading} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">{saving ? "Đang lưu..." : "Lưu"}</button>
+                <button onClick={save} disabled={saving || loading || minus.minusAttempt} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">{saving ? "Đang lưu..." : "Lưu"}</button>
               </div>
             </div>
           )}
@@ -1668,7 +1679,7 @@ export default function PropertyPage() {
               </div>
               <p className="mt-2 text-sm text-muted">Lựa chọn “Có” đang khoá — cần nối cổng thanh toán (làm ở GĐ5).</p>
               <div className="mt-5 flex items-center gap-3 border-t border-[var(--nui-bg)] pt-4">
-                <button onClick={save} disabled={saving || loading} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">{saving ? "Đang lưu..." : "Lưu"}</button>
+                <button onClick={save} disabled={saving || loading || minus.minusAttempt} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-60">{saving ? "Đang lưu..." : "Lưu"}</button>
               </div>
             </div>
           )}

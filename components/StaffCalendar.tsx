@@ -1,5 +1,17 @@
 "use client";
-// CALENDARCB3-20261216 — thanh binh hanh Cloudbeds, cot ngay rong hon, doan tach ky sang cung nhau khi re chuot.
+// FREEZE2-20261217 — Quick Edit tai lich + Override chi admin.
+// QUICKEDIT4-20261217 — Quick Edit mot lan luu Add/Remove/chuyen dem/doi phong.
+// QUICKEDIT3-20261217 — Quick Edit mo tat ca doan, Add/Remove trong mot popup; bo Edit/Remove Split rieng.
+// SPLITEDGE3-20261217 — bo bieu tuong tach ky o thanh + chu thich; chi vien den chuyen doan.
+// SPLITEDGE2-20261217 — vien den dau/cuoi doan tach ky theo doan truoc/sau.
+// SPLITEDGE1-20261217 — vien den cuoi doan; Edit Split luon mo popup, chan thi chi xem + ly do.
+// SPLITREMOVE1-20261217 — Remove Split/Gop lai tren Lich phong.
+  // SPLITICON2-20261217 — icon Split Accommodation Cloudbeds + Un-assign room co khoa/audit.
+// QUICKEDIT2-20261217 — chu thich tach ky bo hover, chi Show Split.
+// SPLITSHOW3-20261217 — Show Split cuon toi doan ke tiep va mo ngay popup doan do; bam tiep xoay vong.
+// SPLITICON1-20261217 — tooltip tach ky bo cau re chuot sang doan; chi Show Split moi sang.
+// SPLITSHOW2-20261217 — chi bam Show Split moi sang/cuon toi cac doan; bo sang khi re chuot.
+// CALENDARCB4-20261216 — dong phong 37px, thanh don 30px; giu khe don ke ngay nhu Cloudbeds.
 // REG40FIX-20261216 — ton am hien "Thua N don" kem nguyen nhan chua gan.
 // CALENDAR1LANE1-20261215 — moi phong vat ly 1 lan; an thanh lich su da tra, giu chan chong phong.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -66,7 +78,7 @@ import {
   type AvailabilityData,
   type StayRestrictions,
 } from "@/lib/booking-rules";
-import { activeSegmentsOf, applicablePlansForSplit, equivalentPlanFor, isChannelBooking, isFirstSegment, nextSegment, prevSegment, splitCheckOutBlock } from "@/lib/split-stay";
+import { activeSegmentsOf, applicablePlansForSplit, equivalentPlanFor, isChannelBooking, isFirstSegment, maxSplitDate, minSplitDate, nextSegment, prevSegment, splitCheckOutBlock } from "@/lib/split-stay";
 import { fetchAllPages } from "@/lib/paged-query";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
@@ -79,6 +91,7 @@ import ReservationBar, { STATUS_STYLES, STATUS_LABELS } from "./ReservationBar";
 import { DatePicker, DateRangePicker } from "@/components/DatePicker";
 import { IconBan, IconCalendar, IconDroplet, IconMenu, IconPlus, IconSearch } from "@/components/icons";
 import BookingPopup from "./BookingPopup";
+import QuickEditDialog from "./QuickEditDialog";
 import { useToast } from "@/components/Toast";
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
@@ -164,9 +177,11 @@ export default function StaffCalendar() {
   }
   // Lua chon gia khi doi loai phong / doi ngay lam tong tien doi:
   // Override = giu gia cu, + tien = ap gia moi. Tra ve null khi huy.
-  const [priceChoiceReq, setPriceChoiceReq] = useState<{ message: string; oldTotal: number; newTotal: number; resolve: (v: "override" | "charge" | null) => void } | null>(null);
-  function askPriceChoice(message: string, oldTotal: number, newTotal: number) {
-    return new Promise<"override" | "charge" | null>((resolve) => setPriceChoiceReq({ message, oldTotal, newTotal, resolve }));
+  const [priceChoiceReq, setPriceChoiceReq] = useState<{ message: string; oldTotal: number; newTotal: number; canOverride: boolean; resolve: (v: "override" | "charge" | null) => void } | null>(null);
+  function askPriceChoice(message: string, oldTotal: number, newTotal: number, booking?: Reservation) {
+    // FREEZE2: Override chi admin + don truc tiep, nhu Edit Reservation.
+    const canOverride = myRole === "admin" && (!booking || !isTrueChannelBooking(booking));
+    return new Promise<"override" | "charge" | null>((resolve) => setPriceChoiceReq({ message, oldTotal, newTotal, canOverride, resolve }));
   }
   useEffect(() => {
     if (!priceChoiceReq) return;
@@ -194,11 +209,23 @@ export default function StaffCalendar() {
   const [dragging, setDragging] = useState<DragItem | null>(null);
   // O lich dang re chuot qua khi keo (de ve "bong" xem don se roi vao dau).
   const [dragOver, setDragOver] = useState<{ roomNumber: string; dayIndex: number } | null>(null);
-  const [hoverSplitId, setHoverSplitId] = useState<string | null>(null); // CALENDARCB3-20261216
+  const [shownSplitId, setShownSplitId] = useState<string | null>(null); // SPLITSHOW2-20261217: chi Show Split dat gia tri nay
   function clearDrag() { setDragging(null); setDragOver(null); }
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | null>(null); // SPLITSHOW3: chan timeout cu mo lai popup da dong
+  useEffect(() => { selectedIdRef.current = selectedId; }, [selectedId]);
   const [popupAnchor, setPopupAnchor] = useState<{ x: number; y: number } | null>(null);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  const [quickEditId, setQuickEditId] = useState<string | null>(null); // QUICKEDIT1-20261217
+  const [quickEditReadOnlyReason, setQuickEditReadOnlyReason] = useState<string | undefined>(undefined);
+  const [quickEditInitialSplit, setQuickEditInitialSplit] = useState<{ roomTypeId: string; roomNumber?: string; fromDate: string } | undefined>(undefined); // FREEZE2
+  const [myRole, setMyRole] = useState<string>("staff"); // FREEZE2: Override chi admin
+  useEffect(() => { (async () => {
+    const { data } = await supabase.auth.getUser();
+    if (!data.user) return;
+    const { data: prof } = await supabase.from("user_profiles").select("role").eq("user_id", data.user.id).maybeSingle();
+    if (prof?.role) setMyRole(prof.role);
+  })(); }, []);
   const [showBlockForm, setShowBlockForm] = useState(false);
   const [startDate, setStartDate] = useState(addDays(TODAY, -2));
   const [todayStr, setTodayStr] = useState<string>(TODAY);
@@ -232,13 +259,15 @@ export default function StaffCalendar() {
     const next = segments[index + 1];
     return {
       label: `${index + 1}/${segments.length}`,
+      hasPrev: index > 0,
+      hasNext: index < segments.length - 1,
       detail: [
         `Tách kỳ đoạn ${index + 1}/${segments.length} · đơn gốc ${origin.id}`,
         `Toàn kỳ: ${d(origin.checkIn)} → ${d(segments[segments.length - 1].checkOut)}`,
         prev ? segText(prev, "Đoạn trước") : undefined,
         segText(res, "Đoạn này"),
         next ? segText(next, "Đoạn sau") : undefined,
-        "Rê chuột để sáng tất cả đoạn của cùng kỳ ở",
+        "Bấm thanh đơn rồi chọn Show Split để xem tất cả đoạn của cùng kỳ",
       ].filter(Boolean).join("\n"),
     };
   };
@@ -735,12 +764,74 @@ export default function StaffCalendar() {
     : undefined;
   // Mo popup canh thanh vua bam (lay toa do chuot tu su kien click)
   const openPopup = (id: string, e: { clientX: number; clientY: number }) => {
+    const opening = reservations.find((r) => r.id === id);
+    if (!opening?.splitStayId || opening.splitStayId !== shownSplitId) setShownSplitId(null);
     setSelectedId(id);
     setPopupAnchor({ x: e.clientX, y: e.clientY });
   };
   const closePopup = () => {
     setSelectedId(null);
     setPopupAnchor(null);
+  };
+  // SPLITICON2-20261217 — icon Split Accommodation Cloudbeds + Un-assign room co khoa/audit.
+// QUICKEDIT2-20261217 — chu thich tach ky bo hover, chi Show Split.
+// SPLITSHOW3-20261217: Show Split sang tat ca doan, mo loai phong
+  // dang thu gon/loc, cuon toi doan ke tiep va mo ngay popup doan do.
+  // Bam Show Split tiep trong popup moi se xoay vong sang doan sau.
+  const selectedSplitSegments = selected ? activeSegmentsOf(selected, reservations) : [];
+  const selectedSplitIndex = selected ? selectedSplitSegments.findIndex((x) => x.id === selected.id) : -1;
+  const selectedSplitTotals = selectedSplitSegments.length > 1 ? {
+    total: selectedSplitSegments.reduce((sum, m) => sum + (isCancelledOrNoShow(m) ? terminalFolioTotals(m, folioItems.filter((f) => f.reservationId === m.id)).totalDue : m.totalAmount + (m.extrasTotal ?? 0) + roomExclusiveAmountWithItems(m, folioItems.filter((f) => f.reservationId === m.id))), 0),
+    balance: selectedSplitSegments.reduce((sum, m) => sum + (isCancelledOrNoShow(m) ? terminalFolioTotals(m, folioItems.filter((f) => f.reservationId === m.id)).balance : m.totalAmount + (m.extrasTotal ?? 0) + roomExclusiveAmountWithItems(m, folioItems.filter((f) => f.reservationId === m.id)) - m.paidAmount - (m.transferredAmount ?? 0)), 0),
+  } : null;
+  const showSplit = () => {
+    if (!selected?.splitStayId || selectedSplitSegments.length <= 1) return;
+    const target = selectedSplitSegments[selectedSplitIndex + 1] ?? selectedSplitSegments[0];
+    const first = selectedSplitSegments[0];
+    const last = selectedSplitSegments[selectedSplitSegments.length - 1];
+    setTypeFilter(null);
+    setCollapsedTypes((prev) => {
+      const next = { ...prev };
+      for (const seg of selectedSplitSegments) next[seg.roomTypeId] = false;
+      return next;
+    });
+    setShownSplitId(selected.splitStayId);
+    const wholeSpan = diffDays(first.checkIn, last.checkOut);
+    setStartDate(addDays(wholeSpan <= WINDOW - 2 ? first.checkIn : target.checkIn, -2));
+    // Mo ngay popup cua doan dich (anchor null = giua man hinh trong
+    // luc lich dang cuon); cuon xong thi neo popup canh thanh doan dich.
+    selectedIdRef.current = target.id;
+    setSelectedId(target.id);
+    setPopupAnchor(null);
+    const d = (iso: string) => iso.split("-").reverse().join("/");
+    showToast(`Tách kỳ ${selectedSplitSegments.length} đoạn: ${selectedSplitSegments.map((seg, i) => `${i + 1}/${selectedSplitSegments.length} ${seg.roomNumbers.length ? `phòng ${seg.roomNumbers.join(", ")}` : "chưa gán phòng"} ${d(seg.checkIn)}→${d(seg.checkOut)}`).join(" · ")}`, "success");
+    window.setTimeout(() => {
+      document.querySelector(`[data-reservation-id="${target.id}"]`)?.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+    }, 80);
+    window.setTimeout(() => {
+      if (selectedIdRef.current !== target.id) return; // da dong/chuyen don khac
+      const bar = document.querySelector(`[data-reservation-id="${target.id}"]`);
+      if (!bar) return; // doan chua gan phong: popup giua man hinh van hien
+      const rect = bar.getBoundingClientRect();
+      setPopupAnchor({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
+    }, 450);
+  };
+  // QUICKEDIT3: mot cua duy nhat cho tach ky. Quick Edit luon mo
+  // tat ca doan; don kenh/ket thuc mo chi xem kem ly do trong popup.
+  const quickEditViewReason = !selected ? undefined
+    : selectedSplitSegments.some((seg) => isTrueChannelBooking(seg))
+      ? `Đơn kênh ${getChannelName(selected.channelCode)} không tách/gộp/đổi loại phòng trong PMS — sửa trên kênh rồi kéo revision về; trong PMS chỉ gán phòng vật lý cùng loại.`
+      : selectedSplitSegments.every((seg) => ["checked_out", "cancelled", "no_show"].includes(seg.status))
+        ? "Đơn đã trả phòng / đã huỷ / khách không đến — Quick Edit chỉ xem các đoạn, không sửa tách kỳ được."
+        : selectedSplitSegments.some((seg) => seg.roomNumbers.length > 1)
+          ? "Đoạn nhiều phòng chưa Quick Edit tách kỳ được — mỗi phòng cần là 1 đơn riêng rồi tách từng đơn."
+          : undefined;
+  const openQuickEdit = () => {
+    if (!selected) return;
+    setQuickEditReadOnlyReason(quickEditViewReason);
+    setQuickEditInitialSplit(undefined);
+    setQuickEditId(selectedSplitSegments[0]?.id ?? selected.id);
+    closePopup();
   };
   const unassigned = reservations.filter(
     (r) => r.roomNumbers.length === 0 && !["cancelled", "no_show", "checked_out"].includes(r.status)
@@ -882,7 +973,7 @@ export default function StaffCalendar() {
   // Don dang o sang loai khac: khong keo ca don (dem da o giu loai cu,
   // kieu Cloudbeds) — mo hop Tach ky o trang chi tiet, dien san ngay +
   // loai phong dich. Tra false neu tach khong duoc (da bao ly do).
-  function openSplitFromCalendar(res: Reservation, splitDate: string, splitTypeId: string): boolean {
+  function openSplitFromCalendar(res: Reservation, splitDate: string, splitTypeId: string, splitRoomNumber?: string): boolean {
     if (isTrueChannelBooking(res)) {
       const typeErr = channelRoomTypeChangeError(res, splitTypeId);
       showToast(typeErr.error ?? `Đơn kênh không tách kỳ trong PMS được. Hãy sửa trên extranet OTA hoặc để khách sửa trên cổng khách của kênh, rồi kéo revision về PMS; giá lấy theo revision của kênh.`, "error");
@@ -896,19 +987,15 @@ export default function StaffCalendar() {
       showToast("Ngày tách kỳ phải nằm giữa ngày nhận và ngày trả phòng của đoạn này — thả vào ngày ở giữa kỳ ở.", "error");
       return false;
     }
-    try {
-      window.sessionStorage.setItem(
-        "pms-split-prefill",
-        JSON.stringify({ reservationId: res.id, splitDate, splitTypeId }),
-      );
-    } catch {
-      // Khong luu duoc yeu cau thi van mo chi tiet, le tan bam Tach ky tay.
-    }
+    // FREEZE2-20261217: mo thang Quick Edit tai Lich phong, doan moi
+    // dinh san loai/phong/ngay chuyen — khong vong qua chi tiet nua.
+    setQuickEditReadOnlyReason(undefined);
+    setQuickEditInitialSplit({ roomTypeId: splitTypeId, roomNumber: splitRoomNumber, fromDate: splitDate });
+    setQuickEditId(res.id);
     showToast(
-      `Đơn đang ở không kéo cả kỳ sang loại khác được — mở Tách kỳ: các đêm đã ở giữ ${typeName(res.roomTypeId)}, từ ${splitDate.split("-").reverse().join("/")} chuyển sang ${typeName(splitTypeId)}.`,
+      `Đơn đang ở: các đêm đã ở giữ ${typeName(res.roomTypeId)}, từ ${splitDate.split("-").reverse().join("/")} chuyển sang ${typeName(splitTypeId)} — kiểm tra rồi SAVE UPDATES.`,
       "success",
     );
-    router.push(`/${HOTEL_ID}/reservations/${res.id}`);
     return true;
   }
 
@@ -965,7 +1052,7 @@ export default function StaffCalendar() {
       // CASE2FIX2-20261213: don kenh doi loai cung so dem giu tong tien kenh.
       const channelPreserved = channelSameNights(res, res.checkIn, res.checkOut);
       if (!channelPreserved && bd.grandTotal !== res.totalAmount) {
-        const choice = await askPriceChoice(`Đổi sang loại phòng mới, tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal);
+        const choice = await askPriceChoice(`Đổi sang loại phòng mới, tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal, res);
         if (!choice) return;
         if (choice === "charge") newTotal = bd.grandTotal;
       }
@@ -1133,7 +1220,7 @@ export default function StaffCalendar() {
         );
         return;
       }
-      openSplitFromCalendar(res, splitDate, dropRoom.roomTypeId);
+      openSplitFromCalendar(res, splitDate, dropRoom.roomTypeId, roomNumber);
       return;
     }
     // Doan tach ky keo doi ngay pha noi ngay voi doan ke: chan o lich
@@ -1175,7 +1262,7 @@ export default function StaffCalendar() {
       if (stayErrNew) { showToast(stayErrNew, "error"); return; }
       const channelPreserved = channelSameNights(res, newCheckIn, newCheckOut);
       if (!channelPreserved && bd.grandTotal !== res.totalAmount) {
-        const choice = await askPriceChoice(`Kéo sang loại phòng mới, tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal);
+        const choice = await askPriceChoice(`Kéo sang loại phòng mới, tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal, res);
         if (!choice) return;
         if (choice === "charge") newTotal = bd.grandTotal;
       }
@@ -1199,7 +1286,7 @@ export default function StaffCalendar() {
       const stayErrDrag = stayLengthError(restrictions, plan.id, newCheckIn, nightsBetween(newCheckIn, newCheckOut));
       if (stayErrDrag) { showToast(stayErrDrag, "error"); return; }
       if (bd.grandTotal !== res.totalAmount) {
-        const choice = await askPriceChoice(`Đổi ngày: tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal);
+        const choice = await askPriceChoice(`Đổi ngày: tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal, res);
         if (!choice) return;
         if (choice === "charge") newTotal = bd.grandTotal;
       }
@@ -1366,21 +1453,49 @@ export default function StaffCalendar() {
     return true;
   }
 
-  // ---------- go phong da gan (POPUP2, kieu Cloudbeds "Un-assign room") ----------
-  // Chi go khi khach chua den (pending/confirmed): khach dang o thi khong go duoc.
+  // ---------- go phong da gan (SPLITICON2, Cloudbeds "Un-assign room") ----------
+  // Chi truoc khi khach den va phong chua khoa. Don kenh chi go so phong
+  // vat ly trong PMS; loai phong/ngay/tien tren kenh khong doi.
   async function unassignRoom(id: string) {
     const r = reservations.find((x) => x.id === id);
     if (!r || r.roomNumbers.length === 0) return;
-    if (!(await askConfirm(`Gỡ phòng ${r.roomNumbers.join(", ")} khỏi đơn ${r.id} của ${r.guestName}?`, "Gỡ phòng"))) return;
-    const { data: fresh } = await supabase.from("reservations").select("status, check_in, check_out").eq("id", id).maybeSingle();
-    if (!fresh || fresh.status !== r.status || fresh.check_in !== r.checkIn || fresh.check_out !== r.checkOut) {
-      showToast("Đơn này vừa bị thay đổi ở tab/màn hình khác — tải lại Lịch phòng rồi gỡ phòng lại.", "error");
+    if (r.status === "in_house") { showToast("Khách đang ở phòng này — muốn đổi phòng thì kéo sang phòng khác/Tách kỳ, không gỡ trống phòng.", "error"); return; }
+    if (r.status !== "pending" && r.status !== "confirmed") { showToast("Đơn đã kết thúc — giữ số phòng làm lịch sử, không gỡ nữa.", "error"); return; }
+    const locked = r.roomNumbers.filter((n) => isLocked(r.id, n));
+    if (locked.length > 0) { showToast(`Phòng ${locked.join(", ")} đang khoá — mở khoá trước rồi mới gỡ phòng được.`, "error"); return; }
+    const roomsLabel = r.roomNumbers.join(", ");
+    const channelNote = isTrueChannelBooking(r)
+      ? " Đơn kênh chỉ gỡ số phòng vật lý trong PMS, không đổi loại phòng/ngày/tiền trên kênh; gán lại phòng cùng loại trước khi nhận phòng."
+      : " Phải gán lại phòng trước khi nhận phòng.";
+    if (!(await askConfirm(`Gỡ phòng ${roomsLabel} khỏi đơn ${r.id} của ${r.guestName}? Đơn vẫn giữ loại phòng, ngày và tiền; chỉ bỏ số phòng vật lý.${channelNote}`, "Gỡ phòng"))) return;
+    const [{ data: fresh, error: freshErr }, { data: freshRooms, error: roomsErr }] = await Promise.all([
+      supabase.from("reservations").select("status, check_in, check_out").eq("id", id).maybeSingle(),
+      supabase.from("reservation_rooms").select("room_number, locked").eq("reservation_id", id),
+    ]);
+    const freshNumbers = (freshRooms ?? []).map((x) => x.room_number).sort();
+    if (freshErr || roomsErr || !fresh || fresh.status !== r.status || fresh.check_in !== r.checkIn || fresh.check_out !== r.checkOut
+      || freshNumbers.join(",") !== [...r.roomNumbers].sort().join(",") || (freshRooms ?? []).some((x) => x.locked)) {
+      showToast("Đơn/phòng này vừa bị thay đổi hoặc vừa được khoá ở tab/màn hình khác — tải lại Lịch phòng rồi gỡ phòng lại.", "error");
       return;
     }
-    const { error } = await supabase.from("reservation_rooms").delete().eq("reservation_id", id);
+    const { data: deleted, error } = await supabase.from("reservation_rooms").delete().eq("reservation_id", id).select("room_number");
     if (error) { showToast("Gỡ phòng không thành công: " + error.message, "error"); return; }
+    if (!deleted || deleted.length !== r.roomNumbers.length) {
+      showToast("Gỡ phòng chưa trọn — tải lại Lịch phòng để đối chiếu số phòng còn gán.", "error");
+      return;
+    }
     setReservations((prev) => prev.map((x) => (x.id === id ? { ...x, roomNumbers: [] } : x)));
-    showToast(`Đã gỡ phòng ${r.roomNumbers.join(", ")} khỏi đơn.`, "success");
+    setLockedSet((prev) => {
+      const next = new Set(prev);
+      for (const n of r.roomNumbers) next.delete(`${id}|${n}`);
+      return next;
+    });
+    writeAuditLog({
+      hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "booking_updated", entityType: "reservation", entityId: id,
+      summary: `Gỡ phòng ${roomsLabel} khỏi đơn ${r.guestName} · ${r.checkIn.split("-").reverse().join("/")} → ${r.checkOut.split("-").reverse().join("/")}`,
+      details: { reservationId: id, guestName: r.guestName, unassignedRooms: r.roomNumbers, status: r.status, channelBooking: isTrueChannelBooking(r) },
+    });
+    showToast(`Đã gỡ phòng ${roomsLabel}. Đơn đang chưa gán phòng — gán lại trước khi nhận phòng.`, "success");
   }
 
   // ---------- derived display data ----------
@@ -1863,7 +1978,7 @@ export default function StaffCalendar() {
                     </div>
                   )}
                   {!collapsedTypes[g.typeId] && g.rooms.map((room) => (
-                    <div key={room.number} style={{ height: 34 }} className="flex items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-2">
+                    <div key={room.number} style={{ height: 37 }} className="flex items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-2">
                       <div className="whitespace-nowrap text-sm font-medium text-ink">{room.number}</div>
                       <span className="shrink-0 text-danger">*</span>
                     </div>
@@ -1878,7 +1993,12 @@ export default function StaffCalendar() {
                   <span className="h-2.5 w-7 shrink-0 bg-[#2aa76d]" style={{ clipPath: "polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%)" }} />
                   <span>Đang ở</span>
                 </div>
-                <div><span className="rounded-full bg-ink px-1.5 py-0.5 font-bold text-white">1/2</span> đoạn tách kỳ · rê chuột sáng cả kỳ</div>
+                <div className="flex items-center gap-1.5">
+                  <span className="relative h-2.5 w-7 shrink-0 overflow-hidden bg-[#4aa8de]" style={{ clipPath: "polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%)" }}>
+                    <span className="absolute bottom-0 right-0 top-0 bg-black" style={{ width: 8, clipPath: "polygon(100% 0, calc(100% - 2px) 0, 2px 100%, 4px 100%)" }} />
+                  </span>
+                  <span>Viền đen = chỗ chuyển đoạn tách kỳ · bấm Show Split</span>
+                </div>
               </div>
             </div>
             {/* ===== VUNG NGAY (cuon ngang) ===== */}
@@ -1961,7 +2081,7 @@ export default function StaffCalendar() {
                                 setSpotAnchor({ x: e.clientX, y: e.clientY });
                               }
                             }}
-                            style={{ height: 34 }}
+                            style={{ height: 37 }}
                             className={`relative border-b border-l border-[var(--nui-bg)] ${
                               assigningBooking &&
                               day >= assigningBooking.checkIn &&
@@ -1994,7 +2114,7 @@ export default function StaffCalendar() {
                                     title={`${b.kind === "out_of_order" ? "Phòng hỏng" : "Tạm đóng"} · ${b.from} → ${b.to} · ${b.reason} (bấm để xem / xoá)`}
                                     className={`absolute z-[5] flex cursor-pointer items-center gap-1 overflow-hidden whitespace-nowrap pl-3 pr-1.5 text-[11px] font-medium text-white transition hover:brightness-95 active:scale-[0.99] active:brightness-90 ${b.kind === "out_of_order" ? "bg-muted" : "bg-muted"}`}
                                     style={{
-                                      top: 3, height: 27,
+                                      top: 3.5, height: 30,
                                       left: startsMid ? "calc(50% - 5px)" : "2px",
                                       width: `calc(${spanCells * 100}% ${startsMid ? (endsMid ? "+ 9px" : "+ 3px") : (endsMid ? "+ 2px" : "- 4px")})`,
                                       clipPath: `polygon(${startIdx < 0 ? "0" : "12px"} 0, 100% 0, calc(100% - ${endIdx > days.length ? "0px" : "12px"}) 100%, 0 100%)`,
@@ -2023,7 +2143,7 @@ export default function StaffCalendar() {
                                     title={`Đang giữ cho ${h.guestName || "khách"} · ${h.from} → ${h.to} · hết hạn ${new Date(h.expiresAt).toLocaleString("vi-VN")} (bấm để tạo đơn / hủy giữ)`}
                                     className="absolute z-[6] flex cursor-pointer items-center overflow-hidden whitespace-nowrap bg-warning-soft pl-3 pr-1.5 text-[11px] font-medium text-warning shadow-[inset_0_0_0_1px_var(--cb-warning,#f59e0b)] transition hover:brightness-95 active:scale-[0.99] active:brightness-90"
                                     style={{
-                                      top: 3, height: 27,
+                                      top: 3.5, height: 30,
                                       left: startsMid ? "calc(50% - 5px)" : "2px",
                                       width: `calc(${spanCells * 100}% ${startsMid ? (endsMid ? "+ 9px" : "+ 3px") : (endsMid ? "+ 2px" : "- 4px")})`,
                                       clipPath: `polygon(${startIdx < 0 ? "0" : "12px"} 0, 100% 0, calc(100% - ${endIdx > days.length ? "0px" : "12px"}) 100%, 0 100%)`,
@@ -2058,12 +2178,13 @@ export default function StaffCalendar() {
                                     isSplit={!!splitMeta}
                                     splitLabel={splitMeta?.label}
                                     splitDetail={splitMeta?.detail}
+                                    splitEdgeStart={!!splitMeta?.hasPrev}
+                                    splitEdgeEnd={!!splitMeta?.hasNext}
                                     roomNumber={room.number}
                                     startsBeforeWindow={startIdx < 0}
                                     endsAfterWindow={endIdx >= days.length}
-                                    splitHighlighted={!!r.splitStayId && hoverSplitId === r.splitStayId}
-                                    splitMuted={!!hoverSplitId && hoverSplitId !== r.splitStayId}
-                                    onSplitHover={(hovering) => setHoverSplitId(hovering && r.splitStayId ? r.splitStayId : null)}
+                                    splitHighlighted={!!r.splitStayId && shownSplitId === r.splitStayId}
+                                    splitMuted={!!shownSplitId && shownSplitId !== r.splitStayId}
                                     span={spanCells}
                                     lane={0}
                                     locked={isLocked(r.id, room.number)}
@@ -2118,7 +2239,7 @@ export default function StaffCalendar() {
                                 : !segmentDateGuard(ghostRes, gIn, gOut) && validateDrop(availData, ghostRes, room.number, gIn, gOut, todayStr, restrictions, dragging.roomNumber ?? undefined).ok; // CASE15FIX-20261213
                               return (
                                 <div
-                                  className={`pointer-events-none absolute top-[3px] z-20 flex h-[27px] items-center overflow-hidden whitespace-nowrap pl-3 pr-2 text-[11px] font-semibold leading-tight opacity-85 ${gOk ? "bg-primary-soft text-primary shadow-[inset_0_0_0_2px_var(--cb-blue,#2563eb)]" : "bg-danger-soft text-danger shadow-[inset_0_0_0_2px_var(--cb-danger,#e5484d)]"}`}
+                                  className={`pointer-events-none absolute top-[3.5px] z-20 flex h-[30px] items-center overflow-hidden whitespace-nowrap pl-3 pr-2 text-[11px] font-semibold leading-tight opacity-85 ${gOk ? "bg-primary-soft text-primary shadow-[inset_0_0_0_2px_var(--cb-blue,#2563eb)]" : "bg-danger-soft text-danger shadow-[inset_0_0_0_2px_var(--cb-danger,#e5484d)]"}`}
                                   style={{
                                     left: gStartsMid ? "calc(50% - 5px)" : "2px",
                                     width: `calc(${gSpan * 100}% ${gStartsMid ? (gEndsMid ? "+ 9px" : "+ 3px") : (gEndsMid ? "+ 2px" : "- 4px")})`,
@@ -2195,6 +2316,9 @@ export default function StaffCalendar() {
           onClose={closePopup}
           onSetStatus={setStatus}
           canCheckOut={!nextSegment(selected, reservations) && !(selected.splitStayId && reservations.some((x) => x.id !== selected.id && x.splitStayId === selected.splitStayId && x.status !== "cancelled" && x.status !== "no_show" && ((x.splitIndex ?? 0) > (selected.splitIndex ?? 0) || x.checkIn >= selected.checkOut)))}
+          splitInfo={selectedSplitTotals ? { label: `${selectedSplitIndex + 1}/${selectedSplitSegments.length}`, total: selectedSplitTotals.total, balance: selectedSplitTotals.balance } : undefined}
+          onShowSplit={showSplit}
+          onQuickEdit={openQuickEdit}
           onUnassignRoom={unassignRoom}
           lockedRooms={selected ? selected.roomNumbers.filter((n) => isLocked(selected.id, n)) : []}
           onToggleLock={(roomNumber) => { if (selected) toggleLock(selected.id, roomNumber); }}
@@ -2208,6 +2332,63 @@ export default function StaffCalendar() {
               setPendingRoom(first ? first.number : null);
             }
             setSpotAnchor(null);
+          }}
+        />
+      )}
+      {quickEditId && reservations.find((x) => x.id === quickEditId) && (
+        <QuickEditDialog
+          hotelId={HOTEL_ID} accountId={ACCOUNT_ID}
+          reservation={reservations.find((x) => x.id === quickEditId)!}
+          reservations={reservations} folioItems={folioItems} rooms={rooms}
+          typeNames={typeNames} plans={planObjs} overrides={priceOverrides}
+          basePeriods={basePeriods} restrictions={restrictions} availData={availData}
+          currency={currency} today={todayStr} readOnlyReason={quickEditReadOnlyReason}
+          canOverride={myRole === "admin" && !isTrueChannelBooking(reservations.find((x) => x.id === quickEditId)!)}
+          initialSplit={quickEditInitialSplit}
+          onClose={() => { setQuickEditId(null); setQuickEditInitialSplit(undefined); }}
+          onCombined={(segments, removedIds, combinedFolio) => {
+            const byId = new Map(segments.map((x) => [x.id, x]));
+            setReservations((prev) => prev.map((x) => {
+              if (removedIds.includes(x.id))
+                return { ...x, status: "cancelled" as Reservation["status"], roomNumbers: [], splitStayId: undefined, splitIndex: undefined };
+              return byId.get(x.id) ?? x;
+            }));
+            setFolioItems((prev) => {
+              const map = new Map(prev.map((f) => [f.id, f]));
+              for (const f of combinedFolio) map.set(f.id, f);
+              return [...map.values()];
+            });
+            setShownSplitId(segments.length > 1 ? segments[0].splitStayId ?? null : null);
+          }}
+          onQuickEditSaved={(segments, removedIds, quickFolio) => {
+            const byId = new Map(segments.map((x) => [x.id, x]));
+            setReservations((prev) => [
+              ...prev.map((x) => {
+                if (removedIds.includes(x.id))
+                  return { ...x, status: "cancelled" as Reservation["status"], roomNumbers: [], splitStayId: undefined, splitIndex: undefined };
+                return byId.get(x.id) ?? x;
+              }),
+              ...segments.filter((x) => !prev.some((p) => p.id === x.id)),
+            ]);
+            setFolioItems((prev) => {
+              const map = new Map(prev.map((f) => [f.id, f]));
+              for (const f of quickFolio) map.set(f.id, f);
+              return [...map.values()];
+            });
+            setShownSplitId(segments.length > 1 ? segments[0].splitStayId ?? null : null);
+          }}
+          onSaved={(updated, created, transfers, indexShift) => {
+            setReservations((prev) => [
+              ...prev.map((x) => {
+                if (x.id === updated.id) return updated;
+                if (updated.splitStayId && x.splitStayId === updated.splitStayId && (x.splitIndex ?? 0) > (updated.splitIndex ?? 0))
+                  return { ...x, splitIndex: (x.splitIndex ?? 0) + indexShift };
+                return x;
+              }),
+              ...created,
+            ]);
+            setFolioItems((prev) => [...prev, ...transfers]);
+            setShownSplitId(updated.splitStayId ?? null);
           }}
         />
       )}
@@ -2229,7 +2410,7 @@ export default function StaffCalendar() {
             </div>
             <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r(null); }} className="cb-btn-ghost px-4 py-2 text-sm">Huỷ</button>
-              <button onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r("override"); }} className="cb-btn-primary px-4 py-2 text-sm">Override · giữ giá cũ</button>
+              <button disabled={!priceChoiceReq.canOverride} title={priceChoiceReq.canOverride ? undefined : "Chỉ admin mới Override được, và chỉ với đơn trực tiếp"} onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r("override"); }} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">Override · giữ giá cũ</button>
               <button onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r("charge"); }} className="cb-btn-primary px-4 py-2 text-sm">{priceChoiceReq.newTotal > priceChoiceReq.oldTotal ? "+ tiền" : "Áp giá mới"}</button>
             </div>
           </div>
