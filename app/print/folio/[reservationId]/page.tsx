@@ -1,3 +1,4 @@
+// POSTFIX1-20261218 — so du am in theo nguon tien thua (kenh khong hoan khach tai quay).
 // FOLIOFIX5-20261216 — in dung Folio/bo loc da chon, tong dong loc + tong Folio chinh xac.
 // FOLIOFIX4-20261216 — in dung Folio/bo loc da chon, AR theo Folio, tien chinh xac, Debit gom VAT.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -11,9 +12,9 @@
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
-import { formatMoneyExact } from "@/lib/money"; // FOLIOFIX4-20261216
+import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 import { fetchAllPages } from "@/lib/paged-query"; // FOLIOFIX4-20261216
-import { allocateRoomCharges, roomChargeFolioId, roomChargeTotalForFolio } from "@/lib/room-charge-folio"; // CASE37FIX-20261215
+import { allocateRoomCharges, roomChargeFolioId, roomChargeTotalForFolio, sortFolios } from "@/lib/room-charge-folio"; // CASE37FIX-20261215
 import {
   applyNightlyRates,
   computeTaxLines,
@@ -51,9 +52,9 @@ const addDays = (iso: string, n: number) => {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
 };
 // Chia deu tong don cho cac dem, phan le don vao dem cuoi (giong trang chi tiet khi khong co goi gia).
-const splitNights = (total: number, n: number, checkIn: string): { date: string; price: number | null }[] => {
-  const base = Math.floor(total / Math.max(1, n));
-  return Array.from({ length: n }, (_, i) => ({ date: addDays(checkIn, i), price: i === n - 1 ? total - base * (n - 1) : base }));
+const splitNights = (total: number, n: number, checkIn: string, currency = "VND"): { date: string; price: number | null }[] => { // CURR3-20261218
+  const base = roundMoney(total / Math.max(1, n), currency);
+  return Array.from({ length: n }, (_, i) => ({ date: addDays(checkIn, i), price: i === n - 1 ? roundMoney(total - base * (n - 1), currency) : base }));
 };
 
 export default function FolioPrintPage() {
@@ -63,7 +64,7 @@ export default function FolioPrintPage() {
   const [res, setRes] = useState<ResInfo | null>(null);
   const [rooms, setRooms] = useState<string[]>([]);
   const [items, setItems] = useState<ItemRow[]>([]);
-  const [folios, setFolios] = useState<{ id: string; name: string }[]>([]); // CASE37FIX-20261215
+  const [folios, setFolios] = useState<{ id: string; name: string; createdAt?: string }[]>([]); // CASE37FIX-20261215
   const [transferred, setTransferred] = useState(0);
   const [transferredChannel, setTransferredChannel] = useState(0);
   const [arEntries, setArEntries] = useState<{ id?: string; amount: number; debtor_type?: string | null; folio_id?: string | null; folio_name?: string | null; created_at?: string | null }[]>([]); // FOLIOFIX4-20261216
@@ -87,12 +88,15 @@ export default function FolioPrintPage() {
       // FIN2 — gia tung dem de tinh VAT8 (giong trang chi tiet): co goi gia
       // thi dung priceBreakdown, khong co thi chia deu tong don.
       let nights2: { date: string; price: number | null }[] = [];
+      let printCurrency = "VND"; // CURR3-20261218
       const planId = data.rate_plan_id as string | null;
       if (planId) {
-        const [plansRes, baseRes] = await Promise.all([
+        const [plansRes, baseRes, hotelCurRes] = await Promise.all([
           supabase.from("rate_plans").select("*").eq("hotel_id", data.hotel_id),
           supabase.from("base_rate_periods").select("*").eq("hotel_id", data.hotel_id),
+          supabase.from("hotels").select("currency").eq("id", data.hotel_id).maybeSingle(), // CURR3-20261218
         ]);
+        printCurrency = (hotelCurRes.data?.currency as string | undefined) ?? "VND";
         const dbPlans: RatePlan[] = (plansRes.data ?? []).map((row) => ({
           id: row.id, channelCode: row.channel_code, roomTypeId: row.room_type_id, name: row.name,
           cancellationPolicy: row.cancellation_policy as RatePlan["cancellationPolicy"], prices: {},
@@ -113,7 +117,7 @@ export default function FolioPrintPage() {
               const plan = dbPlans.find((p) => p.id === row.rate_plan_id);
               if (!plan) continue;
               if (!plan.derivedFromId) plan.prices[row.date] = Number(row.price);
-              else if (resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods) !== Number(row.price)) overrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
+              else if (resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods, printCurrency) !== Number(row.price)) overrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
             }
             if (!page || page.length < 1000) break;
           }
@@ -121,14 +125,14 @@ export default function FolioPrintPage() {
         const plan = dbPlans.find((p) => p.id === planId);
         if (plan) {
           const bd = applyNightlyRates(
-            priceBreakdown(plan, dbPlans, data.check_in, data.check_out, (data.adults as number | null) ?? Math.max(1, ((data.adults as number | null) ?? 0) + ((data.children as number | null) ?? 0)), (data.children as number | null) ?? 0, overrides, basePeriods),
+            priceBreakdown(plan, dbPlans, data.check_in, data.check_out, (data.adults as number | null) ?? Math.max(1, ((data.adults as number | null) ?? 0) + ((data.children as number | null) ?? 0)), (data.children as number | null) ?? 0, overrides, basePeriods, printCurrency),
             (data.nightly_rates as Record<string, number> | null) ?? undefined,
           );
           if (bd.unpriced.length === 0) nights2 = bd.perNight.map((n) => ({ date: n.date, price: n.price }));
         }
       }
-      if (nights2.length === 0) nights2 = splitNights(Number(data.total_amount), nightsCount, data.check_in);
-      setRoomNights(allocateRoomCharges(Number(data.total_amount), nights2)); // CASE37FIX-20261215
+      if (nights2.length === 0) nights2 = splitNights(Number(data.total_amount), nightsCount, data.check_in, printCurrency);
+      setRoomNights(allocateRoomCharges(Number(data.total_amount), nights2, printCurrency)); // CASE37FIX-20261215
       const [h, rr, fi, ar, fo] = await Promise.all([ // CASE37FIX-20261215
         supabase.from("hotels").select("name, address, profile, currency, business_date").eq("id", data.hotel_id).single(),
         supabase.from("reservation_rooms").select("room_number").eq("reservation_id", resId),
@@ -143,7 +147,7 @@ export default function FolioPrintPage() {
       }
       setRooms((rr.data ?? []).map((x) => x.room_number));
       setItems((fi.data ?? []) as ItemRow[]);
-      setFolios((fo.data ?? []) as { id: string; name: string }[]); // CASE37FIX-20261215
+      setFolios(((fo.data ?? []) as { id: string; name: string; created_at?: string }[]).map((f) => ({ id: f.id, name: f.name, createdAt: f.created_at }))); // FREEZE1-20261217
       setArEntries((ar.data ?? []) as any); setTransferred((ar.data ?? []).reduce((a, x: any) => a + Number(x.amount), 0)); setTransferredChannel((ar.data ?? []).filter((a: any) => a.debtor_type === "channel").reduce((a, x: any) => a + Number(x.amount), 0));
     })();
   }, [resId]);
@@ -166,12 +170,12 @@ export default function FolioPrintPage() {
     taxAmount: f.tax_amount ?? undefined, taxCode: f.tax_code ?? undefined, postedAt: f.posted_at ?? undefined, folioId: f.folio_id ?? undefined, paymentSource: (f.payment_source ?? undefined) as FolioItem["paymentSource"], originalItemId: f.original_item_id ?? undefined, adjustmentTarget: (f.adjustment_target ?? undefined) as FolioItem["adjustmentTarget"], // FOLIOFIX4-20261216
   }));
   const terminal = terminalFolioTotals /* CASE6FIX-20261213 */({ id: resId, status: res.status, channelCode: res.channel_code ?? "", checkIn: res.check_in, checkOut: res.check_out, totalAmount: res.total_amount, paidAmount: res.paid_amount, transferredAmount: transferred, channexBookingId: res.channex_booking_id ?? undefined, paymentCollector: (res.payment_collector ?? "hotel_collect") as Reservation["paymentCollector"], groupId: res.group_id ?? undefined } as Reservation, folioForTax);
-  const tax = computeTaxLines({ booking: { taxSnapshot: snap, totalAmount: res.total_amount } as Reservation, items: terminal.isTerminal ? terminalChargeItems(folioForTax) : folioForTax, nightlyPrices: terminal.isTerminal ? roomNights.filter((n) => folioForTax.some((f) => f.kind === "room" && f.postedAt && f.date === n.date)) : roomNights });
+  const tax = computeTaxLines({ booking: { taxSnapshot: snap, totalAmount: res.total_amount } as Reservation, items: terminal.isTerminal ? terminalChargeItems(folioForTax) : folioForTax, nightlyPrices: terminal.isTerminal ? roomNights.filter((n) => folioForTax.some((f) => f.kind === "room" && f.postedAt && f.date === n.date)) : roomNights, currency: hotel?.currency ?? "VND" });
   const totalDue = terminal.isTerminal ? terminal.totalDue : res.total_amount + extras + tax.vatService + tax.roomExclusive;
   const balance = terminal.isTerminal ? terminal.balance : totalDue - res.paid_amount - transferred;
-  const payBreakdown = paymentBreakdown({ id: resId, status: res.status, channelCode: res.channel_code ?? "", checkIn: res.check_in, checkOut: res.check_out, totalAmount: res.total_amount, paidAmount: res.paid_amount, paymentCollector: (res.payment_collector ?? "hotel_collect") as Reservation["paymentCollector"] } as Reservation, totalDue, folioForTax, transferred, transferredChannel); // CASE38FIX-20261215
+  const payBreakdown = paymentBreakdown({ id: resId, status: res.status, channelCode: res.channel_code ?? "", checkIn: res.check_in, checkOut: res.check_out, totalAmount: res.total_amount, paidAmount: res.paid_amount, paymentCollector: (res.payment_collector ?? "hotel_collect") as Reservation["paymentCollector"] } as Reservation, totalDue, folioForTax, transferred, transferredChannel, hotel?.currency ?? "VND"); // CASE38FIX-20261215
   // CASE37FIX-20261215: so du tung folio (tong cac folio = tong don).
-  const folioList = folios.length > 0 ? [...folios].sort((a, b) => (a.name === "Folio 1" ? -1 : b.name === "Folio 1" ? 1 : 0)) : [{ id: "default", name: "Folio 1" }]; // FOLIOFIX5-20261216
+  const folioList = folios.length > 0 ? sortFolios(folios) : [{ id: "default", name: "Folio 1" }]; // FREEZE1-20261217
   const firstFolioId = folioList[0].id;
   const folioBalance = (fid: string) => {
     const fItems = live.filter((f) => (f.folio_id ?? firstFolioId) === fid);
@@ -186,15 +190,15 @@ export default function FolioPrintPage() {
     const charges = fItems.filter((f) => !f.method && f.kind !== "room").reduce((a, f) => a + f.amount, 0);
     const vat = folioServiceVatTotal(folioForTax.filter((f) => (f.folioId ?? firstFolioId) === fid)); // FOLIOFIX5-20261216
     const roomExc = fid === firstFolioId
-      ? tax.roomExclusive - folioList.filter((f) => f.id !== firstFolioId).reduce((a, f) => a + (res.total_amount > 0 ? Math.round((tax.roomExclusive * roomChargeTotalForFolio(roomNights, folioForTax, f.id, firstFolioId)) / res.total_amount) : 0), 0)
-      : res.total_amount > 0 ? Math.round((tax.roomExclusive * room) / res.total_amount) : 0;
+      ? tax.roomExclusive - folioList.filter((f) => f.id !== firstFolioId).reduce((a, f) => a + (res.total_amount > 0 ? roundMoney((tax.roomExclusive * roomChargeTotalForFolio(roomNights, folioForTax, f.id, firstFolioId)) / res.total_amount, hotel?.currency ?? "VND") : 0), 0)
+      : res.total_amount > 0 ? roundMoney((tax.roomExclusive * room) / res.total_amount, hotel?.currency ?? "VND") : 0;
     return room + charges + vat + roomExc - paid - transferredHere;
   };
   const roomExcForFolio = (fid: string) => {
     const room = roomChargeTotalForFolio(roomNights, folioForTax, fid, firstFolioId);
     return fid === firstFolioId
-      ? tax.roomExclusive - folioList.filter((f) => f.id !== firstFolioId).reduce((a, f) => a + (res.total_amount > 0 ? Math.round((tax.roomExclusive * roomChargeTotalForFolio(roomNights, folioForTax, f.id, firstFolioId)) / res.total_amount) : 0), 0)
-      : res.total_amount > 0 ? Math.round((tax.roomExclusive * room) / res.total_amount) : 0;
+      ? tax.roomExclusive - folioList.filter((f) => f.id !== firstFolioId).reduce((a, f) => a + (res.total_amount > 0 ? roundMoney((tax.roomExclusive * roomChargeTotalForFolio(roomNights, folioForTax, f.id, firstFolioId)) / res.total_amount, hotel?.currency ?? "VND") : 0), 0)
+      : res.total_amount > 0 ? roundMoney((tax.roomExclusive * room) / res.total_amount, hotel?.currency ?? "VND") : 0;
   };
   const folioChargeTotal = (fid: string) => { // FOLIOFIX5-20261216
     const fItems = live.filter((f) => (f.folio_id ?? firstFolioId) === fid);
@@ -249,7 +253,7 @@ export default function FolioPrintPage() {
   const filteredAr = arEntries.filter((a) => scopeFolioIds.includes(a.folio_id ?? firstFolioId) && rowMatches(arDate(a), arLabel(a), "", false, a.created_at, "Chuyển phải thu"));
   const filteredDebit = (terminal.isTerminal ? filteredItems.filter((f) => !f.voided && f.kind === "room").reduce((a, f) => a + f.amount, 0) : filteredRoomRows.reduce((a, n) => a + n.amount, 0)) + filteredItems.filter((f) => !f.voided && !f.method && f.kind !== "room").reduce((a, f) => a + (f.kind === "service" || (f.kind === "adjustment" && !isRoomAdjustment({ kind: "adjustment", label: f.label, adjustmentTarget: (f.adjustment_target ?? undefined) as any })) ? f.amount + (f.tax_amount ?? 0) : f.amount), 0); // FOLIOFIX5-20261216
   const filteredCredit = filteredItems.filter((f) => !f.voided && f.method && f.method !== "direct_bill").reduce((a, f) => a + f.amount, 0) + filteredAr.reduce((a, x) => a + Number(x.amount), 0);
-  const scopeTax = computeTaxLines({ booking: { taxSnapshot: snap, totalAmount: res.total_amount } as Reservation, items: terminal.isTerminal ? terminalChargeItems(scopeFolioForTax) : scopeFolioForTax, nightlyPrices: roomNights.filter((n) => scopeFolioIds.includes(roomChargeFolioId(folioForTax, n.date, firstFolioId)) && (!terminal.isTerminal || folioForTax.some((f) => f.kind === "room" && f.postedAt && f.date === n.date))) }); // FOLIOFIX5-20261216
+  const scopeTax = computeTaxLines({ booking: { taxSnapshot: snap, totalAmount: res.total_amount } as Reservation, items: terminal.isTerminal ? terminalChargeItems(scopeFolioForTax) : scopeFolioForTax, nightlyPrices: roomNights.filter((n) => scopeFolioIds.includes(roomChargeFolioId(folioForTax, n.date, firstFolioId)) && (!terminal.isTerminal || folioForTax.some((f) => f.kind === "room" && f.postedAt && f.date === n.date))), currency: hotel?.currency ?? "VND" }); // FOLIOFIX5-20261216
   const scopeRoomExclusive = terminal.isTerminal ? 0 : printFolios.reduce((a, f) => a + roomExcForFolio(f.id), 0);
   const scopeLabel = selectedFolioId ? (printFolios[0]?.name ?? selectedFolioName ?? "Folio đã chọn") : "Tất cả Folio";
   const filterLabel = [txFilter === "posted" ? "Chỉ dòng đã ghi" : txFilter === "pending" ? "Chỉ dòng chờ ghi" : "Mọi dòng", auditFilter ? "gồm dòng đã huỷ" : "không gồm dòng đã huỷ", fromFilter || toFilter ? `${fromFilter ? fmtDate(fromFilter) : "…"} → ${toFilter ? fmtDate(toFilter) : "…"}` : "", qFilter ? `tìm “${search.get("q")}”` : "", groupFilter !== "none" ? `nhóm: ${groupFilter}` : ""].filter(Boolean).join(" · ");
@@ -327,7 +331,7 @@ export default function FolioPrintPage() {
         </>)}
         {scopeRefund > 0 && (<div className="flex justify-between"><span className="text-muted">Đã hoàn (đã trừ trong Đã thanh toán)</span><span className="font-semibold text-danger">{fmt(scopeRefund)}</span></div>)}
         {scopeTransferred > 0 && (<div className="flex justify-between"><span className="text-muted">Đã chuyển sang phải thu</span><span className="font-semibold">{fmt(scopeTransferred)}</span></div>)}
-        <div className="flex justify-between border-t border-line pt-1.5"><span className="font-semibold">{res.status === "checked_out" && res.payment_collector === "channel_collect" && scopeBalance > 0 ? "Kênh còn phải trả" : "Còn nợ (Balance Due)"}</span><span className="font-bold">{scopeBalance > 0 ? fmt(scopeBalance) : scopeBalance < 0 ? `Cần hoàn khách ${fmt(-scopeBalance)}` : "Đã thanh toán đủ"}</span></div>
+        <div className="flex justify-between border-t border-line pt-1.5"><span className="font-semibold">{res.status === "checked_out" && res.payment_collector === "channel_collect" && scopeBalance > 0 ? "Kênh còn phải trả" : "Còn nợ (Balance Due)"}</span><span className="font-bold">{scopeBalance > 0 ? fmt(scopeBalance) : scopeBalance < 0 ? (payBreakdown.channelExcess > 0 && payBreakdown.counterExcess <= 0 ? `Tiền kênh dư chờ xử lý ${fmt(-scopeBalance)} — không hoàn khách tại quầy` : payBreakdown.channelExcess > 0 ? `Thừa tiền chờ xử lý ${fmt(-scopeBalance)} — tiền kênh không hoàn tại quầy, xem nguồn tiền ở trên` : `Cần hoàn khách ${fmt(-scopeBalance)}`) : "Đã thanh toán đủ"}</span></div>
         <p className="text-xs text-muted">Dòng dịch vụ/điều chỉnh ở bảng trên đã gồm VAT. Tổng kết theo toàn bộ {scopeLabel}; hai dòng tổng Debit/Credit ngay trên chỉ tính các dòng khớp bộ lọc đang in.</p>
       </div>
       <div className="mt-10 grid grid-cols-2 gap-8 text-center text-sm">

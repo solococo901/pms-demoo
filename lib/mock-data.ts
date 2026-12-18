@@ -1,4 +1,5 @@
-// FOLIOFIX4-20261216 — nguon tien, dong thu goc va loai dieu chinh co cau truc.
+// CURR3-20261218 — applyFormula tron theo so le tien te (VND tron nghin, USD 2 le).
+import { currencyDecimals, roundMoney } from "@/lib/money";
 // REG40FIX-20261216 — % kenh am/thap phan giu dung dau.
 // CASE40FIX3-20261215 — AR khach bo di theo tung Folio, bu so du thua, nhan khach ro rang.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -363,7 +364,7 @@ export const PRICE_FORMULAS: PriceFormula[] = [
   { id: "f-minus10", name: "Rẻ hơn gói gốc 10%", kind: "percent", value: -10 },
   { id: "f-minus5", name: "Rẻ hơn gói gốc 5%", kind: "percent", value: -5 },
   { id: "f-plus2", name: "Cao hơn gói gốc 2%", kind: "percent", value: 2 },
-  { id: "f-plus100k", name: "Cộng thêm 100.000₫", kind: "amount", value: 100000 },
+  { id: "f-plus100k", name: "Cộng thêm 100.000", kind: "amount", value: 100000 },
   { id: "f-plus14", name: "Cao hơn gói gốc 14%", kind: "percent", value: 14 },
   { id: "f-plus15", name: "Cao hơn gói gốc 15%", kind: "percent", value: 15 },
   { id: "f-plus16", name: "Cao hơn gói gốc 16%", kind: "percent", value: 16 },
@@ -388,12 +389,13 @@ export const getFormula = (id?: string): PriceFormula | undefined => {
   return { id, name: value >= 0 ? `Cao hơn gói gốc ${value}%` : `Rẻ hơn gói gốc ${-value}%`, kind: "percent", value };
 };
 
-// Lam tron theo tien te: VND tron nghin (1.050.000), tien khac giu 2 so le
-// (USD 100 + 15% = 115,00 — tron nghin cu se thanh 0 roi mat gia).
-// Khong truyen currency thi mac dinh VND — moi cho goi cu giu nguyen.
+// Lam tron theo tien te: VND tron nghin (1.050.000), USD 2 so le nua len
+// (USD 89,50 + 15% = 102,93 — tron nghin se thanh 0 roi mat gia), ma
+// 0-le khac (JPY/KRW) tron nguyen. Khong truyen currency thi mac dinh VND.
 export const applyFormula = (price: number, formula: PriceFormula, currency = "VND"): number => {
   const raw = formula.kind === "percent" ? price * (1 + formula.value / 100) : price + formula.value;
-  return currency === "VND" ? Math.round(raw / 1000) * 1000 : Math.round(raw * 100) / 100;
+  if (currency.toUpperCase() === "VND") return Math.round(raw / 1000 + 1e-9) * 1000; // CURR3: 890000+15%=1023500 -> 1024000
+  return currencyDecimals(currency) === 0 ? Math.round(raw) : roundMoney(raw, currency);
 };
 
 // Giai doan gia goc (Base Rate): 1 loai phong co nhieu giai doan (tu-den-gia).
@@ -799,7 +801,7 @@ export type HotelConfig = {
   displayLanguages: string[]; // e.g. ["vi", "en"]
   primaryLanguage: string;
   weekendDays: number[]; // 0 = Sunday ... 6 = Saturday
-  currency: string;
+  currency: string; // CURR3: chi la ban sao dong bo cua hotels.currency — khong doc de tinh tien
   vatPercent: number;
   serviceFeePercent: number;
   pricesIncludeTax: boolean;

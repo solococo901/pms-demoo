@@ -1,4 +1,5 @@
 "use client";
+// CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh.
 // ============================================================
 // app/[hotelId]/reservations/new/page.tsx — Trang tao don moi
@@ -195,7 +196,7 @@ export default function NewReservationPage() {
         // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides.
         if (row.price == null) continue;
         const plan = dbPlans.find((p) => p.id === row.rate_plan_id);
-        if (plan?.derivedFromId && resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods) !== Number(row.price)) {
+        if (plan?.derivedFromId && resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods, (hotelRes.data?.currency as string | undefined) ?? "VND") !== Number(row.price)) {
           dbOverrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
         }
       }

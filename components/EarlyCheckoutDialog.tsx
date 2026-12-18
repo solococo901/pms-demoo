@@ -3,7 +3,7 @@
 // CASE24FIX-20261213 — hop tra som; giu tien tach dem thuc o + dem giu tien.
 import { useEffect } from "react";
 import type { FolioItem, Reservation } from "@/lib/mock-data";
-import { formatMoney } from "@/lib/money";
+import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 import { folioExtrasTotal, folioServiceVatTotal, paymentBreakdown, roomExclusiveAmount, roomExclusiveAmountWithItems } from "@/lib/booking-rules";
 
 export type EarlyCheckoutChoice = "shorten" | "keep";
@@ -19,7 +19,7 @@ const nights = (a: string, b: string) => Math.round((time(b) - time(a)) / DAY);
 const fmt = (d: string) => d.split("-").reverse().join("/");
 export const OTA_CHANNELS = ["booking_com", "expedia", "airbnb", "agoda"];
 
-export function earlyCheckoutInfo(r: Reservation, today: string): EarlyCheckoutInfo | null {
+export function earlyCheckoutInfo(r: Reservation, today: string, currency?: string): EarlyCheckoutInfo | null {
   if (r.status !== "in_house" || !today || today >= r.checkOut) return null;
   const minOut = addDays(r.checkIn, 1);
   const actualCheckOut = today > minOut ? today : minOut;
@@ -36,14 +36,14 @@ export function earlyCheckoutInfo(r: Reservation, today: string): EarlyCheckoutI
   if (r.nightlyRates && Object.keys(r.nightlyRates).length > 0) {
     const knownEntries = usedDates.filter((d) => typeof r.nightlyRates?.[d] === "number");
     const known = knownEntries.reduce((s, d) => s + Number(r.nightlyRates?.[d] || 0), 0);
-    newTotal = Math.round(known + (usedNights - knownEntries.length) * (r.totalAmount / totalNights));
-  } else newTotal = Math.round(r.totalAmount * usedNights / totalNights);
+    newTotal = roundMoney(known + (usedNights - knownEntries.length) * (r.totalAmount / totalNights), currency);
+  } else newTotal = roundMoney(r.totalAmount * usedNights / totalNights, currency);
   newTotal = Math.max(0, Math.min(r.totalAmount, newTotal));
   const allocate = (dates: string[], target: number) => {
     const raw = dates.map(rawOf); const sum = raw.reduce((a, b) => a + b, 0); let assigned = 0;
     return dates.map((date, i) => {
-      const amount = i === dates.length - 1 ? Math.max(0, target - assigned)
-        : sum > 0 ? Math.round(raw[i] * target / sum) : Math.round(target / dates.length);
+      const amount = i === dates.length - 1 ? Math.max(0, roundMoney(target - assigned, currency))
+        : sum > 0 ? roundMoney(raw[i] * target / sum, currency) : roundMoney(target / dates.length, currency);
       assigned += amount; return { date, amount };
     });
   };
@@ -71,13 +71,13 @@ export default function EarlyCheckoutDialog({ reservation: r, info, extrasDue, e
   // thue phong cong them tinh lai theo tong sau rut ngan / tong cu de 4 man hinh ra cung 1 so.
   // No khach chuyen AR (du lieu cu) khong tru vao no quay; chi phan kenh.
   const transferredChannel = r.transferredChannelAmount ?? 0;
-  const balanceAfterShorten = info.newTotal + extrasDue + roomExclusiveAmount({ ...r, checkOut: info.actualCheckOut, totalAmount: info.newTotal, nightlyRates: info.trimmedNightlyRates }) - r.paidAmount - transferredChannel;
-  const balanceKeep = r.totalAmount + (extrasDueKeep ?? extrasDue) + roomExclusiveAmount(r) - r.paidAmount - transferredChannel;
+  const balanceAfterShorten = info.newTotal + extrasDue + roomExclusiveAmount({ ...r, checkOut: info.actualCheckOut, totalAmount: info.newTotal, nightlyRates: info.trimmedNightlyRates }, currency) - r.paidAmount - transferredChannel;
+  const balanceKeep = r.totalAmount + (extrasDueKeep ?? extrasDue) + roomExclusiveAmount(r, currency) - r.paidAmount - transferredChannel;
   // Don kenh thu ho: chi phat sinh tai quay chan tra phong, tien phong
   // kenh chua ve khong chan. Tinh dung paymentBreakdown nhu guard cuoi.
   const ownItems = folioItems ?? [];
-  const deskDueKeep = paymentBreakdown(r, r.totalAmount + folioExtrasTotal(ownItems) + folioServiceVatTotal(ownItems) + roomExclusiveAmountWithItems(r, ownItems), ownItems, transferredChannel, transferredChannel).deskCollectible;
-  const money = (v: number) => formatMoney(v, currency);
+  const deskDueKeep = paymentBreakdown(r, r.totalAmount + folioExtrasTotal(ownItems) + folioServiceVatTotal(ownItems) + roomExclusiveAmountWithItems(r, ownItems, currency), ownItems, transferredChannel, transferredChannel, currency).deskCollectible;
+  const money = (v: number) => formatMoneyExact(v, currency);
   return (
     <div className="fixed inset-0 z-[80] flex items-center justify-center bg-transparent p-4" onClick={onCancel}>
       <div className="w-full max-w-lg rounded-xl border border-line bg-surface p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>

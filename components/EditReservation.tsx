@@ -1,4 +1,5 @@
 "use client";
+// CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // FREEZE2-20261217 — Override chi admin + don truc tiep that.
 // CASE39FIX-20261215 — the bi tu choi + go ma ban sua khoi giao dien.
 // CASE35FIX5-20261215 — Cloudbeds OTA: chan doi loai don kenh trong PMS.
@@ -181,7 +182,7 @@ export default function EditReservation(props: {
         );
         // CASE2FIX-20261213: ket qua Search cua don kenh cung so dem
         // hien tong tien kenh cu, khong hien gia goi PMS ngay moi.
-        const breakdown = channelPreservedBreakdown(booking, searched.checkIn, searched.checkOut, rawBreakdown) ?? rawBreakdown;
+        const breakdown = channelPreservedBreakdown(booking, searched.checkIn, searched.checkOut, rawBreakdown, props.currency) ?? rawBreakdown;
         const left = roomsLeftRange(dataWithoutSelf, roomType.id, searched.checkIn, searched.checkOut, booking.channelCode);
         const channelTypeBlock = channelRoomTypeChangeError(booking, roomType.id);
         const typeBlock = !channelTypeBlock.ok ? channelTypeBlock.error
@@ -211,7 +212,7 @@ export default function EditReservation(props: {
     ? applyNightlyRates(priceBreakdown(draftPlan, props.ratePlans, draft.checkIn, draft.checkOut, draft.adults, draft.children, props.priceOverrides, props.baseRatePeriods, props.currency), editNightlyRatesFor(booking, draft.roomTypeId, draft.ratePlanId, draft.checkIn, draft.checkOut)) // CASE3FIX-20261213
     : null;
   const draftBreakdown = rawDraftBreakdown
-    ? channelPreservedBreakdown(booking, draft.checkIn, draft.checkOut, rawDraftBreakdown) ?? rawDraftBreakdown
+    ? channelPreservedBreakdown(booking, draft.checkIn, draft.checkOut, rawDraftBreakdown, props.currency) ?? rawDraftBreakdown
     : null;
   const stayUnchanged = draft.checkIn === booking.checkIn && draft.checkOut === booking.checkOut &&
     draft.roomTypeId === booking.roomTypeId && draft.ratePlanId === booking.ratePlanId &&
@@ -228,7 +229,7 @@ export default function EditReservation(props: {
     return { ...n, price: Math.max(0, n.price + finalTotal - computedTotal) };
   });
   const taxBooking = taxMode === "recalculate" && newTaxSnapshot ? { ...booking, taxSnapshot: newTaxSnapshot } : booking;
-  const taxLines = computeTaxLines({ booking: taxBooking, items: props.folioItems, nightlyPrices: nightlyForTax });
+  const taxLines = computeTaxLines({ booking: taxBooking, items: props.folioItems, nightlyPrices: nightlyForTax, currency: props.currency });
   const extrasTotal = folioExtrasTotal(props.folioItems);
   const balance = finalTotal + extrasTotal + taxLines.vatService + taxLines.roomExclusive - booking.paidAmount - (booking.transferredAmount ?? 0);
 

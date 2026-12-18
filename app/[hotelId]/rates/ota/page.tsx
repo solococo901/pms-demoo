@@ -21,6 +21,7 @@ import { DatePicker } from "@/components/DatePicker";
 import { CHANNELS, getFormula, applyFormula } from "@/lib/mock-data";
 import { queueChannexDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
+import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 // Website dung dau, roi cac kenh OTA.
@@ -39,7 +40,7 @@ type Mode = "inherit" | "pct";
 type Draft = { mode: Mode; pct: number };
 type PriceRow = { rate_plan_id: string; date: string; price: number | null; min_stay: number | null; max_stay: number | null; stop_sell: boolean | null; cta: boolean | null; ctd: boolean | null };
 
-const fmt = (n: number) => n.toLocaleString("vi-VN");
+const fmt = (n: number, currency = "VND") => formatMoneyExact(n, currency); // CURR3-20261218
 const p2 = (n: number) => String(n).padStart(2, "0");
 const todayStr = () => {
   const d = new Date();
@@ -66,9 +67,9 @@ const pctOfPlan = (plan: Plan | undefined) => {
   return f && f.kind === "percent" ? f.value : 0;
 };
 const modeOfPlan = (plan: Plan | undefined): Mode => (plan?.formulaId ? "pct" : "inherit");
-// Gia kenh tinh tu gia goc + % (lam tron toi 1000, giong applyFormula).
-const channelPrice = (base: number, mode: Mode, pct: number) =>
-  mode === "inherit" || pct === 0 ? base : applyFormula(base, { id: formulaIdForPct(pct) ?? "", name: "", kind: "percent", value: pct });
+// Gia kenh tinh tu gia goc + % (tron theo tien te: VND nghin, USD 2 le).
+const channelPrice = (base: number, mode: Mode, pct: number, currency = "VND") =>
+  mode === "inherit" || pct === 0 ? base : applyFormula(base, { id: formulaIdForPct(pct) ?? "", name: "", kind: "percent", value: pct }, currency);
 // Trang thai da luu cua 1 kenh (theo tung loai phong).
 const savedMapFor = (plans: Plan[], types: RoomType[], channelCode: string) => {
   const next: Record<string, Draft> = {};
@@ -101,6 +102,7 @@ export default function OtaPage() {
   // Tab theo loai phong: rong = loai phong dau tien trong danh sach.
   const [tabType, setTabType] = useState("");
   const [pctText, setPctText] = useState<{ key: string; text: string } | null>(null); // REG40FIX-20261216
+  const [currency, setCurrency] = useState("VND"); // CURR3-20261218
 
   const dirty = useMemo(() => JSON.stringify(drafts) !== JSON.stringify(saved), [drafts, saved]);
   const changedCount = useMemo(
@@ -131,11 +133,13 @@ export default function OtaPage() {
   async function loadAll() {
     setLoading(true);
     setErr("");
-    const [tRes, plRes, pRes] = await Promise.all([
+    const [hotelRes, tRes, plRes, pRes] = await Promise.all([
+      supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
       supabase.from("room_types").select("id, name, code").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID).order("name"),
       supabase.from("rate_plans").select("id, channel_code, room_type_id, formula_id, derived_from_id").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID),
       supabase.from("base_rate_periods").select("id, room_type_id, from_date, to_date, price").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID).order("from_date"),
     ]);
+    if (hotelRes.data?.currency) setCurrency(hotelRes.data.currency as string); // CURR3-20261218
     if (tRes.error) { setErr("Không tải được loại phòng: " + tRes.error.message); setLoading(false); return; }
     if (plRes.error) { setErr("Không tải được gói giá: " + plRes.error.message); setLoading(false); return; }
     if (pRes.error) { setErr("Không tải được giai đoạn giá gốc: " + pRes.error.message); setLoading(false); return; }
@@ -322,7 +326,7 @@ export default function OtaPage() {
   const activeSaved = activeType ? (saved[activeType.id] ?? { mode: "inherit" as Mode, pct: 0 }) : { mode: "inherit" as Mode, pct: 0 };
   const activeChanged = JSON.stringify(activeDraft) !== JSON.stringify(activeSaved);
   const activeBase = activeType ? basePriceOn(periods, activeType.id, viewDate) : 0;
-  const activePrice = channelPrice(activeBase, activeDraft.mode, activeDraft.pct);
+  const activePrice = channelPrice(activeBase, activeDraft.mode, activeDraft.pct, currency);
   const pctKey = `${channel}|${activeType?.id ?? ""}`;
   const pctInputText = pctText?.key === pctKey ? pctText.text : String(activeDraft.pct);
   const pctInputError = activeDraft.mode !== "pct" ? "" : pctInputText.trim() === "" || pctInputText.trim() === "-" || pctInputText.trim() === "-." ? "Nhập % hợp lệ." : !Number.isFinite(Number(pctInputText)) ? "Nhập % là số." : Number(pctInputText) <= -100 ? "% phải lớn hơn -100% (nếu không giá kênh sẽ bằng 0 hoặc âm)." : "";
@@ -436,10 +440,10 @@ export default function OtaPage() {
               {activeType.code ? <span className="text-xs font-medium text-[var(--cb-muted)]">{activeType.code}</span> : null}
               {activeChanged && <span className="rounded-full bg-primary-soft px-2 py-0.5 text-xs font-semibold text-primary">đã đổi</span>}
               <span className="ml-auto text-sm text-[var(--cb-muted)]">
-                Giá gốc ngày {fmtShort(viewDate)}: <b className="text-ink tabular-nums">{fmt(activeBase)}</b>
+                Giá gốc ngày {fmtShort(viewDate)}: <b className="text-ink tabular-nums">{fmt(activeBase, currency)}</b>
                 <span className="mx-2 text-[var(--cb-muted)]">→</span>
                 Giá {chName}:
-                <b key={`${activeType.id}-${activeDraft.mode}-${activeDraft.pct}-${activeBase}`} className="page-enter ml-1 inline-block text-ink tabular-nums">{fmt(activePrice)}</b>
+                <b key={`${activeType.id}-${activeDraft.mode}-${activeDraft.pct}-${activeBase}`} className="page-enter ml-1 inline-block text-ink tabular-nums">{fmt(activePrice, currency)}</b>
               </span>
             </div>
             <div className="px-4 py-4">
@@ -507,7 +511,7 @@ export default function OtaPage() {
                       ))}
                     </span>
                     <span className="ml-auto text-sm text-[var(--cb-muted)]">
-                      {fmt(activeBase)} {activeDraft.pct > 0 ? "+" : ""}{activeDraft.pct}% = <b className="text-activeBase text-ink tabular-nums">{fmt(activePrice)}</b>
+                      {fmt(activeBase, currency)} {activeDraft.pct > 0 ? "+" : ""}{activeDraft.pct}% = <b className="text-activeBase text-ink tabular-nums">{fmt(activePrice, currency)}</b>
                     </span>
                   </div>
                   {pctInputError && <p className="mt-2 text-xs font-semibold text-danger">{pctInputError}</p>}
@@ -516,7 +520,7 @@ export default function OtaPage() {
               )}
               {activeDraft.mode === "inherit" && (
                 <p key={`inh-${activeType.id}`} className="page-enter mt-3 rounded-xl border border-line bg-primary-soft px-4 py-2.5 text-sm text-ink">
-                  Đang kế thừa giá gốc — giá {chName} ngày {fmtShort(viewDate)} là <b className="tabular-nums">{fmt(activeBase)}</b>. Muốn cộng thêm thì chuyển sang “Theo %”.
+                  Đang kế thừa giá gốc — giá {chName} ngày {fmtShort(viewDate)} là <b className="tabular-nums">{fmt(activeBase, currency)}</b>. Muốn cộng thêm thì chuyển sang “Theo %”.
                 </p>
               )}
 
@@ -538,8 +542,8 @@ export default function OtaPage() {
                   {activeList.map((pd) => (
                     <tr key={pd.id} className="border-t border-[var(--nui-bg)]">
                       <td className="py-2.5 tabular-nums">{fmtShort(pd.from)} – {fmtShort(pd.to)}</td>
-                      <td className="py-2.5 text-right tabular-nums">{fmt(pd.price)}</td>
-                      <td className="py-2.5 text-right font-semibold tabular-nums">{fmt(channelPrice(pd.price, activeDraft.mode, activeDraft.pct))}</td>
+                      <td className="py-2.5 text-right tabular-nums">{fmt(pd.price, currency)}</td>
+                      <td className="py-2.5 text-right font-semibold tabular-nums">{fmt(channelPrice(pd.price, activeDraft.mode, activeDraft.pct, currency), currency)}</td>
                     </tr>
                   ))}
                 </tbody>

@@ -1,3 +1,4 @@
+// CURR3-20261218 — keo don giu xu USD; lech tien te kenh/khach san thi giu don chua ack.
 // MVP1A-20261218 — lib/channex-server.ts
 // Bo xu ly Channex phia may chu dung chung cho webhook, keo bu dinh ky va
 // nut keo tay: ghi hop thu ben (channex_inbox) truoc, xu ly don, gui ton
@@ -10,6 +11,7 @@ import { fetchAllPages } from "@/lib/paged-query";
 import { computeChannexValues } from "@/lib/channex-compute";
 import { buildRoomTaxSnapshot, defaultRoomTaxSnapshot, loadTaxTables } from "@/lib/booking-rules";
 import { DEFAULT_TAXES, type SourceTaxAssignment, type TaxFee } from "@/lib/mock-data";
+import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 
 export const MVP1A_SENTINEL = "MVP1A-20261218";
 
@@ -134,6 +136,7 @@ export async function setServerState(svc: SupabaseClient, key: string, value: Re
 
 // ---------- Kieu du lieu revision (giong ban trinh duyet) ----------
 type CxRoom = {
+  currency?: string | null;
   room_type_id?: string | null;
   rate_plan_id?: string | null;
   checkin_date?: string;
@@ -163,6 +166,7 @@ export type CxAttrs = {
   arrival_date?: string;
   departure_date?: string;
   amount?: string;
+  currency?: string | null;
   payment_collect?: string | null;
   notes?: string | null;
   inserted_at?: string;
@@ -230,9 +234,9 @@ function newCode(): string {
   for (let i = 0; i < 10; i++) s += chars[randomInt(chars.length)];
   return s;
 }
-function money(v?: string): number {
+function money(v?: string, currency?: string): number {
   const n = parseFloat(v ?? "");
-  return Number.isFinite(n) ? Math.round(n) : 0;
+  return Number.isFinite(n) ? roundMoney(n, currency) : 0;
 }
 export function stayDatesOf(checkIn: string, checkOut: string): string[] {
   const out: string[] = [];
@@ -279,6 +283,7 @@ export async function loadConnectedHotels(svc: SupabaseClient): Promise<HotelCon
 
 type HotelCtx = {
   conn: HotelConn;
+  currency: string; // CURR3-20261218: hotels.currency
   typeByChannex: Map<string, string>;
   planByChannex: Map<string, string>;
   resByBooking: Map<string, string>;
@@ -295,7 +300,7 @@ type HotelCtx = {
 
 async function loadHotelCtx(svc: SupabaseClient, conn: HotelConn): Promise<HotelCtx> {
   const HOTEL_ID = conn.hotelId;
-  const [typesRes, plansRes, resvRes, revRes, membersRes, tax, sourcesRes] = await Promise.all([
+  const [typesRes, plansRes, resvRes, revRes, membersRes, tax, sourcesRes, hotelRes] = await Promise.all([
     svc.from("room_types").select("id, channex_id").eq("hotel_id", HOTEL_ID),
     svc.from("rate_plans").select("id, channex_id").eq("hotel_id", HOTEL_ID),
     fetchAllPages((from, to) => svc.from("reservations").select("id, channex_booking_id, check_in, check_out, guest_name, total_amount, split_stay_id, split_index, status").eq("hotel_id", HOTEL_ID).not("channex_booking_id", "is", null).order("id").range(from, to)),
@@ -303,6 +308,7 @@ async function loadHotelCtx(svc: SupabaseClient, conn: HotelConn): Promise<Hotel
     fetchAllPages((from, to) => svc.from("reservations").select("id, group_id, status").eq("hotel_id", HOTEL_ID).not("group_id", "is", null).order("id").range(from, to)),
     loadTaxTables(HOTEL_ID, svc),
     svc.from("reservation_sources").select("id, code, is_group").eq("hotel_id", HOTEL_ID),
+    svc.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(), // CURR3-20261218
   ]);
   const membersByGroup = new Map<string, string[]>();
   for (const row of membersRes.data ?? []) {
@@ -322,6 +328,7 @@ async function loadHotelCtx(svc: SupabaseClient, conn: HotelConn): Promise<Hotel
   }
   return {
     conn,
+    currency: (hotelRes.data?.currency as string | undefined) ?? "VND",
     typeByChannex: new Map((typesRes.data ?? []).filter((t: any) => t.channex_id).map((t: any) => [t.channex_id as string, t.id as string])),
     planByChannex: new Map((plansRes.data ?? []).filter((p: any) => p.channex_id).map((p: any) => [p.channex_id as string, p.id as string])),
     resByBooking: new Map((resvRes.data ?? []).map((r: any) => [r.channex_booking_id as string, r.id as string])),
@@ -338,7 +345,7 @@ async function loadHotelCtx(svc: SupabaseClient, conn: HotelConn): Promise<Hotel
 }
 
 export type RevisionOutcome = {
-  outcome: "new" | "modified" | "cancelled" | "pending" | "already" | "unmapped" | "split";
+  outcome: "new" | "modified" | "cancelled" | "pending" | "already" | "unmapped" | "split" | "currency_mismatch";
   line: string;
   reservationId?: string;
   touchedDates: string[];
@@ -358,17 +365,26 @@ async function processRevisionWithCtx(
   if (ctx.processed.has(rev.id)) {
     return { outcome: "already", line: `Revision ${rev.id} đã xử lý trước đó — chỉ ack bổ sung.`, touchedDates: stayDatesOf(checkIn0, checkOut0) };
   }
+  // CURR3-20261218: don kenh khac tien te khach san thi GIU lai chua ack
+  // (nhu chua mapping) — khong ghi so USD thanh VND hay nguoc lai.
+  const bookingCurrency = (a.currency ?? rooms[0]?.currency ?? "").toUpperCase();
+  if (bookingCurrency && bookingCurrency !== ctx.currency.toUpperCase()) {
+    return { outcome: "currency_mismatch", line: `⚠️ Đơn kênh ${a.booking_id} tính bằng ${bookingCurrency} nhưng khách sạn đang dùng ${ctx.currency} — giữ trong hộp thư, chưa ack. Đổi tiền tệ trên Channex/OTA hoặc trong PMS cho khớp rồi hệ thống tự thử lại.`, touchedDates: [] };
+  }
   const roomTypeIds = rooms.map((r) => (r.room_type_id ? ctx.typeByChannex.get(r.room_type_id) : undefined));
   if (rooms.length === 0 || roomTypeIds.some((t) => !t)) {
     return { outcome: "unmapped", line: "⚠️ Loại phòng trên Channex chưa được mapping — giữ trong hộp thư, chưa ack, sửa mapping xong hệ thống tự thử lại.", touchedDates: [] };
   }
   const checkIn = checkIn0;
   const checkOut = checkOut0;
-  const bookingTotal = money(a.amount);
-  const roomTotals = rooms.map((r) => money(r.amount));
-  const sumRoomTotals = roomTotals.reduce((s, v) => s + v, 0);
+  const bookingTotal = money(a.amount, ctx.currency);
+  const roomTotals = rooms.map((r) => money(r.amount, ctx.currency));
+  const sumRoomTotals = roundMoney(roomTotals.reduce((s, v) => s + v, 0), ctx.currency);
   const total = bookingTotal || sumRoomTotals;
-  const memberTotals = rooms.length === 1 ? [total] : sumRoomTotals > 0 ? roomTotals : rooms.map(() => Math.round(bookingTotal / rooms.length));
+  const memberTotals = rooms.length === 1 ? [total] : sumRoomTotals > 0 ? roomTotals
+    : rooms.map((_, i) => i === rooms.length - 1
+      ? roundMoney(bookingTotal - roundMoney(bookingTotal / rooms.length, ctx.currency) * (rooms.length - 1), ctx.currency)
+      : roundMoney(bookingTotal / rooms.length, ctx.currency));
   const roomGuests = (r: CxRoom) => ({
     adults: r.occupancy?.adults ?? (rooms.length === 1 ? a.occupancy?.adults : undefined) ?? 2,
     children: r.occupancy?.children ?? (rooms.length === 1 ? a.occupancy?.children : undefined) ?? 0,
@@ -427,7 +443,7 @@ async function processRevisionWithCtx(
       patch: buildPatch(r, i),
     }));
     pendingPayload = {
-      summary: `${a.status === "cancelled" ? "Kênh huỷ" : "Kênh sửa"} đơn ${existingId} (${sourceName ?? "OTA"}): ${dShort(checkIn)} → ${dShort(checkOut)}, tổng ${total.toLocaleString("vi-VN")}₫. Đơn đang ở/đã trả nên chưa áp dụng.`,
+      summary: `${a.status === "cancelled" ? "Kênh huỷ" : "Kênh sửa"} đơn ${existingId} (${sourceName ?? "OTA"}): ${dShort(checkIn)} → ${dShort(checkOut)}, tổng ${formatMoneyExact(total, ctx.currency)}. Đơn đang ở/đã trả nên chưa áp dụng.`,
       sourceName: sourceName ?? null, revStatus: a.status, checkIn, checkOut, total, patches,
       cancelExcessIds: existingMemberIds.slice(rooms.length),
     };
@@ -512,7 +528,7 @@ async function processRevisionWithCtx(
   else if (existingId && old && (old.checkIn !== checkIn || old.checkOut !== checkOut))
     pullSummary = `Kéo đơn từ ${sourceName ?? "OTA"} về, đè ngày cũ ${dShort(old.checkIn)} → ${dShort(old.checkOut)} thành ${dShort(checkIn)} → ${dShort(checkOut)}: ${guestName}`;
   else if (existingId) pullSummary = `Kéo đơn từ ${sourceName ?? "OTA"} về, cập nhật đơn ${reservationId}: ${guestName} · ${dShort(checkIn)} → ${dShort(checkOut)}`;
-  else pullSummary = `Kéo đơn mới từ ${sourceName ?? "OTA"} về: ${guestName} · ${dShort(checkIn)} → ${dShort(checkOut)} · ${total.toLocaleString("vi-VN")}₫`;
+  else pullSummary = `Kéo đơn mới từ ${sourceName ?? "OTA"} về: ${guestName} · ${dShort(checkIn)} → ${dShort(checkOut)} · ${formatMoneyExact(total, ctx.currency)}`;
   await svc.from("audit_logs").insert({
     hotel_id: HOTEL_ID, account_id: ACCOUNT_ID, user_id: null,
     actor_name: "Hệ thống (Channex)", action: "booking_pulled",
@@ -531,7 +547,7 @@ async function processRevisionWithCtx(
     touchedDates: pendingPayload ? [] : stayDatesOf(checkIn, checkOut),
     line: pendingPayload
       ? `⚠️ Chờ duyệt: ${String(pendingPayload.summary)} Mở chi tiết đơn ${reservationId} để Áp dụng/Giữ nguyên.`
-      : `${a.status === "cancelled" ? "🚫 Huỷ" : existingId ? "✏️ Sửa" : "🆕 Mới"}: ${guestName} — ${checkIn} → ${checkOut} — ${total.toLocaleString("vi-VN")}₫ (đơn PMS ${reservationId})`,
+      : `${a.status === "cancelled" ? "🚫 Huỷ" : existingId ? "✏️ Sửa" : "🆕 Mới"}: ${guestName} — ${checkIn} → ${checkOut} — ${formatMoneyExact(total, ctx.currency)} (đơn PMS ${reservationId})`,
   };
 }
 
@@ -682,7 +698,7 @@ export async function processInboxRow(
     }
     const ctx = await loadHotelCtx(svc, conn);
     const result = await processRevisionWithCtx(svc, ctx, rev);
-    if (result.outcome === "unmapped" || result.outcome === "split") {
+    if (result.outcome === "unmapped" || result.outcome === "split" || result.outcome === "currency_mismatch") {
       await svc.from("channex_inbox").update({
         status: "alert", hotel_id: conn.hotelId, account_id: conn.accountId,
         last_error: result.line,

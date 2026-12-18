@@ -1,3 +1,4 @@
+// CHANPART1-20261219 — 429 tra retryAfterSec, loc ngay qua khu.
 // ============================================================
 // API ROUTE — app/api/channex/sync/route.ts
 // Pushes ARI to Channex: Availability (per room type) goes
@@ -51,7 +52,11 @@ async function postValues(base: string, key: string, path: string, values: Recor
     const body = await res.json().catch(() => null);
     if (!res.ok) {
       const detail = body?.errors?.details ?? body?.errors?.title ?? `HTTP ${res.status}`;
-      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      const err = new Error(typeof detail === "string" ? detail : JSON.stringify(detail)) as Error & { status?: number; retryAfterSec?: number };
+      err.status = res.status;
+      const ra = Number(body?.errors?.details?.retry_after ?? res.headers.get("retry-after") ?? "");
+      if (Number.isFinite(ra) && ra > 0) err.retryAfterSec = ra;
+      throw err;
     }
     sent += slice.length;
     for (const w of body?.meta?.warnings ?? []) warnings.push(w);
@@ -68,15 +73,19 @@ export async function POST(req: Request) {
   const base = env === "production" ? "https://app.channex.io" : "https://staging.channex.io";
   const input = (await req.json()) as SyncBody;
   try {
-    const avValues = input.availability.map((v) => ({ property_id: input.propertyId, ...v }));
-    const reValues = input.restrictions.map((v) => ({ property_id: input.propertyId, ...v }));
+    // CHANPART1: khong gui ngay qua khu (Channex tu choi + canh bao) — hom nay theo gio VN.
+    const todayVN = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh" }).format(new Date());
+    const avValues = input.availability.filter((v) => v.date >= todayVN).map((v) => ({ property_id: input.propertyId, ...v }));
+    const reValues = input.restrictions.filter((v) => v.date >= todayVN).map((v) => ({ property_id: input.propertyId, ...v }));
     // 2 lan goi doc lap: 1 loai loi khong chan loai kia.
     let av: { sent: number; warnings: unknown[] } = { sent: 0, warnings: [] };
     let avErr: string | null = null;
+    let retryAfterSec: number | undefined;
     try {
       av = await postValues(base, key, "/api/v1/availability", avValues);
     } catch (e) {
       avErr = e instanceof Error ? e.message : String(e);
+      retryAfterSec = (e as { retryAfterSec?: number })?.retryAfterSec;
     }
     let re: { sent: number; warnings: unknown[] } = { sent: 0, warnings: [] };
     let reErr: string | null = null;
@@ -84,6 +93,7 @@ export async function POST(req: Request) {
       re = await postValues(base, key, "/api/v1/restrictions", reValues);
     } catch (e) {
       reErr = e instanceof Error ? e.message : String(e);
+      retryAfterSec = retryAfterSec ?? (e as { retryAfterSec?: number })?.retryAfterSec;
     }
     const ok = !avErr && !reErr;
     return NextResponse.json({
@@ -95,6 +105,7 @@ export async function POST(req: Request) {
       restrictionsError: reErr,
       warnings: [...av.warnings, ...re.warnings].slice(0, 10),
       warningCount: av.warnings.length + re.warnings.length,
+      retryAfterSec,
       error: ok ? undefined : `Đồng bộ thất bại: ${[avErr, reErr].filter(Boolean).join(" / ")}`,
     });
   } catch (e) {

@@ -1,14 +1,16 @@
+// CURR3-20261218 — phan bo tien phong theo so le tien te.
 // FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // CASE37FIX-20261215 — tien phong tung dem theo folio (Cloudbeds Move Transactions).
 // Dong cho ghi chua co folio_items thi nam Folio 1; chuyen lan dau tao dong
 // kind=room posted_at=null de luu folio + pending_moves, kiem dem ghi de len.
 import type { Folio, FolioItem } from "@/lib/mock-data";
+import { roundMoney } from "@/lib/money"; // CURR3-20261218
 
 export type RoomNightCharge = { date: string; price: number | null };
 
 // Phan bo totalAmount da chot theo ti le gia tung dem (tong luon khop don,
 // ke ca don kenh giu tong cu khi gia goi hien tai da doi).
-export function allocateRoomCharges(totalAmount: number, nights: RoomNightCharge[]): RoomNightCharge[] {
+export function allocateRoomCharges(totalAmount: number, nights: RoomNightCharge[], currency?: string): RoomNightCharge[] {
   if (nights.length === 0) return [];
   const weights = nights.map((n) => Math.max(0, n.price ?? 0));
   const weightTotal = weights.reduce((a, b) => a + b, 0);
@@ -17,10 +19,10 @@ export function allocateRoomCharges(totalAmount: number, nights: RoomNightCharge
   return nights.map((n, i) => {
     const last = i === nights.length - 1;
     const price = last
-      ? totalAmount - assigned
+      ? roundMoney(totalAmount - assigned, currency)
       : weightTotal > 0
-        ? Math.round((totalAmount * weights[i]) / weightTotal)
-        : Math.round(totalAmount / nights.length);
+        ? roundMoney((totalAmount * weights[i]) / weightTotal, currency)
+        : roundMoney(totalAmount / nights.length, currency);
     assigned += price;
     return { date: n.date, price };
   });

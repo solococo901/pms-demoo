@@ -1,9 +1,12 @@
+// CURR3-20261218 — rut ngan dich vu/thue dem giu tien theo tien te.
+// CASE39FIX3-20261215
 // CASE29FIX3-20261214 — nhan tra som: ngay thuc te + ngay kenh giu nguyen.
 // CASE24FIX-20261213 — tra som giu tien: dem chua o thanh doanh thu phong Folio.
 import { supabase } from "@/lib/supabase";
 import { writeAuditLog } from "@/lib/audit-log";
 import { folioExtrasTotal, folioServiceVatTotal, roomVatCodeOf, roomVatRateOf } from "@/lib/booking-rules";
 import type { FolioItem, Reservation } from "@/lib/mock-data";
+import { roundMoney } from "@/lib/money"; // CURR3-20261218
 
 const perNight = (label: string) => {
   // Nhan wizard: "An sang — 1 × 3 dem"; cung nhan x3 dem / 3 nights.
@@ -14,22 +17,22 @@ const adjustable = (f: FolioItem, usedNights: number) => {
   const n = perNight(f.label);
   return !f.voided && !f.method && f.kind !== "room" && f.kind !== "adjustment" && !f.invoiceId && n !== null && n > usedNights && f.amount > 0;
 };
-export function adjustedServiceItems(items: FolioItem[], usedNights: number): FolioItem[] {
+export function adjustedServiceItems(items: FolioItem[], usedNights: number, currency?: string): FolioItem[] {
   return items.map((f) => {
     if (!adjustable(f, usedNights)) return f;
     const n = perNight(f.label)!;
-    return { ...f, amount: Math.round(f.amount * usedNights / n), taxAmount: f.taxAmount ? Math.round(f.taxAmount * usedNights / n) : f.taxAmount, label: f.label.replace(/(\d+)(\s*(?:đêm|dem|nights?))/i, `${usedNights}$2`) };
+    return { ...f, amount: roundMoney(f.amount * usedNights / n, currency), taxAmount: f.taxAmount ? roundMoney(f.taxAmount * usedNights / n, currency) : f.taxAmount, label: f.label.replace(/(\d+)(\s*(?:đêm|dem|nights?))/i, `${usedNights}$2`) };
   });
 }
-export const adjustedExtrasDue = (items: FolioItem[], usedNights: number) => {
-  const adj = adjustedServiceItems(items, usedNights);
+export const adjustedExtrasDue = (items: FolioItem[], usedNights: number, currency?: string) => {
+  const adj = adjustedServiceItems(items, usedNights, currency);
   return folioExtrasTotal(adj) + folioServiceVatTotal(adj);
 };
-export async function applyShortenServiceAdjustment(hotelId: string, accountId: string, reservationId: string, guestName: string, usedNights: number) {
+export async function applyShortenServiceAdjustment(hotelId: string, accountId: string, reservationId: string, guestName: string, usedNights: number, currency?: string) {
   const { data, error } = await supabase.from("folio_items").select("id,label,amount,method,voided,kind,invoice_id,posted_at,tax_amount,tax_code,date,reservation_id").eq("reservation_id", reservationId);
   if (error) return { error: error.message, adjusted: 0 };
   const items: FolioItem[] = (data ?? []).map((f: any) => ({ id: f.id, reservationId: f.reservation_id, date: f.date, label: f.label, amount: Number(f.amount), method: f.method ?? undefined, voided: f.voided ?? undefined, kind: f.kind ?? undefined, invoiceId: f.invoice_id ?? undefined, postedAt: f.posted_at ?? undefined, taxAmount: f.tax_amount ?? undefined, taxCode: f.tax_code ?? undefined }));
-  const adj = adjustedServiceItems(items, usedNights);
+  const adj = adjustedServiceItems(items, usedNights, currency);
   let adjusted = 0;
   for (let i = 0; i < items.length; i++) {
     if (adj[i].amount === items[i].amount && adj[i].label === items[i].label) continue;
@@ -78,7 +81,7 @@ export const retainedEarlyCheckoutItemId = (reservationId: string, date: string)
 // Ghi dong doanh thu phong cho dem chua o TRUOC khi doi don; loi thi
 // khong tra phong. ID co dinh + doi chieu tong de bam lai khong ghi trung.
 export async function insertRetainedEarlyCheckoutLines(
-  hotelId: string, accountId: string, reservation: Reservation, info: RetainedEarlyCheckoutInfo,
+  hotelId: string, accountId: string, reservation: Reservation, info: RetainedEarlyCheckoutInfo, currency?: string,
 ): Promise<{ items: FolioItem[]; insertedIds: string[]; error?: string }> {
   if (info.retainedTotal <= 0) return { items: [], insertedIds: [] };
   const rate = roomVatRateOf(reservation); const code = roomVatCodeOf(reservation);
@@ -88,8 +91,8 @@ export async function insertRetainedEarlyCheckoutLines(
     date: info.actualCheckOut,
     label: `Doanh thu phòng — đêm chưa ở ${fmtDate(n.date)} (trả sớm, giữ tiền)`,
     amount: n.amount, kind: "room_revenue", quantity: 1, folioId: null,
-    note: `Giữ tiền ${info.retainedNights.length} đêm chưa ở, trả phòng ${fmtDate(info.actualCheckOut)} thay vì ${fmtDate(reservation.checkOut)} [CASE24FIX-20261213]`,
-    taxAmount: Math.round((n.amount * rate) / (100 + rate)), taxCode: code,
+    note: `Giữ tiền ${info.retainedNights.length} đêm chưa ở, trả phòng ${fmtDate(info.actualCheckOut)} thay vì ${fmtDate(reservation.checkOut)}`,
+    taxAmount: roundMoney((n.amount * rate) / (100 + rate), currency), taxCode: code,
   }));
   if (wanted.reduce((a, f) => a + f.amount, 0) !== info.retainedTotal)
     return { items: [], insertedIds: [], error: "Phân bổ tiền các đêm chưa ở không khớp tổng giữ tiền — chưa ghi gì, tải lại trang rồi thử lại." };
@@ -121,7 +124,7 @@ export async function insertRetainedEarlyCheckoutLines(
   });
   if (insertedIds.length > 0) await writeAuditLog({
     hotelId, accountId, action: "room_revenue_added", entityType: "reservation", entityId: reservation.id,
-    summary: `Trả sớm giữ tiền ${reservation.guestName}: ghi doanh thu phòng ${info.retainedTotal} cho ${info.retainedNights.length} đêm chưa ở [CASE24FIX-20261213]`,
+    summary: `Trả sớm giữ tiền ${reservation.guestName}: ghi doanh thu phòng ${info.retainedTotal} cho ${info.retainedNights.length} đêm chưa ở`,
     details: { reservationId: reservation.id, actualCheckOut: info.actualCheckOut, oldCheckOut: reservation.checkOut, retainedTotal: info.retainedTotal, retainedNights: info.retainedNights, folioItemIds: insertedIds },
   });
   return { items, insertedIds };

@@ -1,3 +1,4 @@
+// CURR3-20261218 — Quick Edit chia tien/thue theo tien te khach san.
 // FREEZE2-20261217 — Override giu tong da chot khi doi loai phong trong Quick Edit.
 // FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // QUICKEDIT4-20261217 — Quick Edit mot lan SAVE UPDATES nhu Cloudbeds.
@@ -5,6 +6,7 @@
 // roi ghi mot giao dich RPC; tien da thu/Folio/hoa don duoc bao toan.
 
 import { extraFeesPerNight, getChannelName, inventoryBlockOn, type BaseRatePeriod, type FolioItem, type RatePlan, type Reservation, type Room, type RoomType } from "@/lib/mock-data";
+import { roundMoney } from "@/lib/money"; // CURR3-20261218
 import {
   arrivalError, computeTaxLines, departureError, folioExtrasTotal, folioServiceVatTotal,
   isTrueChannelBooking, liveFolioItems, nightsBetween, priceBreakdown, roomFits, roomsLeftOn,
@@ -299,7 +301,7 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
           && keeper && b.roomTypeId === keeper.roomTypeId) {
           const ownerPlan = opts.plans.find((p) => p.id === owner.ratePlanId) ?? originalPlan;
           const ownerNow = planNightly(ownerPlan, d);
-          room = ownerNow && ownerNow > 0 ? Math.round(full * bookedRoom / ownerNow) : full;
+          room = ownerNow && ownerNow > 0 ? roundMoney(full * bookedRoom / ownerNow, opts.currency) : full;
         } else room = full;
       }
       if (room == null)
@@ -328,7 +330,7 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
     const baseSeg = (b.segmentId ? segmentById.get(b.segmentId) : undefined) ?? segments[0];
     const tax = computeTaxLines({
       booking: { ...baseSeg, checkIn: b.checkIn, checkOut: b.checkOut, totalAmount: b.totalAmount, nightlyRates: b.nightlyRates },
-      items, nightlyPrices: b.dates.map((d) => ({ date: d, price: b.nightlyRates[d] })),
+      items, nightlyPrices: b.dates.map((d) => ({ date: d, price: b.nightlyRates[d] })), currency: opts.currency,
     });
     b.receivable = Math.max(0, b.totalAmount + folioExtrasTotal(items)
       + folioServiceVatTotal(items) + tax.roomExclusive - b.transferredAmount);
@@ -345,7 +347,7 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
     const baseSeg = (b.segmentId ? segmentById.get(b.segmentId) : undefined) ?? segments[0];
     return sum + computeTaxLines({
       booking: { ...baseSeg, checkIn: b.checkIn, checkOut: b.checkOut, totalAmount: b.totalAmount, nightlyRates: b.nightlyRates },
-      items, nightlyPrices: b.dates.map((d) => ({ date: d, price: b.nightlyRates[d] })),
+      items, nightlyPrices: b.dates.map((d) => ({ date: d, price: b.nightlyRates[d] })), currency: opts.currency,
     }).roomExclusive;
   }, 0);
   const transferred = segments.reduce((a, s) => a + (s.transferredAmount ?? 0), 0);

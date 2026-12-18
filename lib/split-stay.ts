@@ -1,3 +1,4 @@
+// CURR3-20261218 — chia tien tach ky + thong bao theo tien te khach san.
 // FREEZE2-20261217 — Split Cloudbeds co ban: Quick Edit moi cua, Override, tra toan ky khong huy doan sau.
 // QUICKEDIT4-20261217 — xuat gia da chot tung dem cho Quick Edit mot lan luu.
 // REG40FIX-20261216 — doan dang o tra phong toan ky o chi tiet.
@@ -38,11 +39,12 @@ import {
   type StayRestrictions,
 } from "@/lib/booking-rules";
 import { stayDates } from "@/lib/channex-outbox";
+import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 
 const pass = (warnings: string[] = []): RuleResult => ({ ok: true, warnings });
 const fail = (error: string): RuleResult => ({ ok: false, error, warnings: [] });
 const fmtDateShort = (iso: string): string => iso.split("-").reverse().join("/");
-const fmtMoney = (n: number): string => `${n.toLocaleString("vi-VN")}₫`;
+const fmtMoney = (n: number, currency?: string): string => formatMoneyExact(n, currency);
 const addDaysStr = (s: string, n: number): string => {
   const d = new Date(s + "T12:00:00");
   d.setDate(d.getDate() + n);
@@ -123,7 +125,7 @@ export function bookedNightlyRoomPrices(opts: {
   } else if (unknownCurrent > 0 && residual >= 0) {
     let assigned = 0;
     unknown.forEach((n, i) => {
-      const v = i === unknown.length - 1 ? residual - assigned : Math.round(((n.price ?? 0) * residual) / unknownCurrent);
+      const v = i === unknown.length - 1 ? roundMoney(residual - assigned, opts.currency) : roundMoney(((n.price ?? 0) * residual) / unknownCurrent, opts.currency);
       prices.set(n.date, v);
       assigned += v;
     });
@@ -131,7 +133,7 @@ export function bookedNightlyRoomPrices(opts: {
     // Dem chua co gia goi: chia deu phan con thieu (van giu tong da chot).
     let assigned = 0;
     unknown.forEach((n, i) => {
-      const v = i === unknown.length - 1 ? residual - assigned : Math.round(residual / unknown.length);
+      const v = i === unknown.length - 1 ? roundMoney(residual - assigned, opts.currency) : roundMoney(residual / unknown.length, opts.currency);
       prices.set(n.date, v);
       assigned += v;
     });
@@ -527,7 +529,7 @@ export function validateFolioItemMutation(
   item: FolioItem,
   action: "void" | "move" | "date",
   items: FolioItem[] = [],
-  _opts?: { paidAmount?: number },
+  _opts?: { paidAmount?: number; currency?: string },
 ): RuleResult {
   if (isSplitTransferItem(item))
     return fail("Dòng chuyển tiền tách kỳ không huỷ / chuyển folio / sửa ngày trực tiếp — muốn bỏ tách thì bấm Gộp lại.");
@@ -537,11 +539,11 @@ export function validateFolioItemMutation(
   if (item.kind === "payment" && item.amount > 0) {
     const transferredOut = fundedTransferOutAmount(items, item.reservationId);
     if (transferredOut > 0)
-      return fail(`Đoạn này đã chuyển ${fmtMoney(transferredOut)} tiền đã thu sang đoạn sau (tách kỳ) — huỷ khoản thu gốc sẽ làm tổng tiền 2 đoạn lệch trong khi đoạn sau vẫn giữ tiền. Quick Edit Remove đoạn để đảo chuyển tiền trước, rồi mới huỷ khoản thu gốc.`);
+      return fail(`Đoạn này đã chuyển ${fmtMoney(transferredOut, _opts?.currency)} tiền đã thu sang đoạn sau (tách kỳ) — huỷ khoản thu gốc sẽ làm tổng tiền 2 đoạn lệch trong khi đoạn sau vẫn giữ tiền. Quick Edit Remove đoạn để đảo chuyển tiền trước, rồi mới huỷ khoản thu gốc.`);
   }
   return pass();
 }
-export const validateVoidFolioItem = (item: FolioItem, items: FolioItem[] = [], opts?: { paidAmount?: number }): RuleResult =>
+export const validateVoidFolioItem = (item: FolioItem, items: FolioItem[] = [], opts?: { paidAmount?: number; currency?: string }): RuleResult =>
   validateFolioItemMutation(item, "void", items, opts);
 
 // ---------- cac doan cua 1 ky o ----------
@@ -611,7 +613,7 @@ export function splitCancelPlan(booking: Reservation, all: Reservation[], folioI
 
 // So con no cua 1 doan: phong + dich vu + VAT dich vu + thue cong them
 // tren phong - da thu - da chuyen AR.
-export function segmentBalanceDue(segment: Reservation, folioItems: FolioItem[]): number {
+export function segmentBalanceDue(segment: Reservation, folioItems: FolioItem[], currency?: string): number {
   const items = folioItems.filter((f) => f.reservationId === segment.id);
   // CASE6FIX-20261213: doan huy/no-show con phi ghi tay thi van con no.
   if (segment.status === "cancelled" || segment.status === "no_show")
@@ -620,17 +622,17 @@ export function segmentBalanceDue(segment: Reservation, folioItems: FolioItem[])
     segment.totalAmount +
     folioExtrasTotal(items) +
     folioServiceVatTotal(items) +
-    roomExclusiveAmountWithItems(segment, items) -
+    roomExclusiveAmountWithItems(segment, items, currency) -
     segment.paidAmount -
     (segment.transferredAmount ?? 0)
   );
 }
-export function combinedBalanceDue(segments: Reservation[], folioItems: FolioItem[]): number {
-  return segments.reduce((sum, s) => sum + segmentBalanceDue(s, folioItems), 0);
+export function combinedBalanceDue(segments: Reservation[], folioItems: FolioItem[], currency?: string): number {
+  return roundMoney(segments.reduce((sum, s) => sum + segmentBalanceDue(s, folioItems, currency), 0), currency);
 }
 
 // Chan tra phong o Lich phong / danh sach / Tong quan (null = tra binh thuong).
-export function splitCheckOutBlock(booking: Reservation, all: Reservation[], folioItems: FolioItem[]): string | null {
+export function splitCheckOutBlock(booking: Reservation, all: Reservation[], folioItems: FolioItem[], currency?: string): string | null {
   if (!booking.splitStayId) return null;
   const segs = activeSegmentsOf(booking, all);
   if (segs.length <= 1) return null;
@@ -640,13 +642,13 @@ export function splitCheckOutBlock(booking: Reservation, all: Reservation[], fol
   // phong kenh thu ho khong chan, no khach chuyen AR cu khong tru.
   const deskDueOf = (seg: Reservation) => {
     const items = folioItems.filter((f) => f.reservationId === seg.id);
-    const totalDue = seg.totalAmount + folioExtrasTotal(items) + folioServiceVatTotal(items) + roomExclusiveAmountWithItems(seg, items);
-    return paymentBreakdown(seg, totalDue, items, seg.transferredChannelAmount ?? 0, seg.transferredChannelAmount ?? 0).deskCollectible;
+    const totalDue = seg.totalAmount + folioExtrasTotal(items) + folioServiceVatTotal(items) + roomExclusiveAmountWithItems(seg, items, currency);
+    return paymentBreakdown(seg, totalDue, items, seg.transferredChannelAmount ?? 0, seg.transferredChannelAmount ?? 0, currency).deskCollectible;
   };
   const combined = segs.reduce((sum, seg) => sum + deskDueOf(seg), 0);
   const own = deskDueOf(booking);
   if (combined > 0 && combined > own)
-    return `Kỳ ở tách đoạn khách còn nợ tại quầy ${fmtMoney(combined)} (gồm đoạn khác) — vào trang chi tiết đơn để thu đủ tiền rồi trả phòng, không có ngoại lệ.`;
+    return `Kỳ ở tách đoạn khách còn nợ tại quầy ${fmtMoney(combined, currency)} (gồm đoạn khác) — vào trang chi tiết đơn để thu đủ tiền rồi trả phòng, không có ngoại lệ.`;
   return null;
 }
 
@@ -757,14 +759,14 @@ export function combinePricingDetailed(opts: {
     const bookedRoom = bookedSecond.perNight.reduce((a, n) => a + (n.price ?? 0), 0);
     const secondPlanNow = priceBreakdown(opts.secondPlan, allPlans, second.checkIn, second.checkOut, adults, children, overrides, baseRatePeriods, opts.currency);
     const ratio = secondPlanNow.roomTotal > 0 ? secondAtFirstPlan.roomTotal / secondPlanNow.roomTotal : 1;
-    const targetRoom = Math.round(bookedRoom * ratio);
+    const targetRoom = roundMoney(bookedRoom * ratio, opts.currency);
     const currentSum = secondAtFirstPlan.roomTotal;
     let assigned = 0;
     secondPerNight = secondAtFirstPlan.perNight.map((n, i) => {
       if (n.price === null) return n;
       const v = i === secondAtFirstPlan.perNight.length - 1
-        ? targetRoom - assigned
-        : currentSum > 0 ? Math.round((n.price * targetRoom) / currentSum) : Math.round(targetRoom / secondAtFirstPlan.perNight.length);
+        ? roundMoney(targetRoom - assigned, opts.currency)
+        : currentSum > 0 ? roundMoney((n.price * targetRoom) / currentSum, opts.currency) : roundMoney(targetRoom / secondAtFirstPlan.perNight.length, opts.currency);
       assigned += v;
       return { date: n.date, price: v };
     });

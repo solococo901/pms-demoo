@@ -1,4 +1,5 @@
 "use client";
+// CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // EMAIL1-20261216 — dat website xong gui xac nhan email 1 lan tu may chu.
 // CASE40FIX2-20261215 — khong hien Cong no nhu hinh thuc thanh toan.
 // CASE11FIX-20261213 — kiem tra SDT dat online.
@@ -66,8 +67,8 @@ const fmtDate = (d: string) => d.split("-").reverse().join("/");
 const newCode = () =>
   Array.from({ length: 10 }, () => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[Math.floor(Math.random() * 31)]).join("");
 
-function priceFor(plan: RatePlan, date: string, allPlans: RatePlan[], overrides?: Record<string, number>, basePeriods?: BaseRatePeriod[]) {
-  return resolvePlanPrice(plan, date, allPlans, overrides, basePeriods) ?? 0;
+function priceFor(plan: RatePlan, date: string, allPlans: RatePlan[], overrides?: Record<string, number>, basePeriods?: BaseRatePeriod[], currency?: string) {
+  return resolvePlanPrice(plan, date, allPlans, overrides, basePeriods, currency) ?? 0;
 }
 
 const inputCls = "rounded-lg border border-[var(--cb-border)] px-3 py-2 text-[var(--cb-text)] outline-none focus:border-[var(--cb-blue)]";
@@ -279,7 +280,7 @@ export default function BookingPage() {
         // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides.
         if (row.price == null) continue;
         const plan = dbPlans.find((p) => p.id === row.rate_plan_id);
-        if (plan?.derivedFromId && resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods) !== Number(row.price)) {
+        if (plan?.derivedFromId && resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods, (hotelRes.data?.currency as string | undefined) ?? "VND") !== Number(row.price)) {
           dbOverrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
         }
       }
@@ -358,7 +359,7 @@ export default function BookingPage() {
 
   const plan = plansDb.find((p) => p.id === planId);
   const planType = plan ? typesDb.find((t) => t.id === plan.roomTypeId) : undefined;
-  const perNight = plan ? nightsList.map((d) => ({ date: d, price: priceFor(plan, d, plansDb, priceOverrides, basePeriodsDb) })) : [];
+  const perNight = plan ? nightsList.map((d) => ({ date: d, price: priceFor(plan, d, plansDb, priceOverrides, basePeriodsDb, currency) })) : [];
   const total = perNight.reduce((s, n) => s + n.price, 0);
   // Extra-guest fees: the booking page collects ONE guest count
   // (treated as adults); guests beyond the plan's included
@@ -485,7 +486,7 @@ export default function BookingPage() {
       // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides.
       if (row.price == null) continue;
       const p = freshPlans.find((x) => x.id === row.rate_plan_id);
-      if (p?.derivedFromId && resolvePlanPrice(p, row.date, freshPlans, {}, freshBasePeriods) !== Number(row.price)) {
+      if (p?.derivedFromId && resolvePlanPrice(p, row.date, freshPlans, {}, freshBasePeriods, currency) !== Number(row.price)) {
         freshOverrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
       }
     }
@@ -502,6 +503,7 @@ export default function BookingPage() {
       overrides: freshOverrides,
       baseRatePeriods: freshBasePeriods,
       restrictions: freshRestrictions,
+      currency,
       channelCode: "website",
       today: todayStr,
     });
@@ -655,8 +657,8 @@ export default function BookingPage() {
                 <div className="mt-3 space-y-2">
                   {plans.map((p) => {
                     const pFees = extraFeesPerNight(p, guests, 0);
-                    const sum = nightsList.reduce((s, d) => s + priceFor(p, d, plansDb, priceOverrides, basePeriodsDb), 0) + pFees.total * nightsList.length;
-                    const unpriced = nightsList.filter((d) => resolvePlanPrice(p, d, plansDb, priceOverrides, basePeriodsDb) === undefined);
+                    const sum = nightsList.reduce((s, d) => s + priceFor(p, d, plansDb, priceOverrides, basePeriodsDb, currency), 0) + pFees.total * nightsList.length;
+                    const unpriced = nightsList.filter((d) => resolvePlanPrice(p, d, plansDb, priceOverrides, basePeriodsDb, currency) === undefined);
                     const tooManyGuests = guests > type.maxOccupancy;
                     const noGuest = !Number.isFinite(guests) || guests < 1; // CASE5FIX-20261213
                     const blockErr = arrivalError(restrictionsDb, p.id, checkIn) ?? departureError(restrictionsDb, p.id, checkOut);

@@ -1,3 +1,4 @@
+// CHANPART1-20261219 — ngay theo gio may (VN), max_stay 0 khi xoa han che.
 // MVP1A-20261218 — compute dung duoc ca phia may chu (truyen client service_role).
 // REG40FIX-20261216 — tru giu phong con han khoi ton Channex, tranh ban lo.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh + map split fields.
@@ -28,7 +29,7 @@ import { resolvePlanPrice, type BaseRatePeriod, type RatePlan } from "@/lib/mock
 
 const OTA_CHANNELS = ["booking_com", "expedia", "airbnb", "agoda"];
 
-export const isoDay = (d: Date) => d.toISOString().slice(0, 10);
+export const isoDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; // CHANPART1: gio dia phuong, khong cat UTC (2h sang VN = hom qua UTC)
 export const addDaysStr = (s: string, n: number) => {
   const d = new Date(s + "T12:00:00");
   d.setDate(d.getDate() + n);
@@ -235,13 +236,11 @@ export async function computeChannexValues(
         }
       }
       const row = rowMap.get(`${p.id}|${date}`);
-      if (row?.minStay != null) {
-        v.min_stay_arrival = row.minStay;
-        v.min_stay_through = row.minStay;
-      }
-      if (row?.maxStay != null) {
-        v.max_stay = row.maxStay;
-      }
+      // CHANPART1: luon gui ro min/max ke ca khi da xoa — thieu truong thi
+      // Channex giu gia tri cu (max_stay 7 khong bao gio go duoc). 0 = khong gioi han.
+      v.min_stay_arrival = row?.minStay ?? 1;
+      v.min_stay_through = row?.minStay ?? 1;
+      v.max_stay = row?.maxStay ?? 0;
       const blocked = invBlocks.some(
         (b) =>
           b.from_date <= date &&

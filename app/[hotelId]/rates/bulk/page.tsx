@@ -1,4 +1,6 @@
 "use client";
+// CHANPART1-20261219 — max-stay nhap 0 = bo gioi han.
+// CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // NOMINUS2-20261217 — thu nhap dau tru o gia/so dem/so phong thi o do + khoa luu toi khi xoa trong o.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh.
 // BULK12 — app/[hotelId]/rates/bulk/page.tsx (Trang rieng Cap nhat gia hang loat, toi gian kieu ezCloud + chon nhanh khoang ngay)
@@ -38,7 +40,7 @@ import { currentHotelId } from "@/lib/current-hotel";
 import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { DateRangePicker } from "@/components/DatePicker";
 import { IconZap } from "@/components/icons";
-import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
+import { NEGATIVE_MONEY_ERROR, formatMoneyInput, isNegativeMoneyText, moneyInputText, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // CURR1-20261218
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -49,17 +51,9 @@ const dayParts = (d: string) => {
   const date = new Date(d + "T00:00:00");
   return { wd: WEEKDAYS[date.getDay()], dow: date.getDay() };
 };
-const fmt = (n: number) => n.toLocaleString("vi-VN");
+const fmt = (n: number, currency = "VND") => currency.toUpperCase() === "VND" ? Math.round(n).toLocaleString("vi-VN") : n.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}); // CURR1-20261218
 
-// Nhap gia: "456.23" chi lay phan nguyen 456; dau "." sau 3 chu so van la phan cach nghin (1.050.000).
-const parsePriceInput = (raw: string) => {
-  // NOMINUS2-20261217: dau tru khong nhap duoc (chan o phim/dan), chi lay so.
-  const m = raw.match(/^(\d+)[.,](\d{1,2})$/);
-  const digits = m ? m[1] : raw.replace(/[^\d]/g, "");
-  return digits;
-};
-// Hien gia dang nhap co dau cham ngan cach hang nghin (1.500.000) de doc duoc ngay so tien dang go.
-const fmtInput = (v: string) => (v === "" ? v : Number(v).toLocaleString("vi-VN")); // NOMINUS2-20261217
+// CURR1-20261218: VND nguyen, USD 456.23.
 const isoLocal = (d: Date) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 // Dich ngay d them n ngay (n am duoc) — dung khi tach block dong ban.
@@ -104,6 +98,8 @@ const DOW_ORDER = [1, 2, 3, 4, 5, 6, 0]; // T2..CN
 export default function BulkRatesPage() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const [currency, setCurrency] = useState("VND"); // CURR1-20261218
+  useEffect(() => { supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle().then(({data}) => { if (data?.currency) setCurrency(data.currency as string); }); }, [HOTEL_ID]);
 
   const [plans, setPlans] = useState<RatePlan[]>([]);
   const [roomTypesDb, setRoomTypesDb] = useState<RoomType[]>([]);
@@ -377,13 +373,13 @@ export default function BulkRatesPage() {
       const bp = basePeriods.find((x) => x.roomTypeId === plan.roomTypeId && x.from <= date && date <= x.to);
       if (!bp) return undefined;
       const f = getFormula(plan.formulaId);
-      return f ? applyFormula(bp.price, f) : bp.price;
+      return f ? applyFormula(bp.price, f, currency) : bp.price;
     }
-    return resolvePlanPrice(plan, date, plans, overrides, basePeriods);
+    return resolvePlanPrice(plan, date, plans, overrides, basePeriods, currency);
   }
 
   // ---------- Supabase: save one cell (price + restrictions giu nguyen) ----------
-  async function persistCell(planId: string, date: string, price: number | null, restr?: Restriction) {
+  async function persistCell(planId: string, date: string, price: number | null, restr?: Restriction): Promise<boolean> { // CURR2-20261218
     const r = restr ?? restrictions[keyOf(planId, date)] ?? {};
     const { error } = await supabase.from("rate_prices").upsert({
       rate_plan_id: planId,
@@ -395,15 +391,14 @@ export default function BulkRatesPage() {
       cta: !!r.cta,
       ctd: !!r.ctd,
     });
-    if (error) setDbError("Lưu giá không thành công: " + error.message);
-    else {
-      setStoredPrices((prev) => ({ ...prev, [keyOf(planId, date)]: price }));
-      queueChannexDates([date]);
-    }
+    if (error) { setDbError("Lưu giá không thành công: " + error.message); return false; }
+    setStoredPrices((prev) => ({ ...prev, [keyOf(planId, date)]: price }));
+    queueChannexDates([date]);
+    return true;
   }
 
   // Tra ve promise cua lenh ghi DB de saveAll cho ghi xong that moi bao "Da luu".
-  function applyPrice(plan: RatePlan, date: string, price: number): Promise<void> {
+  function applyPrice(plan: RatePlan, date: string, price: number): Promise<boolean> {
     if (plan.derivedFromId) setOverrides((prev) => ({ ...prev, [keyOf(plan.id, date)]: price }));
     else setPlans((prev) => prev.map((p) => (p.id === plan.id ? { ...p, prices: { ...p.prices, [date]: price } } : p)));
     return persistCell(plan.id, date, price);
@@ -517,7 +512,7 @@ export default function BulkRatesPage() {
     for (const type of selectedTypes) {
       for (let dow = 0; dow <= 6; dow++) {
         const raw = (values[`${type.id}|${dow}`] ?? "").trim();
-        if (!raw || !/^\d+$/.test(raw)) continue;
+        if (!raw || !/^\d+(\.\d{1,2})?$/.test(raw)) continue;
         const value = Number(raw);
         for (const date of rangeDates(range.from, range.to)) {
           if (dayParts(date).dow === dow) list.push({ typeId: type.id, date, value });
@@ -539,8 +534,8 @@ export default function BulkRatesPage() {
       ? `Có ${bulkInvalidCells(values, 0).length} ô giá âm — ${NEGATIVE_MONEY_ERROR}`
       : bigTab === "restrictions" && restrMode === "min_stay" && bulkInvalidCells(restrValues, 1).length > 0
         ? `Có ${bulkInvalidCells(restrValues, 1).length} ô số đêm tối thiểu không hợp lệ — phải là số nguyên từ 1 trở lên, không được nhập số âm.`
-        : bigTab === "restrictions" && restrMode === "max_stay" && bulkInvalidCells(maxValues, 1).length > 0
-          ? `Có ${bulkInvalidCells(maxValues, 1).length} ô số đêm tối đa không hợp lệ — phải là số nguyên từ 1 trở lên, không được nhập số âm.`
+        : bigTab === "restrictions" && restrMode === "max_stay" && bulkInvalidCells(maxValues, 0).length > 0
+          ? `Có ${bulkInvalidCells(maxValues, 0).length} ô số đêm tối đa không hợp lệ — nhập số nguyên từ 1 trở lên, hoặc 0 để bỏ giới hạn, không được nhập số âm.`
           : bigTab === "availability" && bulkInvalidCells(availValues, 0).length > 0
             ? `Có ${bulkInvalidCells(availValues, 0).length} ô số phòng đóng âm — không được nhập số âm, nhập số phòng từ 0 trở lên.`
             : "";
@@ -554,12 +549,14 @@ export default function BulkRatesPage() {
     setProgress(0);
     const snap = new Map<string, UndoCell>();
     const planCache = new Map<string, RatePlan | undefined>();
-    const pending: Promise<void>[] = [];
+    const pending: Promise<boolean>[] = [];
     let done = 0;
+    let failed = 0; // CURR2-20261218
     // Ghi theo nhom 10 o: vua khong dong qua nhieu lenh cung luc, vua cho ghi xong that moi bao "Da luu".
     const flush = async () => {
       if (pending.length === 0) return;
-      await Promise.all(pending.splice(0));
+      const results = await Promise.all(pending.splice(0));
+      failed += results.filter((ok) => !ok).length;
       setProgress(Math.round((done / targets.length) * 100));
     };
     for (const t of targets) {
@@ -585,6 +582,10 @@ export default function BulkRatesPage() {
         summary: `Đổi giá hàng loạt ${typeNames} · ${chName} · ${range.from} ~ ${range.to} (${done} ô)`,
         details: { channel, roomTypeIds: selectedTypes.map((t) => t.id), from: range.from, to: range.to, days: new Set(targets.map((t) => t.date)).size, cells: done },
       });
+    }
+    if (failed > 0) { // CURR2-20261218: khong bao thanh cong gia
+      showToast(`Lưu giá thất bại ${failed}/${done} ô — giá chưa vào database, xem lỗi ở trên rồi lưu lại.`, "error");
+      setSaving(false); setProgress(0); return;
     }
     showToast(`Đã lưu ${done} ô giá ${chName} · ${typeNames} — sẽ đồng bộ lên Channex trong ít phút.`, "success", () => {
       snap.forEach((cell) => {
@@ -844,8 +845,7 @@ export default function BulkRatesPage() {
         for (let dow = 0; dow <= 6; dow++) {
           const raw = (maxValues[`${type.id}|${dow}`] ?? "").trim();
           if (!raw || !/^\d+$/.test(raw)) continue;
-          const value = Number(raw);
-          if (value < 1) continue;
+          const value = Number(raw); // CHANPART1: 0 = bo gioi han toi da
           for (const date of rangeDates(range.from, range.to)) {
             if (dayParts(date).dow === dow) list.push({ typeId: type.id, date, kind: "max_stay", value });
           }
@@ -1184,7 +1184,7 @@ export default function BulkRatesPage() {
         const storedPrice = storedPrices[k] ?? null;
         if (!snap.has(k)) snap.set(k, { planId: plan.id, date: t.date, oldRestr: restrictions[k] ? { ...restrictions[k] } : undefined, hadRow: storedPrices[k] !== undefined, oldPrice: storedPrice });
         const r = { ...(restrictions[k] ?? {}) };
-        if (t.kind === "max_stay") r.maxStay = t.value;
+        if (t.kind === "max_stay") { if (t.value === 0) delete r.maxStay; else r.maxStay = t.value; } // CHANPART1
         else if (t.kind === "cta") r.cta = t.wantOn;
         else if (t.kind === "ctd") r.ctd = t.wantOn;
         pending.push(persistCell(plan.id, t.date, storedPrice, r));
@@ -1538,9 +1538,9 @@ export default function BulkRatesPage() {
                       <input onKeyDown={priceMinus.keyDown} onPaste={priceMinus.paste} onBeforeInput={priceMinus.beforeInput} onDrop={priceMinus.drop} onInput={priceMinus.input}
                         type="text"
                         inputMode="decimal"
-                        value={fmtInput(values[`${type.id}|${dow}`] ?? "")}
+                        value={formatMoneyInput(values[`${type.id}|${dow}`] ?? "", currency)}
                         onChange={(e) => {
-                          const v = parsePriceInput(e.target.value);
+                          const v = moneyInputText(e.target.value, currency);
                           setValues((prev) => ({ ...prev, [`${type.id}|${dow}`]: v }));
                         }}
                         disabled={saving}
@@ -1549,7 +1549,7 @@ export default function BulkRatesPage() {
                         className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums ${cellBad ? "border-danger focus:border-danger" : ""}`}
                       />
                       <span className={`mt-0.5 block text-center text-[11px] ${cellBad ? "font-semibold text-danger" : "text-subtle"}`}>
-                        {cellBad ? "Giá âm — không lưu được" : cur !== undefined ? fmt(cur) : "—"}
+                        {cellBad ? "Giá âm — không lưu được" : cur !== undefined ? fmt(cur, currency) : "—"}
                       </span>
                     </div>
                   );
@@ -1633,7 +1633,7 @@ export default function BulkRatesPage() {
                     {visibleDows.map((dow) => {
                       const cur = currentWeekdayMaxStay(type.id, dow);
                       const cellRaw = maxValues[`${type.id}|${dow}`] ?? "";
-                      const cellBad = cellRaw.trim() !== "" && (isNegativeMoneyText(cellRaw) || Number(cellRaw) < 1);
+                      const cellBad = cellRaw.trim() !== "" && isNegativeMoneyText(cellRaw); // CHANPART1: 0 hop le = bo gioi han
                       return (
                         <div key={dow} className="w-[104px]">
                           <input onKeyDown={restrMinus.keyDown} onPaste={restrMinus.paste} onBeforeInput={restrMinus.beforeInput} onDrop={restrMinus.drop} onInput={restrMinus.input}

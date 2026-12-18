@@ -1,3 +1,4 @@
+// FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // FOLIOFIX4-20261216 — gui tay luon ban moi + ghi loi truoc SMTP/PDF; Folio dung pham vi da chon.
 // EMAIL5-20261216 — API email + xac nhan CityHouse Booking PDF/HTML.
 import { NextResponse } from "next/server";
@@ -24,7 +25,11 @@ import {
   type Row,
 } from "@/lib/email-server";
 import type { EmailSettings } from "@/lib/email-client";
+import { roundMoney } from "@/lib/money"; // CURR3-20261218
 import { renderEmailVariables, sampleEmailValues, type EmailTemplateKey } from "@/lib/email-layout";
+import { computeTaxLines, folioServiceVatTotal, terminalFolioTotals } from "@/lib/booking-rules"; // FREEZE1-20261217
+import { allocateRoomCharges, firstFolioOf, roomChargeTotalForFolio } from "@/lib/room-charge-folio"; // FREEZE1-20261217
+import type { FolioItem, Reservation } from "@/lib/mock-data"; // FREEZE1-20261217
 
 export const runtime = "nodejs";
 
@@ -150,6 +155,85 @@ async function sendInvoice(svc: any, input: {
 }
 
 
+// FREEZE1-20261217: tong Folio tinh lai o may chu tu DB (folio_items +
+// folios + ar_entries, lay het trang) theo dung pham vi folio da chon —
+// so trinh duyet gui len chi de doi chieu, khong dung de gui.
+async function recomputeFolioTotals(svc: any, reservation: Row, folioId?: string) {
+  const pageAll = async (table: string, cols: string) => {
+    const rows: Row[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await svc.from(table).select(cols)
+        .eq("reservation_id", reservation.id).order("id", { ascending: true }).range(from, from + 999);
+      if (error) throw new Error(error.message);
+      rows.push(...((data ?? []) as Row[]));
+      if (!data || data.length < 1000) break;
+    }
+    return rows;
+  };
+  const [{ data: hotelCurRow }, folioRows, itemRows, arRows] = await Promise.all([
+    svc.from("hotels").select("currency").eq("id", reservation.hotel_id).maybeSingle(), // CURR3-20261218
+    pageAll("folios", "id, name, created_at"),
+    pageAll("folio_items", "id, date, label, amount, method, voided, kind, tax_amount, tax_code, posted_at, folio_id, payment_source, original_item_id, adjustment_target"),
+    pageAll("ar_entries", "id, amount, folio_id"),
+  ]);
+  const folios = folioRows.map((r) => ({ id: String(r.id), name: String(r.name ?? ""), createdAt: r.created_at ? String(r.created_at) : undefined }));
+  const currency = String(hotelCurRow?.currency ?? "VND"); // CURR3-20261218
+  const first = firstFolioOf(folios);
+  const scopeId = !folioId || folioId === "default" ? (first?.id ?? "default") : folioId;
+  const scopeFolio = folios.find((f) => f.id === scopeId);
+  if (folioId && folioId !== "default" && !scopeFolio) return null;
+  const items: FolioItem[] = itemRows.map((r) => ({
+    id: String(r.id), reservationId: String(reservation.id), date: String(r.date), label: String(r.label),
+    amount: Number(r.amount ?? 0), method: (r.method as string | null) ?? undefined, voided: r.voided === true,
+    kind: (r.kind as FolioItem["kind"]) ?? undefined, taxAmount: r.tax_amount == null ? undefined : Number(r.tax_amount),
+    taxCode: (r.tax_code as string | null) ?? undefined, postedAt: (r.posted_at as string | null) ?? undefined,
+    folioId: (r.folio_id as string | null) ?? undefined, paymentSource: (r.payment_source as FolioItem["paymentSource"]) ?? undefined,
+    originalItemId: (r.original_item_id as string | null) ?? undefined,
+    adjustmentTarget: (r.adjustment_target as FolioItem["adjustmentTarget"]) ?? undefined,
+  }));
+  const firstId = first?.id ?? "default";
+  const scopeItems = items.filter((f) => (f.folioId ?? firstId) === scopeId);
+  const live = scopeItems.filter((f) => !f.voided);
+  const paid = live.filter((f) => f.method && f.method !== "direct_bill").reduce((a, f) => a + f.amount, 0);
+  const transferred = arRows.filter((a) => (a.folio_id ?? firstId) === scopeId).reduce((a, r) => a + Number(r.amount ?? 0), 0);
+  const booking = {
+    id: String(reservation.id), status: reservation.status, channelCode: String(reservation.channel_code ?? ""),
+    channexBookingId: reservation.channex_booking_id ?? undefined,
+    paymentCollector: reservation.payment_collector ?? "hotel_collect",
+    checkIn: String(reservation.check_in), checkOut: String(reservation.check_out),
+    totalAmount: Number(reservation.total_amount ?? 0), paidAmount: paid, transferredAmount: transferred,
+    taxSnapshot: reservation.tax_snapshot ?? undefined,
+  } as unknown as Reservation;
+  const terminal = terminalFolioTotals(booking, scopeItems);
+  let total: number;
+  if (terminal.isTerminal) {
+    total = terminal.totalDue;
+  } else {
+    const nights: { date: string; price: number | null }[] = [];
+    const rates = (reservation.nightly_rates ?? {}) as Record<string, number>;
+    for (let t = new Date(`${booking.checkIn}T00:00:00Z`).getTime(); ; t += 86_400_000) {
+      const d = new Date(t).toISOString().slice(0, 10);
+      if (d >= booking.checkOut) break;
+      nights.push({ date: d, price: typeof rates[d] === "number" ? rates[d] : null });
+    }
+    const raw = nights.every((n) => n.price != null) ? nights
+      : nights.map((n, i) => ({ date: n.date, price: i === nights.length - 1
+          ? roundMoney(booking.totalAmount - roundMoney(booking.totalAmount / Math.max(1, nights.length), currency) * (nights.length - 1), currency)
+          : roundMoney(booking.totalAmount / Math.max(1, nights.length), currency) }));
+    const roomNights = allocateRoomCharges(booking.totalAmount, raw, currency);
+    const room = roomChargeTotalForFolio(roomNights, items, scopeId, firstId);
+    const tax = computeTaxLines({ booking, items: scopeItems, nightlyPrices: roomNights, currency });
+    const roomExclusive = scopeId === firstId
+      ? tax.roomExclusive - folios.filter((f) => f.id !== firstId)
+          .reduce((a, f) => a + (booking.totalAmount > 0 ? roundMoney((tax.roomExclusive * roomChargeTotalForFolio(roomNights, items, f.id, firstId)) / booking.totalAmount, currency) : 0), 0)
+      : booking.totalAmount > 0 ? roundMoney((tax.roomExclusive * room) / booking.totalAmount, currency) : 0;
+    const charges = live.filter((f) => !f.method && f.kind !== "room").reduce((a, f) => a + f.amount, 0);
+    total = room + charges + folioServiceVatTotal(live) + roomExclusive;
+  }
+  const balance = terminal.isTerminal && terminal.isChannel ? 0 : total - paid - transferred;
+  return { folioId: scopeId, folioName: scopeFolio?.name ?? "Folio 1", total, paid, balance, transferred };
+}
+
 async function sendCompose(svc: any, input: {
   hotel: Row; reservation: Row; settings: EmailSettings; caller: any;
   kind: "folio" | "custom"; recipient: string; subject: string; body: string;
@@ -157,7 +241,7 @@ async function sendCompose(svc: any, input: {
   folioId?: string; folioName?: string; folioSummary?: string; folioTotal?: number; folioPaid?: number; folioBalance?: number;
 }) {
   const recipient = input.recipient.trim();
-  const folioMeta = { folioId: input.folioId ?? null, folioName: input.folioName ?? null, folioSummary: input.folioSummary ?? null, folioTotal: input.folioTotal ?? null, folioPaid: input.folioPaid ?? null, folioBalance: input.folioBalance ?? null };
+  let folioMeta = { folioId: input.folioId ?? null, folioName: input.folioName ?? null, folioSummary: input.folioSummary ?? null, folioTotal: input.folioTotal ?? null, folioPaid: input.folioPaid ?? null, folioBalance: input.folioBalance ?? null };
   if (!isEmail(recipient)) return failLogged(svc, { hotel: input.hotel, reservation: input.reservation, kind: input.kind, recipient, subject: input.subject, body: input.body, error: "Email người nhận chưa đúng định dạng.", caller: input.caller, existingMessageId: input.existingMessageId, metadata: folioMeta });
   if (!input.subject.trim() || !input.body.trim()) return failLogged(svc, { hotel: input.hotel, reservation: input.reservation, kind: input.kind, recipient, subject: input.subject, body: input.body, error: "Điền đủ tiêu đề và nội dung email.", caller: input.caller, existingMessageId: input.existingMessageId, metadata: folioMeta }); // FOLIOFIX4-20261216
   let attachments: { filename: string; content: Buffer; contentType: string }[] | undefined;
@@ -174,22 +258,36 @@ async function sendCompose(svc: any, input: {
     invoiceId = String(invoice.id);
   }
   const values = await reservationEmailContext(svc, input.reservation, input.hotel);
+  let bodyText = input.body.trim();
   if (input.kind === "folio") {
     const currency = String(input.hotel.currency ?? "VND");
-    if (input.folioSummary) values.folio_summary = input.folioSummary;
-    if (input.folioName) values.folio_name = input.folioName;
-    if (input.folioTotal != null) { values.total = fmtMoney(input.folioTotal, currency); values.total_amount = values.total; values.folio_total = values.total; }
-    if (input.folioPaid != null) { values.paid_amount = fmtMoney(input.folioPaid, currency); values.folio_paid = values.paid_amount; }
-    if (input.folioBalance != null) { values.balance = fmtMoney(input.folioBalance, currency); values.folio_balance = values.balance; }
-  } // FOLIOFIX4-20261216
-  const content = buildEmailContent(input.settings, input.kind, input.body.trim(), values, emailBaseUrl());
+    let recomputed: Awaited<ReturnType<typeof recomputeFolioTotals>>;
+    try { recomputed = await recomputeFolioTotals(svc, input.reservation, input.folioId); }
+    catch (e) {
+      return failLogged(svc, { hotel: input.hotel, reservation: input.reservation, kind: input.kind, recipient, subject: input.subject, body: input.body, error: "Không tính lại được tổng Folio từ dữ liệu máy chủ nên chưa gửi: " + (e instanceof Error ? e.message : "lỗi không rõ"), caller: input.caller, metadata: folioMeta });
+    }
+    if (!recomputed)
+      return failLogged(svc, { hotel: input.hotel, reservation: input.reservation, kind: input.kind, recipient, subject: input.subject, body: input.body, error: "Folio đã chọn không thuộc đơn này — tải lại trang rồi gửi lại.", caller: input.caller, metadata: folioMeta });
+    const summary = `Folio: ${recomputed.folioName}\nTổng ${recomputed.folioName}: ${fmtMoney(recomputed.total, currency)}\nĐã thanh toán: ${fmtMoney(recomputed.paid, currency)}${recomputed.transferred ? `\nĐã chuyển phải thu: ${fmtMoney(recomputed.transferred, currency)}` : ""}\nCòn nợ: ${fmtMoney(Math.max(0, recomputed.balance), currency)}`;
+    // Ban tom tat trinh duyet chen san vao noi dung thi thay bang ban
+    // tinh lai o may chu; phan chu le tan tu sua giu nguyen.
+    if (input.folioSummary && bodyText.includes(input.folioSummary))
+      bodyText = bodyText.split(input.folioSummary).join(summary);
+    values.folio_summary = summary;
+    values.folio_name = recomputed.folioName;
+    values.total = fmtMoney(recomputed.total, currency); values.total_amount = values.total; values.folio_total = values.total;
+    values.paid_amount = fmtMoney(recomputed.paid, currency); values.folio_paid = values.paid_amount;
+    values.balance = fmtMoney(Math.max(0, recomputed.balance), currency); values.folio_balance = values.balance;
+    folioMeta = { folioId: recomputed.folioId, folioName: recomputed.folioName, folioSummary: summary, folioTotal: recomputed.total, folioPaid: recomputed.paid, folioBalance: recomputed.balance };
+  } // FREEZE1-20261217
+  const content = buildEmailContent(input.settings, input.kind, bodyText, values, emailBaseUrl());
   const result = await sendLoggedEmail({
     svc, hotelId: String(input.hotel.id), accountId: String(input.hotel.account_id),
     reservationId: String(input.reservation.id), invoiceId, kind: input.kind, recipient,
     subject: renderTemplate(input.subject.trim(), values), body: content.text, html: content.html,
     fromName: input.settings.fromName, replyTo: input.settings.replyTo, attachments,
     createdBy: input.caller?.userId ?? null, existingMessageId: input.existingMessageId,
-    metadata: { source: "compose", manual: true, attachInvoiceId: invoiceId, body: input.body.trim(), ...folioMeta },
+    metadata: { source: "compose", manual: true, attachInvoiceId: invoiceId, body: bodyText, ...folioMeta },
   });
   if (result.ok) await writeServerAudit(svc, {
     hotelId: String(input.hotel.id), accountId: String(input.hotel.account_id),

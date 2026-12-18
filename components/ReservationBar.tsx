@@ -10,6 +10,7 @@
 import type { Reservation, ReservationStatus } from "@/lib/mock-data";
 import { getChannelName } from "@/lib/mock-data";
 import { IconLock } from "./icons";
+import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
 
 // Mau thanh theo dung legend chinh thuc cua Cloudbeds (Classic calendar): la dam = In-House,
 // duong nhat = Confirmed, ngoc nhat = Confirmation Pending, xam dam = Checked Out.
@@ -69,6 +70,7 @@ type Props = {
   splitEdgeEnd?: boolean;
   splitMuted?: boolean;
   balanceOverride?: number; // CASE6FIX-20261213
+  currency?: string; // CURR3-20261218
   earlyCheckoutLabel?: string;
   lane?: number;
   collapsedCheckedOutCount?: number; // CASE29FIX6-20261214: so don da tra khac dang gom sau thanh nay
@@ -77,7 +79,7 @@ type Props = {
   onClick: (e: { clientX: number; clientY: number }) => void;
 };
 
-export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, isSplit, splitLabel, splitDetail, roomNumber, startsBeforeWindow, endsAfterWindow, splitHighlighted, splitEdgeStart, splitEdgeEnd, splitMuted, balanceOverride, earlyCheckoutLabel, lane = 0, collapsedCheckedOutCount = 0, onDragStart, onDragEnd, onClick }: Props) {
+export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, isSplit, splitLabel, splitDetail, roomNumber, startsBeforeWindow, endsAfterWindow, splitHighlighted, splitEdgeStart, splitEdgeEnd, splitMuted, balanceOverride, currency, earlyCheckoutLabel, lane = 0, collapsedCheckedOutCount = 0, onDragStart, onDragEnd, onClick }: Props) {
   const balance = balanceOverride ?? (reservation.totalAmount + (reservation.extrasTotal ?? 0) - reservation.paidAmount - (reservation.transferredAmount ?? 0));
   const showRight = balance > 0 || !!hasNotes || locked;
   const shortBar = span < 1.5;
@@ -87,7 +89,7 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
   const tooltip = [
     `${showPlus ? "+ " : ""}${reservation.guestName} · ${reservation.id}`,
     `${fmtDate(reservation.checkIn)} → ${fmtDate(reservation.checkOut)}${roomNumber ? ` · Phòng ${roomNumber}` : reservation.roomNumbers.length ? ` · Phòng ${reservation.roomNumbers.join(", ")}` : " · Chưa gán phòng"}`,
-    `${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${balance.toLocaleString("vi-VN")}₫` : ""}`,
+    `${STATUS_LABELS[reservation.status]} · ${getChannelName(reservation.channelCode)} · ${reservation.guests} khách${balance > 0 ? ` · còn nợ ${formatMoneyExact(balance, currency)}` : ""}`,
     splitDetail ?? (isSplit && splitLabel ? `Tách kỳ đoạn ${splitLabel}` : undefined),
     collapsedCheckedOutCount > 0 ? `+${collapsedCheckedOutCount} đã trả (bấm để chọn đơn)` : undefined,
     earlyCheckoutLabel,

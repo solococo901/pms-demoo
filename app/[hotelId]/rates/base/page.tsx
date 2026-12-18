@@ -22,7 +22,7 @@ import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
 import { DatePicker } from "@/components/DatePicker";
 import { formatMoney } from "@/lib/money";
-import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS3-20261217
+import { NEGATIVE_MONEY_ERROR, formatMoneyInput, isNegativeMoneyText, moneyInputText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS3-20261217
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -36,15 +36,10 @@ const todayStr = () => {
 };
 const fmt = (n: number) => n.toLocaleString("vi-VN");
 
-// Nhap gia: "456.23" chi lay phan nguyen 456; dau "." sau 3 chu so van la phan cach nghin (1.050.000).
-const parsePriceInput = (raw: string) => {
-  // NOMINUS3-20261217: dau tru khong nhap duoc (chan o phim/dan), chi lay so.
-  const m = raw.match(/^(\d+)[.,](\d{1,2})$/);
-  const digits = m ? m[1] : raw.replace(/[^\d]/g, "");
-  return digits;
-};
+// CURR1-20261218: VND nguyen, USD 456.23.
+const parsePriceInput = (raw: string, currency = "VND") => moneyInputText(raw, currency);
 // Hien gia dang nhap co dau ngan cach hang nghin.
-const fmtPriceText = (v: string) => (v === "" ? v : fmt(Number(v))); // NOMINUS3-20261217
+const fmtPriceText = (v: string, currency = "VND") => formatMoneyInput(v, currency); // CURR1-20261218
 // Sap xep giai doan theo ngay bat dau, roi theo loai phong, roi ngay ket thuc
 // (ham so sanh phai tra 0 khi bang nhau, neu khong thu tu se lech va
 // nut Xac nhan cu hien la "co thay doi" du khong doi gi).
@@ -180,7 +175,7 @@ export default function BaseRatePage() {
   function submitAdd(typeId: string) {
     if (!addFrom || !addTo) { setErr("Chọn đủ ngày bắt đầu và ngày kết thúc."); return; }
     if (addTo < addFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
-    const price = Number(parsePriceInput(addPrice));
+    const price = Number(parsePriceInput(addPrice, currency));
     if (addMinus.minusAttempt || isNegativeMoneyText(addPrice)) { setErr(NEGATIVE_MONEY_ERROR); return; } // NOMINUS3-20261217
     if (!addPrice || price < 0) { setErr("Nhập giá cho giai đoạn (số tiền, tối thiểu 0)."); return; }
     // Chan giai doan trung nhau cua cung loai phong.
@@ -206,7 +201,7 @@ export default function BaseRatePage() {
     if (!editId) return;
     if (!editFrom || !editTo) { setErr("Chọn đủ ngày bắt đầu và ngày kết thúc."); return; }
     if (editTo < editFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
-    const price = Number(parsePriceInput(editPrice));
+    const price = Number(parsePriceInput(editPrice, currency));
     if (editMinus.minusAttempt || isNegativeMoneyText(editPrice)) { setErr(NEGATIVE_MONEY_ERROR); return; } // NOMINUS3-20261217
     if (!editPrice || price < 0) { setErr("Nhập giá cho giai đoạn (số tiền, tối thiểu 0)."); return; }
     // Chan trung ngay voi giai doan KHAC cua cung loai phong (tru chinh no).
@@ -563,8 +558,8 @@ export default function BaseRatePage() {
                     <input onKeyDown={guardMinus.keyDown} onPaste={guardMinus.paste} onBeforeInput={guardMinus.beforeInput} onDrop={guardMinus.drop} onInput={guardMinus.input}
                       type="text"
                       inputMode="decimal"
-                      value={guardTexts[activeType.id]?.min !== undefined ? fmtPriceText(guardTexts[activeType.id].min ?? "") : guard.min === undefined ? "" : fmt(guard.min)}
-                      onChange={(e) => setGuard(activeType.id, "min", parsePriceInput(e.target.value))}
+                      value={guardTexts[activeType.id]?.min !== undefined ? fmtPriceText(guardTexts[activeType.id].min ?? "", currency) : guard.min === undefined ? "" : fmt(guard.min)}
+                      onChange={(e) => setGuard(activeType.id, "min", parsePriceInput(e.target.value, currency))}
                       placeholder="Không giới hạn"
                       aria-invalid={isNegativeMoneyText(guardTexts[activeType.id]?.min) || (guard.min !== undefined && guard.min < 0)}
                       className={`cb-input-pill w-36 px-2 py-1.5 text-right font-semibold ${isNegativeMoneyText(guardTexts[activeType.id]?.min) || (guard.min !== undefined && guard.min < 0) ? "border-danger focus:border-danger" : ""}`}
@@ -576,8 +571,8 @@ export default function BaseRatePage() {
                     <input onKeyDown={guardMinus.keyDown} onPaste={guardMinus.paste} onBeforeInput={guardMinus.beforeInput} onDrop={guardMinus.drop} onInput={guardMinus.input}
                       type="text"
                       inputMode="decimal"
-                      value={guardTexts[activeType.id]?.max !== undefined ? fmtPriceText(guardTexts[activeType.id].max ?? "") : guard.max === undefined ? "" : fmt(guard.max)}
-                      onChange={(e) => setGuard(activeType.id, "max", parsePriceInput(e.target.value))}
+                      value={guardTexts[activeType.id]?.max !== undefined ? fmtPriceText(guardTexts[activeType.id].max ?? "", currency) : guard.max === undefined ? "" : fmt(guard.max)}
+                      onChange={(e) => setGuard(activeType.id, "max", parsePriceInput(e.target.value, currency))}
                       placeholder="Không giới hạn"
                       aria-invalid={isNegativeMoneyText(guardTexts[activeType.id]?.max) || (guard.max !== undefined && guard.max < 0)}
                       className={`cb-input-pill w-36 px-2 py-1.5 text-right font-semibold ${isNegativeMoneyText(guardTexts[activeType.id]?.max) || (guard.max !== undefined && guard.max < 0) ? "border-danger focus:border-danger" : ""}`}
@@ -604,8 +599,8 @@ export default function BaseRatePage() {
                   <input onKeyDown={editMinus.keyDown} onPaste={editMinus.paste} onBeforeInput={editMinus.beforeInput} onDrop={editMinus.drop} onInput={editMinus.input}
                     type="text"
                     inputMode="decimal"
-                    value={fmtPriceText(editPrice)}
-                    onChange={(e) => setEditPrice(parsePriceInput(e.target.value))}
+                    value={fmtPriceText(editPrice, currency)}
+                    onChange={(e) => setEditPrice(parsePriceInput(e.target.value, currency))}
                     placeholder="Nhập giá"
                     aria-invalid={editMinus.minusAttempt || isNegativeMoneyText(editPrice)}
                     className={`cb-input-pill w-36 px-2 py-1.5 text-right font-semibold ${editMinus.minusAttempt || isNegativeMoneyText(editPrice) ? "border-danger focus:border-danger" : ""}`}
@@ -626,8 +621,8 @@ export default function BaseRatePage() {
                   <input onKeyDown={addMinus.keyDown} onPaste={addMinus.paste} onBeforeInput={addMinus.beforeInput} onDrop={addMinus.drop} onInput={addMinus.input}
                     type="text"
                     inputMode="decimal"
-                    value={fmtPriceText(addPrice)}
-                    onChange={(e) => setAddPrice(parsePriceInput(e.target.value))}
+                    value={fmtPriceText(addPrice, currency)}
+                    onChange={(e) => setAddPrice(parsePriceInput(e.target.value, currency))}
                     placeholder="Nhập giá"
                     aria-invalid={addMinus.minusAttempt || isNegativeMoneyText(addPrice)}
                     className={`cb-input-pill w-36 px-2 py-1.5 text-right font-semibold ${addMinus.minusAttempt || isNegativeMoneyText(addPrice) ? "border-danger focus:border-danger" : ""}`}

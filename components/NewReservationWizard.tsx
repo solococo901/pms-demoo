@@ -11,7 +11,7 @@
 // Doi sang token toi gian 2026-11-21; moi buoc kiem tra qua lib/booking-rules.ts truoc khi luu.
 
 import { useEffect, useMemo, useState } from "react";
-import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, parseUnsignedMoney, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
+import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, moneyInputText, parseMoneyInput, parseUnsignedMoney, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { writeAuditLog } from "@/lib/audit-log";
@@ -66,7 +66,7 @@ import {
 import { DatePicker } from "@/components/DatePicker";
 import { IconBed, IconCalendar, IconCheck, IconSearch } from "@/components/icons";
 import { useToast } from "@/components/Toast";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, roundMoney } from "@/lib/money"; // CURR3-20261218
 import { emailApi } from "@/lib/email-client";
 
 type WizardProps = {
@@ -251,7 +251,7 @@ export default function NewReservationWizard({
             const room = ext.roomNumber ? rooms.find((r) => r.number === ext.roomNumber) : undefined;
             const plan = ratePlans.find((p) => p.id === ext.planId && p.roomTypeId === ext.roomTypeId) ?? standardPlanFor("frontdesk", ext.roomTypeId); // CASE28FIX-20261214
             if (room && plan) {
-              const bd = priceBreakdown(plan, ratePlans, ext.checkIn, ext.checkOut, ext.adults || 2, ext.children || 0, priceOverrides, baseRatePeriods);
+              const bd = priceBreakdown(plan, ratePlans, ext.checkIn, ext.checkOut, ext.adults || 2, ext.children || 0, priceOverrides, baseRatePeriods, currency);
               if (bd && bd.unpriced.length === 0) {
                 setCart([{ key: `ci-${Date.now()}`, roomTypeId: ext.roomTypeId, planId: plan.id, adults: ext.adults || 2, children: ext.children || 0, roomNumber: room.number, status: dflt }]);
                 setStep(2);
@@ -281,7 +281,7 @@ export default function NewReservationWizard({
         if (!room) return;
         const plan = standardPlanFor("frontdesk", room.roomTypeId);
         if (!plan) return;
-        const bd = priceBreakdown(plan, ratePlans, hold.from, addDays(hold.to, 1), 2, 0, priceOverrides, baseRatePeriods);
+        const bd = priceBreakdown(plan, ratePlans, hold.from, addDays(hold.to, 1), 2, 0, priceOverrides, baseRatePeriods, currency);
         if (!bd || bd.unpriced.length > 0) return;
         setCart([{
           key: `ci-${Date.now()}`,
@@ -384,7 +384,7 @@ export default function NewReservationWizard({
         const left = roomsLeftRange(avail, t.id, isLongStayTab ? addDays(checkIn, -1) : checkIn, checkOut, source);
         const g = rowGuests[t.id] ?? { adults, children };
         const bd = plan
-          ? priceBreakdown(plan, ratePlans, checkIn, checkOut, g.adults, g.children, priceOverrides, baseRatePeriods)
+          ? priceBreakdown(plan, ratePlans, checkIn, checkOut, g.adults, g.children, priceOverrides, baseRatePeriods, currency)
           : null;
         const stayErr = plan ? stayLengthError(restrictions, plan.id, checkIn, nights) : undefined;
         const blockErr = stayErr ?? (plan ? arrivalError(restrictions, plan.id, checkIn) : undefined) ?? (plan ? departureError(restrictions, plan.id, checkOut) : undefined);
@@ -398,7 +398,7 @@ export default function NewReservationWizard({
   const breakdownFor = (item: CartItem): PriceBreakdown | null => {
     const plan = ratePlans.find((p) => p.id === item.planId);
     if (!plan) return null;
-    return applyNightlyRates(priceBreakdown(plan, ratePlans, checkIn, checkOut, item.adults, item.children, priceOverrides, baseRatePeriods), item.nightlyRates);
+    return applyNightlyRates(priceBreakdown(plan, ratePlans, checkIn, checkOut, item.adults, item.children, priceOverrides, baseRatePeriods, currency), item.nightlyRates);
   };
 
   const addonAmount = (a: AddOn) => a.unitPrice * a.qty * (a.basis === "night" ? Math.max(nights, 0) : 1);
@@ -406,7 +406,7 @@ export default function NewReservationWizard({
     `${a.name} — ${a.qty} × ${a.basis === "night" ? `${Math.max(nights, 0)} đêm` : "lượt"}`;
   const addOnsTotal = addOns.reduce((s, a) => s + addonAmount(a), 0);
   // VAT10 tung mon them (tinh theo thue san pham dang bat luc tao don).
-  const addonVat = (a: AddOn) => serviceVatForNewLine(addonAmount(a), addonProductCode(a.name), taxes, productAssigns).taxAmount;
+  const addonVat = (a: AddOn) => serviceVatForNewLine(addonAmount(a), addonProductCode(a.name), taxes, productAssigns, currency).taxAmount;
   const addOnsVat = addOns.reduce((s, a) => s + addonVat(a), 0);
   const cartRoomSum = cart.reduce((s, item) => {
     const bd = breakdownFor(item);
@@ -419,7 +419,7 @@ export default function NewReservationWizard({
   const roomVatRate = roomVatOfSnapshot(bookingSnapshot()).rate;
   const roomVat8 = cart.reduce((s, item) => {
     const bd = breakdownFor(item);
-    return s + (bd ? bd.perNight.reduce((a, n) => a + (n.price == null ? 0 : Math.round((n.price * roomVatRate) / (100 + roomVatRate))), 0) : 0);
+    return s + (bd ? bd.perNight.reduce((a, n) => a + (n.price == null ? 0 : roundMoney((n.price * roomVatRate) / (100 + roomVatRate), currency)), 0) : 0);
   }, 0);
   const subtotal = cartRoomSum + addOnsAll + addOnsAllVat;
   const grandTotal = subtotal;
@@ -551,6 +551,7 @@ export default function NewReservationWizard({
       roomNumber: item.roomNumber || undefined,
       isLongStay: isLongStayTab,
       extrasTotal: addOnsTotal + addOnsVat,
+      currency,
       today: todayStr,
     };
   }
@@ -689,7 +690,7 @@ export default function NewReservationWizard({
         .map((a, i) => {
           // VAT10 tinh luc tao dong va luu luon — sua thue sau nay khong
           // doi tien dong nay (dong cu tax_amount NULL thi khong co VAT10).
-          const vat = serviceVatForNewLine(addonAmount(a), addonProductCode(a.name), taxes, productAssigns);
+          const vat = serviceVatForNewLine(addonAmount(a), addonProductCode(a.name), taxes, productAssigns, currency);
           return {
             id: `fi-${Date.now()}-${i}-${code}`,
             reservation_id: code,
@@ -1184,10 +1185,10 @@ export default function NewReservationWizard({
                                   <span className="block text-center">Đêm {fmtDate(n.date)}</span>
                                   <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
                                     type="text"
-                                    inputMode="numeric"
+                                    inputMode="decimal"
                                     value={editDraft[n.date] ?? ""}
                                     aria-invalid={minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "")}
-                                    onChange={(e) => setEditDraft((prev) => ({ ...prev, [n.date]: unsignedIntegerText(e.target.value) }))}
+                                    onChange={(e) => setEditDraft((prev) => ({ ...prev, [n.date]: moneyInputText(e.target.value, currency) }))}
                                     className={`${inputCls} w-full px-2 py-1.5 text-right ${minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "") ? "border-danger focus:border-danger" : ""}`}
                                   />
                                 </label>
@@ -1421,8 +1422,8 @@ export default function NewReservationWizard({
                   <label className="text-ink">
                     Đơn giá
                     <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
-                      type="text" inputMode="numeric" value={a.unitPriceText ?? (a.unitPrice || "")} aria-invalid={minus.minusAttempt || isNegativeMoneyText(a.unitPriceText ?? a.unitPrice)}
-                      onChange={(e) => { const t = unsignedIntegerText(e.target.value); setAddOns((prev) => prev.map((x) => (x.id === a.id ? { ...x, unitPriceText: t, unitPrice: parseUnsignedMoney(t) } : x))); }}
+                      type="text" inputMode="decimal" value={a.unitPriceText ?? (a.unitPrice || "")} aria-invalid={minus.minusAttempt || isNegativeMoneyText(a.unitPriceText ?? a.unitPrice)}
+                      onChange={(e) => { const t = moneyInputText(e.target.value, currency); setAddOns((prev) => prev.map((x) => (x.id === a.id ? { ...x, unitPriceText: t, unitPrice: parseMoneyInput(t, currency) } : x))); }}
                       className={`${inputCls} mt-1 block w-32 ${minus.minusAttempt || isNegativeMoneyText(a.unitPriceText ?? a.unitPrice) ? "border-danger focus:border-danger" : ""}`}
                     />
                   </label>

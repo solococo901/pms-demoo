@@ -1,7 +1,9 @@
+// CURR3-20261218 — phi/nhan tra muon theo tien te khach san.
 // CASE23FIX-20261213 — trả phòng muộn kiểu Cloudbeds: chính sách chỉ
 // thông tin (giờ + phí), không đổi ngày đi/tồn; phí duyệt ghi Folio dịch vụ.
 import { getChannelName, type Reservation } from "@/lib/mock-data";
 import { isTrueChannelBooking } from "@/lib/booking-rules";
+import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 
 export type LateCheckoutStatus = "requested" | "approved" | "free" | "declined";
 export type LateCheckoutPolicy = {
@@ -32,18 +34,18 @@ export function lateCheckoutPolicyFromHotel(row: { check_out_time?: unknown; pro
   };
 }
 
-export function lateCheckoutFee(policy: LateCheckoutPolicy, booking: Reservation): number {
+export function lateCheckoutFee(policy: LateCheckoutPolicy, booking: Reservation, currency?: string): number {
   if (!policy.offered || policy.fee <= 0) return 0;
   return policy.feeType === "percent"
-    ? Math.round((booking.totalAmount * Math.min(100, policy.fee)) / 100)
-    : Math.round(policy.fee);
+    ? roundMoney((booking.totalAmount * Math.min(100, policy.fee)) / 100, currency)
+    : roundMoney(policy.fee, currency);
 }
 
-export function lateCheckoutLabel(booking: Reservation): string {
+export function lateCheckoutLabel(booking: Reservation, currency?: string): string {
   if (!booking.lateCheckoutStatus) return "";
   const time = booking.lateCheckoutTime ? ` ${booking.lateCheckoutTime}` : "";
   if (booking.lateCheckoutStatus === "requested") return `Trả muộn${time} — chờ duyệt`;
-  if (booking.lateCheckoutStatus === "approved") return `Trả muộn${time} — đã duyệt${booking.lateCheckoutFee ? ` · ${booking.lateCheckoutFee.toLocaleString("vi-VN")}₫` : ""}`;
+  if (booking.lateCheckoutStatus === "approved") return `Trả muộn${time} — đã duyệt${booking.lateCheckoutFee ? ` · ${formatMoneyExact(booking.lateCheckoutFee, currency)}` : ""}`;
   if (booking.lateCheckoutStatus === "free") return `Trả muộn${time} — miễn phí`;
   return `Trả muộn${time} — không duyệt`;
 }
@@ -75,6 +77,7 @@ export function lateCheckoutWarnings(
   policy: LateCheckoutPolicy,
   all: Reservation[],
   now = new Date(),
+  currency?: string,
 ): string[] {
   if (booking.status !== "in_house") return [];
   const pad = (v: number) => String(v).padStart(2, "0");
@@ -93,7 +96,7 @@ export function lateCheckoutWarnings(
         ? `• Đã quá giờ trả muộn được duyệt ${limit} (bây giờ ${nowTime}).`
         : `• Khách trả muộn chưa được duyệt: bây giờ ${nowTime}, giờ trả chuẩn ${policy.standardTime}. Nhân viên xác nhận việc thu phí/miễn phí trước khi trả phòng.`);
     } else if (approvedTime && minutes(nowTime) > minutes(policy.standardTime)) {
-      warnings.push(`• Trả muộn đã duyệt tới ${approvedTime}${booking.lateCheckoutStatus === "free" ? " (miễn phí)" : booking.lateCheckoutFee ? `, phí ${booking.lateCheckoutFee.toLocaleString("vi-VN")}₫ đã ghi Folio` : ""}.`);
+      warnings.push(`• Trả muộn đã duyệt tới ${approvedTime}${booking.lateCheckoutStatus === "free" ? " (miễn phí)" : booking.lateCheckoutFee ? `, phí ${formatMoneyExact(booking.lateCheckoutFee, currency)} đã ghi Folio` : ""}.`);
     }
     const conflict = lateCheckoutConflictText(booking, all);
     if (conflict && minutes(nowTime) > minutes(policy.standardTime))

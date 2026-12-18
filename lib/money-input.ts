@@ -4,6 +4,7 @@
 // trong o — khong bien "-100" thanh "+100" luu duoc, dau tru khong hien.
 // % markup kenh am va toa do la truong hop rieng, khong dung helper nay.
 import { useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent } from "react";
+import { currencyDecimals } from "@/lib/money"; // CURR3-20261218
 
 export const NEGATIVE_MONEY_ERROR = "Không nhập được dấu trừ — xoá trống ô rồi nhập số dương.";
 
@@ -109,4 +110,34 @@ export function parseUnsignedMoney(raw: string | number): number {
 export function isNegativeMoneyText(raw: string | number | null | undefined): boolean {
   if (typeof raw === "number") return raw < 0;
   return typeof raw === "string" && /^\s*[-\u2212]/.test(raw);
+}
+
+// CURR3-20261218 — nhap tien theo so le cua tien te: VND/JPY/KRW nguyen,
+// USD thap phan (456.23 hoac 456,23). Khong bien 456.23 thanh 45623.
+export function moneyInputText(raw: string, currency?: string | null): string {
+  const decimals = currencyDecimals(currency);
+  if (decimals === 0) {
+    const m = raw.trim().match(/^(\d{1,3}(?:[.,]\d{3})+|\d+)(?:[.,]\d{1,2})?$/);
+    return m ? m[1].replace(/[.,]/g, "") : raw.replace(/\D/g, "");
+  }
+  let t = raw.replace(/[^\d.,]/g, "");
+  const lastDot = t.lastIndexOf("."), lastComma = t.lastIndexOf(",");
+  const dec = Math.max(lastDot, lastComma);
+  if (dec >= 0 && t.length - dec - 1 <= decimals && t.length - dec - 1 !== 3) {
+    t = t.slice(0, dec).replace(/[.,]/g, "") + "." + t.slice(dec + 1).replace(/[.,]/g, "").slice(0, decimals);
+  } else t = t.replace(/[.,]/g, "");
+  return t;
+}
+export function parseMoneyInput(raw: string | number, currency?: string | null): number {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : 0;
+  const t = moneyInputText(raw, currency);
+  const n = t === "" || t === "." ? 0 : Number(t);
+  return Number.isFinite(n) ? n : 0;
+}
+export function formatMoneyInput(raw: string, currency?: string | null): string {
+  if (raw === "") return "";
+  if (currencyDecimals(currency) === 0) return Number(raw || 0).toLocaleString("vi-VN");
+  const [int, dec] = raw.split(".");
+  const grouped = Number(int || 0).toLocaleString("en-US");
+  return dec === undefined ? grouped : `${grouped}.${dec}`;
 }

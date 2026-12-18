@@ -6,6 +6,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { BaseRatePeriod, FolioItem, RatePlan, Reservation, Room, RoomType } from "@/lib/mock-data";
+import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 import { priceBreakdown, roomsLeftOn, type AvailabilityData, type StayRestrictions } from "@/lib/booking-rules";
 import { activeSegmentsOf, equivalentPlanFor, minSplitDate, type InvoiceLike } from "@/lib/split-stay";
 import { previewQuickEdit, saveQuickEdit } from "@/lib/quick-edit-save";
@@ -83,9 +84,7 @@ export default function QuickEditDialog(props: {
   const stableFolioIds = useRef<Record<string, string>>({});
   const stableTransferCache = useRef(new Map<string, { transferId: string; outId: string; inId: string }>());
   const originalPlan = props.plans.find((p) => p.id === r.ratePlanId);
-  const money = (n: number) => props.currency === "USD"
-    ? `$${Math.round(n).toLocaleString("en-US")}`
-    : `₫${Math.round(n).toLocaleString("vi-VN")}`;
+  const money = (n: number) => formatMoneyExact(n, props.currency); // CURR3-20261218
 
   useEffect(() => {
     setIdempotencyKey(globalThis.crypto?.randomUUID?.() ?? `qe-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -146,8 +145,8 @@ export default function QuickEditDialog(props: {
       ds.forEach((d, i) => {
         const known = seg.nightlyRates?.[d];
         const v = typeof known === "number" && Number.isFinite(known) && known >= 0
-          ? known : i === ds.length - 1 ? seg.totalAmount - assigned
-          : Math.round(seg.totalAmount / ds.length);
+          ? known : i === ds.length - 1 ? roundMoney(seg.totalAmount - assigned, props.currency)
+          : roundMoney(seg.totalAmount / ds.length, props.currency);
         out[d] = v; assigned += v;
       });
     }

@@ -1,4 +1,4 @@
-// MVP1A-20261218 — loadTaxTables nhan client tuy chon de may chu keo don dung chung.
+// CURR3-20261218 — thue/chia tien/thong bao tien theo tien te khach san (VND nguyen, USD 2 le nua len).
 // MVP1B-20261218 — tien kenh ghi du ca khi dieu chinh giam lam thua (so du am cho xu ly), phat sinh sau tra phong, lien ket don gia han.
 // FREEZE2-20261217 — Split Cloudbeds co ban: Quick Edit moi cua, Override, tra toan ky khong huy doan sau.
 // FOLIOFIX4-20261216 — dieu chinh giam VAT dung phan, hoa don co thue cong them tren phong.
@@ -56,6 +56,7 @@ import {
 import { stayDates } from "@/lib/channex-outbox";
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
+import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 
 
 // CASE9FIX-20261213 — cot note tung chua ca metadata kenh (ma OTA, don test,
@@ -476,9 +477,9 @@ export function priceBreakdown(
     return { date, price: price === undefined ? null : price };
   });
   const unpriced = perNight.filter((n) => n.price === null).map((n) => n.date);
-  const roomTotal = perNight.reduce((s, n) => s + (n.price ?? 0), 0);
-  const feesTotal = extraFeesPerNight(plan, adults, children).total * dates.length;
-  return { perNight, unpriced, roomTotal, feesTotal, grandTotal: roomTotal + feesTotal };
+  const roomTotal = roundMoney(perNight.reduce((s, n) => s + (n.price ?? 0), 0), currency);
+  const feesTotal = roundMoney(extraFeesPerNight(plan, adults, children).total * dates.length, currency);
+  return { perNight, unpriced, roomTotal, feesTotal, grandTotal: roundMoney(roomTotal + feesTotal, currency) };
 }
 
 /** Ap gia tung dem da sua tay cua 1 don len bang gia tinh tu goi.
@@ -523,6 +524,7 @@ export function channelPreservedNightlyRates(
   newCheckOut: string,
   fallback?: { date: string; price: number | null }[],
   feesTotal = 0,
+  currency?: string,
 ): Record<string, number> | null {
   if (!channelSameNights(booking, newCheckIn, newCheckOut)) return null;
   const oldDates = stayDates(booking.checkIn, booking.checkOut);
@@ -535,8 +537,8 @@ export function channelPreservedNightlyRates(
   const sum = source.reduce((a, b) => a + b, 0);
   let assigned = 0;
   const values = source.map((v, i) => {
-    if (i === source.length - 1) return Math.max(0, target - assigned);
-    const value = sum > 0 ? Math.round((v * target) / sum) : Math.round(target / source.length);
+    if (i === source.length - 1) return Math.max(0, roundMoney(target - assigned, currency));
+    const value = sum > 0 ? roundMoney((v * target) / sum, currency) : roundMoney(target / source.length, currency);
     assigned += value;
     return value;
   });
@@ -558,9 +560,9 @@ export function editNightlyRatesFor(
   if (checkIn !== booking.checkIn || checkOut !== booking.checkOut) return undefined;
   return booking.nightlyRates ?? undefined;
 }
-export function channelPreservedBreakdown(booking: Reservation, newCheckIn: string, newCheckOut: string, fallback?: PriceBreakdown): PriceBreakdown | null {
+export function channelPreservedBreakdown(booking: Reservation, newCheckIn: string, newCheckOut: string, fallback?: PriceBreakdown, currency?: string): PriceBreakdown | null {
   const feesTotal = fallback?.feesTotal ?? 0;
-  const rates = channelPreservedNightlyRates(booking, newCheckIn, newCheckOut, fallback?.perNight, feesTotal);
+  const rates = channelPreservedNightlyRates(booking, newCheckIn, newCheckOut, fallback?.perNight, feesTotal, currency);
   if (!rates) return null;
   const perNight = stayDates(newCheckIn, newCheckOut).map((date) => ({ date, price: rates[date] }));
   const roomTotal = perNight.reduce((s, n) => s + n.price, 0);
@@ -678,7 +680,7 @@ export function validateCreate(
       breakdown,
     };
   if (breakdown.grandTotal + (input.extrasTotal ?? 0) <= 0)
-    return { ...fail("Tổng đơn đang là 0₫ — kiểm tra lại giá các đêm ở Lịch giá."), breakdown };
+    return { ...fail(`Tổng đơn đang là ${formatMoneyExact(0, input.currency)} — kiểm tra lại giá các đêm ở Lịch giá.`), breakdown };
   const stayErr = stayLengthError(input.restrictions, input.plan.id, input.checkIn, nightsBetween(input.checkIn, input.checkOut));
   if (stayErr) return { ...fail(stayErr), breakdown };
   const arrErr = arrivalError(input.restrictions, input.plan.id, input.checkIn, input.existingCheckIn);
@@ -741,7 +743,7 @@ export function validateEdit(
   const isLongStay = !!input.isLongStay && isFirstSplitSegment(input.booking, input.data.reservations);
   // CASE2FIX-20261213: gia kiem tra cua don kenh cung so dem la tong
   // tien kenh da chot, khong phai gia goi PMS o ngay moi.
-  const preserved = channelPreservedNightlyRates(input.booking, input.checkIn, input.checkOut);
+  const preserved = channelPreservedNightlyRates(input.booking, input.checkIn, input.checkOut, undefined, 0, input.currency);
   // CASE3FIX-20261213: bo snapshot nightly_rates cu khi doi loai/goi/
   // ngay — ke ca khi trang chi tiet/danh sach truyen thang vao day.
   const scoped = editNightlyRatesFor(input.booking, input.roomTypeId, input.plan?.id ?? "", input.checkIn, input.checkOut);
@@ -906,7 +908,7 @@ export function validateExtend(
   const depErr = departureError(restrictions, plan.id, newCheckOut);
   if (depErr) return fail(depErr);
   if (breakdown.grandTotal <= 0)
-    return fail("Tiền các đêm thêm đang là 0₫ — kiểm tra lại giá ở Lịch giá rồi gia hạn.");
+    return fail(`Tiền các đêm thêm đang là ${formatMoneyExact(0, opts?.currency)} — kiểm tra lại giá ở Lịch giá rồi gia hạn.`);
   // CASE20FIX-20261213: dem them phai qua CA 2 lop — ton loai phong
   // (gom dong ban theo kenh, don chua gan, giu phong, phong hong/ngung
   // ban) VA tung phong vat ly da gan (trung don khac/chan phong/hold).
@@ -1007,7 +1009,7 @@ export function canCheckIn(
     tuyet doi, khong ngoai le chuyen phai thu. Rieng tien phong kenh thu ho
     la khoan kenh no khach san, khong phai no khach nen khong chan; phat
     sinh khach dung them tai quay van chan nhu thuong. */
-export function canCheckOut(booking: Reservation, balance?: number, channelDue?: number, all?: Reservation[]): RuleResult {
+export function canCheckOut(booking: Reservation, balance?: number, channelDue?: number, all?: Reservation[], currency?: string): RuleResult {
   if (booking.status !== "in_house") return fail("Chỉ trả phòng được đơn đang ở.");
   if (all && splitNeighborsOf(booking, all).next)
     return fail("Khách còn đoạn ở tiếp theo (tách kỳ) — vào chi tiết đơn để Chuyển phòng, hoặc Trả phòng toàn kỳ ở đoạn đang ở.");
@@ -1016,11 +1018,11 @@ export function canCheckOut(booking: Reservation, balance?: number, channelDue?:
   const due = balance ?? (booking.totalAmount - booking.paidAmount - (booking.transferredChannelAmount ?? 0));
   if (due <= 0) return pass();
   if (booking.paymentCollector !== "channel_collect")
-    return fail(`Khách còn nợ tại quầy ${due.toLocaleString("vi-VN")}₫ — thu đủ tiền mới trả phòng được, không có ngoại lệ.`);
+    return fail(`Khách còn nợ tại quầy ${formatMoneyExact(due, currency)} — thu đủ tiền mới trả phòng được, không có ngoại lệ.`);
   const chDue = Math.max(0, channelDue ?? due);
   const guestDue = Math.max(0, due - chDue);
   if (guestDue > 0)
-    return fail(`Khách còn nợ ${guestDue.toLocaleString("vi-VN")}₫ tiền dịch vụ/phát sinh tại quầy — thu đủ tiền mới trả phòng được, không có ngoại lệ. Tiền phòng kênh thu hộ không chặn trả phòng.`);
+    return fail(`Khách còn nợ ${formatMoneyExact(guestDue, currency)} tiền dịch vụ/phát sinh tại quầy — thu đủ tiền mới trả phòng được, không có ngoại lệ. Tiền phòng kênh thu hộ không chặn trả phòng.`);
   return pass();
 }
 
@@ -1174,11 +1176,12 @@ export function serviceVatForNewLine(
   productCode: string,
   taxes: TaxFee[],
   productAssignments: ProductTaxAssignment[],
+  currency?: string,
 ): { taxAmount: number; taxCode: string | null } {
   const ids = new Set(productAssignments.filter((p) => p.productCode === productCode).map((p) => p.taxId));
   const applicable = taxes.filter((t) => t.active && t.amountType === "percent" && t.category === "exclusive" && ids.has(t.id));
   if (applicable.length === 0) return { taxAmount: 0, taxCode: null };
-  const total = applicable.reduce((sum, t) => sum + Math.round((amount * t.amount) / 100), 0);
+  const total = roundMoney(applicable.reduce((sum, t) => sum + roundMoney((amount * t.amount) / 100, currency), 0), currency);
   return { taxAmount: total, taxCode: applicable.map((t) => t.code).join("+") };
 }
 
@@ -1204,23 +1207,23 @@ export const isRoomAdjustment = (f: Pick<FolioItem, "kind" | "label" | "adjustme
 // cong them). Dong luu amount = phan chua VAT, taxAmount = VAT bi giam
 // (so am) de tong Folio va hoa don cung giam dung mot so.
 export function splitAdjustmentGross(opts: {
-  gross: number; target: AdjustmentTarget; booking: Reservation; serviceVatRate?: number;
+  gross: number; target: AdjustmentTarget; booking: Reservation; serviceVatRate?: number; currency?: string;
 }): { netAmount: number; taxAmount: number; taxCode: string | null; exclusiveTaxAmount: number } {
-  const gross = Math.max(0, Math.round(opts.gross));
+  const gross = Math.max(0, roundMoney(opts.gross, opts.currency));
   if (opts.target === "service") {
     const rate = opts.serviceVatRate ?? 10;
-    const net = rate > 0 ? Math.round(gross / (1 + rate / 100)) : gross;
-    return { netAmount: -net, taxAmount: -(gross - net), taxCode: rate > 0 ? "VAT10" : null, exclusiveTaxAmount: 0 };
+    const net = rate > 0 ? roundMoney(gross / (1 + rate / 100), opts.currency) : gross;
+    return { netAmount: -net, taxAmount: -roundMoney(gross - net, opts.currency), taxCode: rate > 0 ? "VAT10" : null, exclusiveTaxAmount: 0 };
   }
   const excRate = roomExclusiveVatRateOf(opts.booking);
-  const roomGross = excRate > 0 ? Math.round(gross / (1 + excRate / 100)) : gross;
+  const roomGross = excRate > 0 ? roundMoney(gross / (1 + excRate / 100), opts.currency) : gross;
   const incRate = roomVatRateOf(opts.booking);
-  const vat = incRate > 0 ? Math.round((roomGross * incRate) / (100 + incRate)) : 0;
+  const vat = incRate > 0 ? roundMoney((roomGross * incRate) / (100 + incRate), opts.currency) : 0;
   return {
     netAmount: -roomGross,
     taxAmount: -vat,
     taxCode: roomVatCodeOf(opts.booking),
-    exclusiveTaxAmount: -(gross - roomGross),
+    exclusiveTaxAmount: -roundMoney(gross - roomGross, opts.currency),
   };
 }
 export function folioServiceVatTotal(items: FolioItem[]): number {
@@ -1247,6 +1250,7 @@ export function computeTaxLines(opts: {
   booking: Reservation;
   items: FolioItem[];
   nightlyPrices: { date: string; price: number | null }[];
+  currency?: string;
 }): TaxLines {
   const incRate = roomVatRateOf(opts.booking);
   const excRate = roomExclusiveVatRateOf(opts.booking);
@@ -1262,27 +1266,28 @@ export function computeTaxLines(opts: {
     const stored = storedRoom.get(n.date);
     if (stored) {
       // Dem da chot: VAT lay tu so da luu — khong tinh lai khi thue doi.
-      vatInclusive += stored.taxAmount ?? Math.round((stored.amount * incRate) / (100 + incRate));
-      roomExclusive += Math.round((stored.amount * excRate) / 100);
+      vatInclusive += stored.taxAmount ?? roundMoney((stored.amount * incRate) / (100 + incRate), opts.currency);
+      roomExclusive += roundMoney((stored.amount * excRate) / 100, opts.currency);
     } else {
-      vatInclusive += Math.round((n.price * incRate) / (100 + incRate));
-      roomExclusive += Math.round((n.price * excRate) / 100);
+      vatInclusive += roundMoney((n.price * incRate) / (100 + incRate), opts.currency);
+      roomExclusive += roundMoney((n.price * excRate) / 100, opts.currency);
     }
   }
   // Doanh thu phong them tay / dem giu tien tra som: VAT8 tach ra da luu
   // tren dong (dong cu -> 8/108); thue cong them tren phong tinh tren
   // doanh thu nay nhu tren tien phong thuc o (CASE24FIX-20261213).
   for (const f of liveFolioItems(opts.items).filter((x) => !x.method && x.kind === "room_revenue")) {
-    vatInclusive += f.taxAmount ?? Math.round((f.amount * incRate) / (100 + incRate));
-    roomExclusive += Math.round((f.amount * excRate) / 100);
+    vatInclusive += f.taxAmount ?? roundMoney((f.amount * incRate) / (100 + incRate), opts.currency);
+    roomExclusive += roundMoney((f.amount * excRate) / 100, opts.currency);
   }
   // FOLIOFIX4: giam tien phong thi VAT trong gia va thue cong them cung giam.
   for (const f of liveFolioItems(opts.items).filter((x) => !x.method && isRoomAdjustment(x))) {
-    vatInclusive += f.taxAmount ?? Math.round((f.amount * incRate) / (100 + incRate));
-    roomExclusive += Math.round((f.amount * excRate) / 100);
+    vatInclusive += f.taxAmount ?? roundMoney((f.amount * incRate) / (100 + incRate), opts.currency);
+    roomExclusive += roundMoney((f.amount * excRate) / 100, opts.currency);
   }
   const vatService = folioServiceVatTotal(opts.items);
-  return { vatInclusive, vatInclusiveNet: roomTotal - vatInclusive, vatService, roomExclusive, roomTotal };
+  vatInclusive = roundMoney(vatInclusive, opts.currency); roomExclusive = roundMoney(roomExclusive, opts.currency); roomTotal = roundMoney(roomTotal, opts.currency);
+  return { vatInclusive, vatInclusiveNet: roundMoney(roomTotal - vatInclusive, opts.currency), vatService: roundMoney(vatService, opts.currency), roomExclusive, roomTotal };
 }
 
 // Tong phai tra cua don (ham chung): tien phong + dich vu + VAT dich vu
@@ -1291,9 +1296,10 @@ export function folioTotalsWithTax(
   booking: Reservation,
   items: FolioItem[],
   nightlyPrices: { date: string; price: number | null }[],
+  currency?: string,
 ): { totalDue: number; tax: TaxLines } {
-  const tax = computeTaxLines({ booking, items, nightlyPrices });
-  const totalDue = booking.totalAmount + folioExtrasTotal(items) + tax.vatService + tax.roomExclusive;
+  const tax = computeTaxLines({ booking, items, nightlyPrices, currency });
+  const totalDue = roundMoney(booking.totalAmount + folioExtrasTotal(items) + tax.vatService + tax.roomExclusive, currency);
   return { totalDue, tax };
 }
 
@@ -1305,6 +1311,7 @@ export function computeInvoiceVat(opts: {
   booking: Reservation;
   selectedRoomNights: { date: string; price: number | null }[];
   selectedItems: FolioItem[];
+  currency?: string;
 }): { vat8: number; vat10: number; roomExclusive: number; vat8Rate: number; vat8Code: string; exclusiveRate: number } {
   const incRate = roomVatRateOf(opts.booking);
   const excRate = roomExclusiveVatRateOf(opts.booking);
@@ -1318,20 +1325,20 @@ export function computeInvoiceVat(opts: {
     const stored = storedRoom.get(n.date);
     const amount = stored?.postedAt ? stored.amount : n.price;
     vat8 += stored?.postedAt
-      ? stored.taxAmount ?? Math.round((amount * incRate) / (100 + incRate))
-      : Math.round((amount * incRate) / (100 + incRate));
-    roomExclusive += Math.round((amount * excRate) / 100);
+      ? stored.taxAmount ?? roundMoney((amount * incRate) / (100 + incRate), opts.currency)
+      : roundMoney((amount * incRate) / (100 + incRate), opts.currency);
+    roomExclusive += roundMoney((amount * excRate) / 100, opts.currency);
   }
   for (const f of liveFolioItems(opts.selectedItems).filter((x) => !x.method && x.kind === "room_revenue")) {
-    vat8 += f.taxAmount ?? Math.round((f.amount * incRate) / (100 + incRate));
-    roomExclusive += Math.round((f.amount * excRate) / 100);
+    vat8 += f.taxAmount ?? roundMoney((f.amount * incRate) / (100 + incRate), opts.currency);
+    roomExclusive += roundMoney((f.amount * excRate) / 100, opts.currency);
   }
   for (const f of liveFolioItems(opts.selectedItems).filter((x) => !x.method && isRoomAdjustment(x))) {
-    vat8 += f.taxAmount ?? Math.round((f.amount * incRate) / (100 + incRate));
-    roomExclusive += Math.round((f.amount * excRate) / 100);
+    vat8 += f.taxAmount ?? roundMoney((f.amount * incRate) / (100 + incRate), opts.currency);
+    roomExclusive += roundMoney((f.amount * excRate) / 100, opts.currency);
   }
   const vat10 = folioServiceVatTotal(opts.selectedItems);
-  return { vat8, vat10, roomExclusive, vat8Rate: incRate, vat8Code: roomVatCodeOf(opts.booking), exclusiveRate: excRate };
+  return { vat8: roundMoney(vat8, opts.currency), vat10: roundMoney(vat10, opts.currency), roomExclusive: roundMoney(roomExclusive, opts.currency), vat8Rate: incRate, vat8Code: roomVatCodeOf(opts.booking), exclusiveRate: excRate };
 }
 
 // Tai bang thue + bang gan cua khach san (dung chung cho wizard / dat
@@ -1423,24 +1430,24 @@ export function netPaidBySource(items: FolioItem[], paidAmount: number): NetPaid
 }
 
 /** CASE24FIX-20261213: thue cong them tren phong thuc o + doanh thu phong (dem giu tien). */
-export function roomExclusiveAmountWithItems(booking: Reservation, items: FolioItem[]): number {
+export function roomExclusiveAmountWithItems(booking: Reservation, items: FolioItem[], currency?: string): number {
   const rate = roomExclusiveVatRateOf(booking);
   if (rate <= 0) return 0;
-  return roomExclusiveAmount(booking) + liveFolioItems(items)
+  return roundMoney(roomExclusiveAmount(booking, currency) + liveFolioItems(items)
     .filter((f) => !f.method && (f.kind === "room_revenue" || isRoomAdjustment(f)))
-    .reduce((a, f) => a + Math.round((f.amount * rate) / 100), 0);
+    .reduce((a, f) => a + roundMoney((f.amount * rate) / 100, currency), 0), currency);
 }
 
 /** Thue cong them tren tien phong cua 1 don (tu snapshot): tinh tung dem neu co gia tung dem da chot, khong thi tren tong tien phong. Seed = 0. */
-export function roomExclusiveAmount(booking: Reservation): number {
+export function roomExclusiveAmount(booking: Reservation, currency?: string): number {
   const rate = roomExclusiveVatRateOf(booking);
   if (rate <= 0) return 0;
   const nightly = booking.nightlyRates
     ? Object.entries(booking.nightlyRates).filter(([d, v]) => booking.checkIn <= d && d < booking.checkOut && typeof v === "number" && v >= 0)
     : [];
   if (nightly.length > 0 && nightly.length >= nightsBetween(booking.checkIn, booking.checkOut))
-    return nightly.reduce((a, [, v]) => a + Math.round((v * rate) / 100), 0);
-  return Math.round((booking.totalAmount * rate) / 100);
+    return roundMoney(nightly.reduce((a, [, v]) => a + roundMoney((v * rate) / 100, currency), 0), currency);
+  return roundMoney((booking.totalAmount * rate) / 100, currency);
 }
 
 /**
@@ -1473,7 +1480,7 @@ export type PaymentBreakdown = {
     phong chi ghi PMS, kenh van tra du so goc — ghi nhan du tien kenh,
     phan thua hien so du am cho xu ly (chuyen don lien ket / tra lai kenh),
     khong chan ghi tien that da ve. */
-export function paymentBreakdown(booking: Reservation, totalDue: number, items: FolioItem[], transferred = 0, transferredChannel = transferred): PaymentBreakdown {
+export function paymentBreakdown(booking: Reservation, totalDue: number, items: FolioItem[], transferred = 0, transferredChannel = transferred, currency?: string): PaymentBreakdown {
   // CASE40FIX2-20261215: "Cong no" khong phai tien da thu, ke ca dong cu.
   const directBillNet = liveFolioItems(items).filter((f) => f.method === "direct_bill" && (f.kind === "payment" || f.kind === "refund")).reduce((a, f) => a + f.amount, 0);
   const effectivePaid = Math.max(0, booking.paidAmount - Math.max(0, directBillNet));
@@ -1486,9 +1493,9 @@ export function paymentBreakdown(booking: Reservation, totalDue: number, items: 
     return { channelPaid, counterPaid: source.counter, unattributedPaid: source.unattributed, channelRoomDue: 0, deskDue, channelCollectible: 0, deskCollectible: Math.min(balance, deskDue), channelRoomGross: 0, channelRoomOriginal: 0, channelRecordable: 0, excess, channelExcess: 0, counterExcess: excess };
   }
   const roomAdj = liveFolioItems(items).filter((f) => !f.method && isRoomAdjustment(f)).reduce((a, f) => a + f.amount, 0);
-  const roomExc = roomExclusiveAmountWithItems(booking, items);
+  const roomExc = roomExclusiveAmountWithItems(booking, items, currency);
   const excRate = roomExclusiveVatRateOf(booking);
-  const roomAdjExc = liveFolioItems(items).filter((f) => !f.method && isRoomAdjustment(f)).reduce((a, f) => a + Math.round((f.amount * excRate) / 100), 0);
+  const roomAdjExc = liveFolioItems(items).filter((f) => !f.method && isRoomAdjustment(f)).reduce((a, f) => a + roundMoney((f.amount * excRate) / 100, currency), 0);
   const channelRoomOriginal = Math.max(0, booking.totalAmount + folioRoomRevenueTotal(items) + (roomExc - roomAdjExc));
   const channelRoomGross = Math.min(Math.max(0, totalDue), Math.max(0, channelRoomOriginal + roomAdj + roomAdjExc));
   const deskCharges = Math.max(0, totalDue - channelRoomGross);
@@ -1497,7 +1504,7 @@ export function paymentBreakdown(booking: Reservation, totalDue: number, items: 
   // Cap tong 2 phan dung so con no: du lieu cu lech nguon tien khong duoc
   // lam tong thu duoc vuot balance (chia ti le neu ca hai cung vuot).
   const rawDue = rawChannelDue + rawDeskDue;
-  const channelRoomDue = rawDue > balance && rawDue > 0 ? Math.round((balance * rawChannelDue) / rawDue) : rawChannelDue;
+  const channelRoomDue = rawDue > balance && rawDue > 0 ? roundMoney((balance * rawChannelDue) / rawDue, currency) : rawChannelDue;
   const deskDue = rawDue > balance ? Math.max(0, balance - channelRoomDue) : rawDeskDue;
   const channelExcess = Math.min(excess, Math.max(0, channelPaid - channelRoomGross));
   return {
@@ -1543,8 +1550,11 @@ export async function validateFreshCheckout(
 ): Promise<FreshCheckoutGuard> {
   const blocked = (error: string, deskDue = 0, channelDue = 0): FreshCheckoutGuard =>
     ({ ok: false, error, warnings: [], deskDue, channelDue, balance: deskDue + channelDue });
-  const { data: row, error: rowErr } = await supabase.from("reservations").select("*")
-    .eq("id", reservationId).eq("hotel_id", hotelId).maybeSingle();
+  const [{ data: row, error: rowErr }, { data: hotelRow }] = await Promise.all([
+    supabase.from("reservations").select("*").eq("id", reservationId).eq("hotel_id", hotelId).maybeSingle(),
+    supabase.from("hotels").select("currency").eq("id", hotelId).maybeSingle(), // CURR3
+  ]);
+  const currency = (hotelRow?.currency as string | undefined) ?? "VND";
   if (rowErr) return blocked("Chưa kiểm tra được số nợ mới nhất — chưa trả phòng. " + rowErr.message);
   if (!row) return blocked("Không tìm thấy đơn mới nhất — tải lại trang rồi thử lại.");
   if (row.status !== "in_house") return blocked("Đơn không còn ở trạng thái đang ở — tải lại trang rồi kiểm tra.");
@@ -1598,7 +1608,7 @@ export async function validateFreshCheckout(
     const matches = [...f.label.matchAll(/(\d+)\s*(?:đêm|dem|nights?)/gi)];
     const n = matches.length ? Number(matches[matches.length - 1][1]) : null;
     if (f.voided || f.method || f.kind === "room" || f.kind === "adjustment" || f.invoiceId || n === null || n <= usedNights || f.amount <= 0) return f;
-    return { ...f, amount: Math.round(f.amount * usedNights / n), taxAmount: f.taxAmount ? Math.round(f.taxAmount * usedNights / n) : f.taxAmount };
+    return { ...f, amount: roundMoney(f.amount * usedNights / n, currency), taxAmount: f.taxAmount ? roundMoney(f.taxAmount * usedNights / n, currency) : f.taxAmount };
   });
 
   let deskDue = 0;
@@ -1624,13 +1634,13 @@ export async function validateFreshCheckout(
     const usedNights = Math.max(1, nightsBetween(booking.checkIn, booking.checkOut));
     const dueItems = shorten ? adjusted(own, usedNights) : own;
     const totalDue = booking.totalAmount + folioExtrasTotal(dueItems) + folioServiceVatTotal(dueItems)
-      + roomExclusiveAmountWithItems(booking, dueItems);
+      + roomExclusiveAmountWithItems(booking, dueItems, currency);
     // Truyen transferred = phan cua kenh: no khach chuyen AR khong tru vao no quay.
-    const part = paymentBreakdown(booking, totalDue, dueItems, booking.transferredChannelAmount ?? 0, booking.transferredChannelAmount ?? 0);
+    const part = paymentBreakdown(booking, totalDue, dueItems, booking.transferredChannelAmount ?? 0, booking.transferredChannelAmount ?? 0, currency);
     deskDue += part.deskCollectible;
     channelDue += part.channelCollectible;
   }
-  const vnd = (n: number) => `${Math.round(n).toLocaleString("vi-VN")}₫`;
+  const vnd = (n: number) => formatMoneyExact(n, currency); // CURR3
   if (deskDue > 0 && !opts?.walkOut)
     return blocked(`Khách còn nợ tại quầy ${vnd(deskDue)} — thu đủ tiền mới trả phòng được, không có ngoại lệ${channelDue > 0 ? ` (tiền phòng kênh thu hộ còn thiếu ${vnd(channelDue)} không chặn trả phòng)` : ""}.`, deskDue, channelDue);
   return { ok: true, warnings: [], deskDue, channelDue, balance: deskDue };
@@ -1902,17 +1912,17 @@ export function refundableOriginalPayments(items: FolioItem[], folioId: string, 
     .filter((x) => x.remaining > 0);
 }
 
-export function validatePayment(amount: number, balance: number): RuleResult {
+export function validatePayment(amount: number, balance: number, currency?: string): RuleResult {
   if (!(amount > 0)) return fail("Số tiền thu phải lớn hơn 0.");
   if (amount > balance)
-    return fail(`Chỉ còn nợ ${balance.toLocaleString("vi-VN")}₫ — không thu quá số nợ.`);
+    return fail(`Chỉ còn nợ ${formatMoneyExact(balance, currency)} — không thu quá số nợ.`);
   return pass();
 }
 
 // Hoan tien (FOLIO1, kieu Cloudbeds): chi hoan trong so da thu (tru so da hoan truoc do).
-export function validateRefund(amount: number, paidAmount: number): RuleResult {
+export function validateRefund(amount: number, paidAmount: number, currency?: string): RuleResult {
   if (!(amount > 0)) return fail("Số tiền hoàn phải lớn hơn 0.");
   if (amount > paidAmount)
-    return fail(`Chỉ đã thu ${paidAmount.toLocaleString("vi-VN")}₫ — không hoàn quá số đã thu.`);
+    return fail(`Chỉ đã thu ${formatMoneyExact(paidAmount, currency)} — không hoàn quá số đã thu.`);
   return pass();
 }

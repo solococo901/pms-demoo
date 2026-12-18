@@ -1,4 +1,5 @@
 "use client";
+// CURR3-20261218 — tab Currencies dung o chon VND/USD dung chung (canh bao khong quy doi + Channex + nhat ky).
 // FREEZE3FIX-20261217 — khong cho nhap dau tru (NOMINUS2-20261217: thu go dau tru thi o do + khoa luu toi khi xoa trong o).
 // NEGMONEY1-20261217 — so bat dau hoa don am/0 hien loi + chan luu, khong kep ve 1.
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
@@ -9,7 +10,7 @@
 // tien da thu, khong tru the that — tru that lam o GD5 (OnePay/VietQR).
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, unsignedDecimalText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
+import { NEGATIVE_MONEY_ERROR, formatMoneyInput, isNegativeMoneyText, moneyInputText, parseMoneyInput, unsignedDecimalText, useMinusAttempt } from "@/lib/money-input"; // CURR3-20261218
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
@@ -28,6 +29,7 @@ import {
   type TaxFee,
 } from "@/lib/mock-data";
 import ConfirmDialog from "@/components/ConfirmDialog";
+import CurrencySelector from "@/components/CurrencySelector"; // CURR3-20261218
 import { formatInvoiceNumber } from "@/lib/booking-rules";
 import { formatMoney } from "@/lib/money";
 import { useToast } from "@/components/Toast";
@@ -39,7 +41,6 @@ type FinTab = "methods" | "invoices" | "currencies" | "taxes";
 type MethodSub = "card" | "bank" | "alternative" | "custom";
 type InvSub = "invoice" | "proforma" | "credit" | "receipt";
 
-const CURRENCIES = ["VND", "USD", "EUR", "GBP", "JPY", "AUD", "SGD", "THB", "KRW", "CNY", "HKD"];
 
 type TaxFormState = {
   id: string | null; // null = tao moi
@@ -1109,24 +1110,10 @@ export default function FinancePage() {
           {tab === "currencies" && (
             <div className="mt-4 rounded-lg border border-line bg-surface px-4 py-4">
               <div className="font-semibold text-ink">Tiền tệ chính</div>
-              <p className="mt-1 text-sm text-muted">1 tiền tệ chính cho mỗi khách sạn. Ngoại tệ chỉ để thu tiền mặt — chưa làm trong đợt này, nên chưa có quản lý tỉ giá.</p>
-              <label className="mt-4 block max-w-xs">
-                <span className="sr-only">Tiền tệ chính</span>
-                <select
-                  value={currency}
-                  aria-label="Tiền tệ chính"
-                  onChange={async (e) => {
-                    setCurrency(e.target.value);
-                    const { error } = await supabase.from("hotels").update({ currency: e.target.value }).eq("id", HOTEL_ID);
-                    if (error) showToast("Đổi tiền tệ không thành công: " + error.message, "error");
-                    else showToast(`Đã đổi tiền tệ chính sang ${e.target.value}.`, "success");
-                  }}
-                  className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary"
-                >
-                  {CURRENCIES.map((c) => (<option key={c} value={c}>{c}</option>))}
-                </select>
-              </label>
-              <p className="mt-3 text-sm text-ink">Ví dụ hiển thị: <b>{formatMoney(1000000, currency)}</b> (1.000.000 theo tiền tệ này).</p>
+              <p className="mt-1 text-sm text-muted">Mỗi khách sạn chọn 1 tiền tệ chính: VND hoặc USD. Mọi giá, đơn và Folio của khách sạn tính theo tiền tệ này. Chưa có quản lý tỉ giá ngoại tệ.</p>
+              <div className="mt-4">
+                <CurrencySelector hotelId={HOTEL_ID} currency={currency} onChanged={setCurrency} />
+              </div>
             </div>
           )}
         </>
@@ -1169,7 +1156,7 @@ export default function FinancePage() {
                     <label className="block">
                       <span className="font-medium text-ink">Amount *</span>
                       <div className="mt-1 flex gap-2">
-                        <input onKeyDown={minusTax.keyDown} onBeforeInput={minusTax.beforeInput} onPaste={minusTax.paste} onDrop={minusTax.drop} onInput={minusTaxInput} type="text" inputMode="decimal" value={taxForm.amount} aria-invalid={isNegativeMoneyText(taxForm.amount)} onChange={(e) => setTaxForm({ ...taxForm, amount: unsignedDecimalText(e.target.value) })} className={`w-full rounded-lg border bg-surface px-3 py-2 text-sm outline-none ${isNegativeMoneyText(taxForm.amount) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />
+                        <input onKeyDown={minusTax.keyDown} onBeforeInput={minusTax.beforeInput} onPaste={minusTax.paste} onDrop={minusTax.drop} onInput={minusTaxInput} type="text" inputMode="decimal" value={taxForm.amountType === "fixed" ? formatMoneyInput(taxForm.amount, currency) : taxForm.amount} aria-invalid={isNegativeMoneyText(taxForm.amount)} onChange={(e) => setTaxForm({ ...taxForm, amount: taxForm.amountType === "fixed" ? moneyInputText(e.target.value, currency) : unsignedDecimalText(e.target.value) })} className={`w-full rounded-lg border bg-surface px-3 py-2 text-sm outline-none ${isNegativeMoneyText(taxForm.amount) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />
                         <select value={taxForm.amountType} onChange={(e) => setTaxForm({ ...taxForm, amountType: e.target.value as "percent" | "fixed" })} className="rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
                           <option value="percent">Percent</option>
                           <option value="fixed">Fixed</option>

@@ -75,6 +75,7 @@ import { ToastProvider } from "@/components/Toast";
 import { GuestTagChips } from "@/components/GuestTagChips";
 import { IconBed, IconBell, IconCalendar, IconDroplet, IconPlus } from "@/components/icons";
 import { supabase } from "@/lib/supabase";
+import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId, DEFAULT_HOTEL_ID, HOTEL_STORAGE_KEY, rememberHotel } from "@/lib/current-hotel";
 import { useCurrentRole } from "@/lib/current-role";
@@ -151,7 +152,7 @@ const bellLocalISO = (d: Date) => {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 };
 const bellFmtDay = (iso: string) => iso.split("-").reverse().join("/");
-const bellFmtMoney = (n: number) => `${Math.round(n).toLocaleString("vi-VN")}₫`;
+const bellFmtMoney = (n: number, currency = "VND") => formatMoneyExact(n, currency); // CURR3-20261218
 
 
 function HotelSwitcher() {
@@ -354,6 +355,7 @@ function Shell({ children }: { children: ReactNode }) {
     router.push(`/${menuHotel}/guests?q=${encodeURIComponent(name)}`);
   };
   const [bellLoading, setBellLoading] = useState(false);
+  const [bellCurrency, setBellCurrency] = useState("VND"); // CURR3-20261218
   const [bellError, setBellError] = useState(false);
   const loadBellItems = () => {
     if (!menuHotel) return;
@@ -363,6 +365,8 @@ function Shell({ children }: { children: ReactNode }) {
       // Chi lay viec cua chuong (cho duyet + den/di hom nay) roi phan trang:
       // khong tai toan bo don, cung khong mat viec khi vuot 1000 dong.
       const today = bellLocalISO(new Date());
+      const { data: hotelCur } = await supabase.from("hotels").select("currency").eq("id", menuHotel).maybeSingle();
+      if (hotelCur?.currency) setBellCurrency(hotelCur.currency as string);
       const { data, error } = await fetchAllPages((from, to) => supabase
         .from("reservations")
         .select("id, guest_name, check_in, check_out, status, total_amount, paid_amount, split_stay_id, split_index")
@@ -822,7 +826,7 @@ function Shell({ children }: { children: ReactNode }) {
                                   <div className="text-sm font-semibold text-ink">{r.guestName}</div>
                                   <div className="text-xs text-muted">
                                     {r.roomNumbers.length > 0 ? `Phòng ${r.roomNumbers.join(", ")}` : "Chưa gán phòng"}
-                                    {r.balance > 0 ? ` · Còn nợ ${bellFmtMoney(r.balance)}` : " · Đã thu đủ"}
+                                    {r.balance > 0 ? ` · Còn nợ ${bellFmtMoney(r.balance, bellCurrency)}` : " · Đã thu đủ"}
                                   </div>
                                 </Link>
                               ))}

@@ -11,6 +11,7 @@
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
 import { currentHotelId } from "@/lib/current-hotel";
 import { useCurrentRole } from "@/lib/current-role";
 import { useToast } from "@/components/Toast";
@@ -25,7 +26,7 @@ const localISO = (d: Date) => {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 };
 const fmtDate = (iso: string) => iso.split("-").reverse().join("/");
-const fmt = (n: number) => n.toLocaleString("vi-VN");
+const fmt = (n: number, currency = "VND") => formatMoneyExact(n, currency); // CURR3-20261218
 const addDays = (d: string, n: number) =>
   new Date(new Date(d + "T00:00:00Z").getTime() + n * DAY_MS)
     .toISOString()
@@ -53,6 +54,7 @@ export default function NightAuditPage() {
   const role = useCurrentRole();
   const { showToast } = useToast();
   const [hotelName, setHotelName] = useState("");
+  const [currency, setCurrency] = useState("VND"); // CURR3-20261218
   const [todayStr, setTodayStr] = useState("");
   // Ngay lam viec dang mo; null = chua chay kiem dem lan nao.
   const [businessDate, setBusinessDate] = useState<string | null>(null);
@@ -88,7 +90,7 @@ export default function NightAuditPage() {
     // chua co — doc ten khach san rieng, khong chan trang.
     const hotelRes = await supabase
       .from("hotels")
-      .select("name, business_date")
+      .select("name, business_date, currency")
       .eq("id", HOTEL_ID)
       .single();
     if (hotelRes.error) {
@@ -107,6 +109,7 @@ export default function NightAuditPage() {
       setSetupWarning(true);
     } else {
       setHotelName(hotelRes.data?.name ?? "");
+      if ((hotelRes.data as any)?.currency) setCurrency((hotelRes.data as any).currency as string);
       setBusinessDate((hotelRes.data?.business_date as string | null) ?? null);
     }
     setBdLoaded(true);
@@ -287,7 +290,7 @@ export default function NightAuditPage() {
         return;
       }
       showToast(
-        `Đã chốt ngày ${fmtDate(data.businessDate ?? closingDate)} — ghi tiền phòng ${data.roomsPosted ?? 0} đơn, ${fmt(data.roomTotal ?? 0)}₫. Ngày làm việc mới: ${fmtDate(data.nextBusinessDate ?? addDays(closingDate, 1))}.`,
+        `Đã chốt ngày ${fmtDate(data.businessDate ?? closingDate)} — ghi tiền phòng ${data.roomsPosted ?? 0} đơn, ${fmt(data.roomTotal ?? 0, currency)}. Ngày làm việc mới: ${fmtDate(data.nextBusinessDate ?? addDays(closingDate, 1))}.`,
       );
       await loadAll();
     } catch (e) {
@@ -410,7 +413,7 @@ export default function NightAuditPage() {
             <p className="mt-1 text-sm">
               {cashCount === 0
                 ? "Không có giao dịch tiền mặt nào."
-                : `${cashCount} giao dịch · ${fmt(cashTotal)}₫ — đối chiếu với két tiền trước khi chốt.`}
+                : `${cashCount} giao dịch · ${fmt(cashTotal, currency)} — đối chiếu với két tiền trước khi chốt.`}
             </p>
             <p className="mt-1 text-sm text-muted">
               Sẽ ghi tiền phòng cho {inHouseTonight.length} đơn đang ở trong đêm {fmtDate(closingDate)}.
@@ -451,11 +454,11 @@ export default function NightAuditPage() {
           <>
             <p className="mt-1 text-sm text-muted">Tính theo ngày dịch vụ {fmtDate(tbDate)} (dòng đã huỷ không tính).</p>
             <div className="mt-3 space-y-2 text-sm">
-              <div className="flex justify-between"><span className="text-muted">Tiền phòng đã ghi</span><span className="font-semibold text-ink">{fmt(tbRoom)}₫</span></div>
-              <div className="flex justify-between"><span className="text-muted">Dịch vụ &amp; điều chỉnh</span><span className="font-semibold text-ink">{fmt(tbServices)}₫</span></div>
-              <div className="flex justify-between"><span className="text-muted">Tổng thu trong ngày</span><span className="font-semibold text-ink">{fmt(tbPayments)}₫</span></div>
-              <div className="flex justify-between"><span className="text-muted">Hoàn tiền trong ngày</span><span className="font-semibold text-ink">{fmt(-tbRefunds)}₫</span></div>
-              <div className="flex justify-between border-t border-line pt-2"><span className="font-bold text-ink">Còn nợ phát sinh trong ngày</span><span className="font-bold text-ink">{fmt(tbDue)}₫</span></div>
+              <div className="flex justify-between"><span className="text-muted">Tiền phòng đã ghi</span><span className="font-semibold text-ink">{fmt(tbRoom, currency)}</span></div>
+              <div className="flex justify-between"><span className="text-muted">Dịch vụ &amp; điều chỉnh</span><span className="font-semibold text-ink">{fmt(tbServices, currency)}</span></div>
+              <div className="flex justify-between"><span className="text-muted">Tổng thu trong ngày</span><span className="font-semibold text-ink">{fmt(tbPayments, currency)}</span></div>
+              <div className="flex justify-between"><span className="text-muted">Hoàn tiền trong ngày</span><span className="font-semibold text-ink">{fmt(-tbRefunds, currency)}</span></div>
+              <div className="flex justify-between border-t border-line pt-2"><span className="font-bold text-ink">Còn nợ phát sinh trong ngày</span><span className="font-bold text-ink">{fmt(tbDue, currency)}</span></div>
             </div>
             <p className="mt-2 text-xs text-muted">
               Còn nợ phát sinh = tiền phòng + dịch vụ &amp; điều chỉnh − tổng thu + hoàn tiền. Đây là tiền phát sinh trong ngày đó, không phải tổng nợ của khách sạn.
@@ -485,7 +488,7 @@ export default function NightAuditPage() {
                 <tr key={r.id} className="border-b border-line">
                   <td className="py-2 pr-2">{fmtDate(r.businessDate)}</td>
                   <td className="py-2 pr-2">{r.roomsPosted}</td>
-                  <td className="py-2 pr-2 text-right">{fmt(r.roomTotal)}₫</td>
+                  <td className="py-2 pr-2 text-right">{fmt(r.roomTotal, currency)}</td>
                   <td className="py-2 pr-2">{r.auto ? "Tự động 2h sáng" : "Chạy tay"}</td>
                   <td className="py-2">{new Date(r.createdAt).toLocaleString("vi-VN")}</td>
                 </tr>

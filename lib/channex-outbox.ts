@@ -1,3 +1,4 @@
+// CHANPART1-20261219 — gom gui toi da 1 luot/7 giay/toa, 429 cho dung retry_after khong dot attempts.
 // MVP1A-20261218 — trinh duyet nhan viec (claim sending) truoc khi gui de khong gui trung voi cron may chu.
 // ============================================================
 // CHANNEX OUTBOX — lib/channex-outbox.ts
@@ -129,7 +130,25 @@ export type DrainResult = { sent: number; pending: number; failed: number; chann
 // /api/channex/sync da chia 2000 gia tri/lan goi Channex nen
 // 1500 muc van chi la 1 lan goi ton + 1 lan goi han che, duoi
 // gioi han 10 lan/phut cua Channex.
+// CHANPART1: Channex gioi han 10 lan/phut/property. Sua nhanh 25 lan ma gui
+// ngay tung lan thi cham 429; gom cac thay doi trong 7 giay thanh 1 luot
+// (ton + han che = 2 lan goi) nen toi da ~8 luot/phut, duoi gioi han.
+const lastDrainAt = new Map<string, number>();
+const drainTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const DRAIN_MIN_INTERVAL_MS = 7000;
+
 export async function drainChannexOutbox(hotelId: string, propertyId: string): Promise<DrainResult> {
+  const since = Date.now() - (lastDrainAt.get(hotelId) ?? 0);
+  if (since < DRAIN_MIN_INTERVAL_MS) {
+    if (!drainTimers.has(hotelId)) {
+      drainTimers.set(hotelId, setTimeout(() => {
+        drainTimers.delete(hotelId);
+        window.dispatchEvent(new Event("channex-outbox"));
+      }, DRAIN_MIN_INTERVAL_MS - since));
+    }
+    return { sent: 0, pending: await countPendingOutbox(hotelId).catch(() => 0), failed: 0, channels: [] };
+  }
+  lastDrainAt.set(hotelId, Date.now());
   // MVP1A: may chu dang gui do thi cho luot sau, tranh gui trung / gia cu de gia moi.
   const { count: freshSending } = await supabase
     .from("channex_outbox")
@@ -171,12 +190,15 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
   const rows = claimFailed ? dueList : dueList.filter((r) => claimedIds.has(r.id));
   if (rows.length === 0) return { sent: 0, pending: dueList.length, failed: 0, channels: [] };
 
-  const availability = rows
-    .filter((r) => r.kind === "availability")
-    .map((r) => r.payload);
-  const restrictions = rows
-    .filter((r) => r.kind === "restrictions")
-    .map((r) => r.payload);
+  // CHANPART1: cung 1 o sua nhieu lan chi gui gia tri MOI NHAT 1 lan.
+  const latestByKey = new Map<string, (typeof rows)[number]>();
+  for (const r of rows) {
+    const p = r.payload as { room_type_id?: string; rate_plan_id?: string; date?: string };
+    latestByKey.set(`${r.kind}|${p.room_type_id ?? p.rate_plan_id ?? ""}|${p.date ?? ""}`, r);
+  }
+  const deduped = [...latestByKey.values()];
+  const availability = deduped.filter((r) => r.kind === "availability").map((r) => r.payload);
+  const restrictions = deduped.filter((r) => r.kind === "restrictions").map((r) => r.payload);
 
   const res = await fetch("/api/channex/sync", {
     method: "POST",
@@ -247,9 +269,12 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
     if (!failedGroups.has(key)) failedGroups.set(key, []);
     failedGroups.get(key)!.push(r);
   }
+  // CHANPART1: 429 khong phai loi du lieu — cho dung retry_after, khong cong attempts.
+  const retryAfterSec = Number(data?.retryAfterSec ?? "");
+  const isRateLimited = Number.isFinite(retryAfterSec) && retryAfterSec > 0;
   for (const group of failedGroups.values()) {
-    const attempts = (group[0].attempts ?? 0) + 1;
-    const giveUp = attempts >= MAX_ATTEMPTS;
+    const attempts = isRateLimited ? (group[0].attempts ?? 0) : (group[0].attempts ?? 0) + 1;
+    const giveUp = !isRateLimited && attempts >= MAX_ATTEMPTS;
     if (giveUp) failed += group.length;
     else pending += group.length;
     for (let i = 0; i < group.length; i += 300) {
@@ -260,7 +285,7 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
           last_error: kindErr(group[0]),
           status: giveUp ? "failed" : "pending",
           locked_at: null,
-          next_attempt_at: giveUp ? null : new Date(Date.now() + Math.min(60, 2 ** Math.max(0, attempts - 1)) * 60_000).toISOString(),
+          next_attempt_at: giveUp ? null : new Date(Date.now() + (isRateLimited ? Math.min(retryAfterSec, 900) * 1000 : Math.min(60, 2 ** Math.max(0, attempts - 1)) * 60_000)).toISOString(),
         })
         .in("id", group.slice(i, i + 300).map((r) => r.id));
     }

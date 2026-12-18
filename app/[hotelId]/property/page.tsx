@@ -7,7 +7,8 @@
 // Chi cac truong Cloudbeds co o nhap; gia tri cu khong co o nhap giu trong state va ghi lai khi luu.
 
 import { useEffect, useRef, useState } from "react";
-import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, parseUnsignedMoney, unsignedDecimalText, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
+import { NEGATIVE_MONEY_ERROR, formatMoneyInput, isNegativeMoneyText, moneyInputText, parseMoneyInput, parseUnsignedMoney, unsignedDecimalText, useMinusAttempt } from "@/lib/money-input"; // CURR3-20261218
+import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import type { Map as LeafletMap, Marker as LeafletMarker } from "leaflet";
@@ -375,7 +376,7 @@ export default function PropertyPage() {
         postalCode: profile.postalCode ?? "",
         printHeaderUrl: profile.printHeaderUrl ?? "",
       });
-      if (profile.config) setConfig(profile.config as HotelConfig);
+      if (profile.config) setConfig({ ...(profile.config as HotelConfig), currency: (row.currency as string) || "VND" }); // CURR3: dong bo ban sao chet
       setAmenities(profile.amenities ?? []);
       setPhotos(profile.photos ?? []);
       setNearby(profile.nearby ?? []);
@@ -540,13 +541,13 @@ export default function PropertyPage() {
       contactFirstName: extra.contactFirstName, contactLastName: extra.contactLastName,
       addressLine2: extra.addressLine2, state: extra.state,
       postalCode: extra.postalCode, printHeaderUrl: extra.printHeaderUrl,
-      config, amenities, photos, nearby,
+      config: { ...config, currency }, amenities, photos, nearby, // CURR3
       paymentPolicies: payPolicies, cancellationPolicies: cancelPolicies,
       paymentMethods: methods, alerts,
       smartPolicies, channelDeposit: deposit,
       termsVi, termsEn, privacyVi, privacyEn,
       lateCheckOutOffered: lateOffer, lateCheckOutTime: lateTime,
-      lateCheckOutFee: lateFee === "" ? 0 : Number(lateFee), lateCheckOutFeeType: lateFeeType,
+      lateCheckOutFee: lateFee === "" ? 0 : lateFeeType === "fixed" ? roundMoney(parseMoneyInput(lateFee, currency), currency) : Number(lateFee), lateCheckOutFeeType: lateFeeType,
       checkinRules, defaultDirectStatus, autoConfirmOnPayment,
     };
     const { error } = await supabase.from("hotels").update({
@@ -645,8 +646,7 @@ export default function PropertyPage() {
   };
 
   // ----- POLICIES: dinh dang tien theo tien te KS -----
-  const fmtMoney = (n: number) =>
-    currency === "USD" ? "$" + Math.round(n).toLocaleString("en-US") : Math.round(n).toLocaleString("vi-VN");
+  const fmtMoney = (n: number) => formatMoneyExact(n, currency); // CURR3-20261218
   const pluralUnit = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
 
   // Tao doan van Policy Rule tu du lieu co cau truc (giong anh Cloudbeds gui).
@@ -710,7 +710,7 @@ export default function PropertyPage() {
     if (!name) { showToast("Chưa nhập tên chính sách.", "error"); return; }
     if (minus.minusAttempt || (polGuaranteeType === "percent" && isNegativeMoneyText(polGuaranteePercent)) || (polGuaranteeType === "fixed" && isNegativeMoneyText(polGuaranteeAmount))) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; }
     const pct = Number(polGuaranteePercent);
-    const amt = Number(polGuaranteeAmount);
+    const amt = roundMoney(parseMoneyInput(polGuaranteeAmount, currency), currency);
     const val = Number(polCancelValue);
     if (polGuaranteeType === "percent" && !(pct > 0 && pct <= 100)) { showToast("Phần trăm thu trước phải từ 1 đến 100.", "error"); return; }
     if (polGuaranteeType === "fixed" && !(amt > 0)) { showToast("Số tiền cố định phải lớn hơn 0.", "error"); return; }
@@ -1443,7 +1443,7 @@ export default function PropertyPage() {
                     <label className="flex cursor-pointer flex-wrap items-center gap-2"><input type="radio" checked={polGuaranteeType === "percent"} onChange={() => setPolGuaranteeType("percent")} className="accent-primary" /> Thu
                       <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="decimal" value={polGuaranteePercent} aria-invalid={minus.minusAttempt || isNegativeMoneyText(polGuaranteePercent)} onChange={(e) => setPolGuaranteePercent(unsignedDecimalText(e.target.value))} className={`w-20 rounded-lg border bg-surface px-2 py-1 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(polGuaranteePercent) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} /> % tổng tiền lúc đặt{(minus.minusAttempt || isNegativeMoneyText(polGuaranteePercent)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</label>
                     <label className="flex cursor-pointer flex-wrap items-center gap-2"><input type="radio" checked={polGuaranteeType === "fixed"} onChange={() => setPolGuaranteeType("fixed")} className="accent-primary" /> Thu số cố định mỗi đêm
-                      <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={polGuaranteeAmount} aria-invalid={minus.minusAttempt || isNegativeMoneyText(polGuaranteeAmount)} onChange={(e) => setPolGuaranteeAmount(unsignedIntegerText(e.target.value))} className={`w-28 rounded-lg border bg-surface px-2 py-1 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(polGuaranteeAmount) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} /> {currency}{(minus.minusAttempt || isNegativeMoneyText(polGuaranteeAmount)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</label>
+                      <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={formatMoneyInput(polGuaranteeAmount, currency)} aria-invalid={minus.minusAttempt || isNegativeMoneyText(polGuaranteeAmount)} onChange={(e) => setPolGuaranteeAmount(moneyInputText(e.target.value, currency))} className={`w-28 rounded-lg border bg-surface px-2 py-1 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(polGuaranteeAmount) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} /> {currency}{(minus.minusAttempt || isNegativeMoneyText(polGuaranteeAmount)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</label>
                   </div>
                   <label className="mt-3 flex cursor-pointer items-center gap-2 text-sm text-ink"><input type="checkbox" checked={polTaxesIncluded} onChange={(e) => setPolTaxesIncluded(e.target.checked)} className="accent-primary" /> Taxes and fees are included</label>
                   <p className="mt-4 text-sm font-bold text-ink">Huỷ (Cancellation)</p>
@@ -1514,7 +1514,7 @@ export default function PropertyPage() {
                   {deposit.type === "percent" && <span className="flex items-center gap-2">Thu <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="decimal" value={depositText} aria-invalid={minus.minusAttempt || isNegativeMoneyText(depositText)} onChange={(e) => { const t = unsignedDecimalText(e.target.value); setDepositText(t); setDeposit({ ...deposit, amount: parseUnsignedMoney(t) }); }} className={`w-20 rounded-lg border bg-surface px-2 py-1 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(depositText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} /> % tổng tiền đặt phòng{(minus.minusAttempt || isNegativeMoneyText(depositText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</span>}
                 </label>
                 <label className="flex cursor-pointer flex-wrap items-center gap-2"><input type="radio" disabled={minus.minusAttempt} checked={deposit.type === "fixed"} onChange={() => setDeposit({ ...deposit, type: "fixed" })} className="accent-primary" /> Số tiền cố định
-                  {deposit.type === "fixed" && <span className="flex items-center gap-2">Thu <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={depositText} aria-invalid={minus.minusAttempt || isNegativeMoneyText(depositText)} onChange={(e) => { const t = unsignedIntegerText(e.target.value); setDepositText(t); setDeposit({ ...deposit, amount: parseUnsignedMoney(t) }); }} className={`w-28 rounded-lg border bg-surface px-2 py-1 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(depositText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} /> {currency}{(minus.minusAttempt || isNegativeMoneyText(depositText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</span>}
+                  {deposit.type === "fixed" && <span className="flex items-center gap-2">Thu <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={formatMoneyInput(depositText, currency)} aria-invalid={minus.minusAttempt || isNegativeMoneyText(depositText)} onChange={(e) => { const t = moneyInputText(e.target.value, currency); setDepositText(t); setDeposit({ ...deposit, amount: roundMoney(parseMoneyInput(t, currency), currency) }); }} className={`w-28 rounded-lg border bg-surface px-2 py-1 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(depositText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} /> {currency}{(minus.minusAttempt || isNegativeMoneyText(depositText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</span>}
                 </label>
                 <label className="flex cursor-pointer items-center gap-2"><input type="radio" disabled={minus.minusAttempt} checked={deposit.type === "first_day"} onChange={() => setDeposit({ ...deposit, type: "first_day" })} className="accent-primary" /> Giá đêm đầu tiên</label>
                 <label className="flex cursor-pointer items-center gap-2"><input type="radio" disabled={minus.minusAttempt} checked={deposit.type === "none"} onChange={() => setDeposit({ ...deposit, type: "none" })} className="accent-primary" /> Không thu cọc lúc đặt phòng</label>
@@ -1630,7 +1630,7 @@ export default function PropertyPage() {
                     <input type="time" className={boxInputCls} value={lateTime} onChange={(e) => setLateTime(e.target.value)} />
                   </BoxField>
                   <BoxField label="Phí trả muộn">
-                    <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="decimal" aria-invalid={minus.minusAttempt || isNegativeMoneyText(lateFee)} className={`${boxInputCls} ${minus.minusAttempt || isNegativeMoneyText(lateFee) ? "border-danger focus:border-danger" : ""}`} value={lateFee} onChange={(e) => setLateFee(unsignedDecimalText(e.target.value))} placeholder="0" />{(minus.minusAttempt || isNegativeMoneyText(lateFee)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
+                    <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="decimal" aria-invalid={minus.minusAttempt || isNegativeMoneyText(lateFee)} className={`${boxInputCls} ${minus.minusAttempt || isNegativeMoneyText(lateFee) ? "border-danger focus:border-danger" : ""}`} value={lateFeeType === "fixed" ? formatMoneyInput(lateFee, currency) : lateFee} onChange={(e) => setLateFee(lateFeeType === "fixed" ? moneyInputText(e.target.value, currency) : unsignedDecimalText(e.target.value))} placeholder="0" />{(minus.minusAttempt || isNegativeMoneyText(lateFee)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
                   </BoxField>
                   <div className="flex gap-4 text-sm text-ink sm:col-span-2">
                     <label className="flex cursor-pointer items-center gap-2"><input type="radio" checked={lateFeeType === "percent"} onChange={() => setLateFeeType("percent")} className="accent-primary" /> % tổng tiền phòng</label>

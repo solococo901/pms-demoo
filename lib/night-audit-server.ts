@@ -1,3 +1,4 @@
+// CURR3-20261218 — kiem dem tinh gia/thue/chia dem theo tien te khach san.
 // MVP1A-20261218 — lib/night-audit-server.ts
 // Loi kiem dem dung chung: nut chay tay (admin), tu dong khi mo app va
 // cron may chu 2 gio sang deu vao day — 1 cach chot ngay duy nhat.
@@ -12,6 +13,7 @@ import {
   roomVatOfSnapshot,
 } from "@/lib/booking-rules";
 import { allocateRoomCharges, pendingRoomChargeId } from "@/lib/room-charge-folio";
+import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 import {
   resolvePlanPrice,
   type BaseRatePeriod,
@@ -21,16 +23,17 @@ import {
 
 const DAY_MS = 86_400_000;
 const fmtDate = (d: string) => d.split("-").reverse().join("/");
-const fmt = (n: number) => n.toLocaleString("vi-VN");
+const fmt = (n: number, currency = "VND") => formatMoneyExact(n, currency); // CURR3-20261218
 const addDays = (d: string, n: number) =>
   new Date(new Date(d + "T00:00:00Z").getTime() + n * DAY_MS).toISOString().slice(0, 10);
 const todayInTz = (tz: string) =>
   new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 const hourInTz = (tz: string) =>
   Number(new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", hour12: false }).format(new Date()));
-const splitEvenly = (total: number, nights: number, idx: number) => {
-  const base = Math.floor(total / Math.max(1, nights));
-  return idx === nights - 1 ? total - base * (nights - 1) : base;
+const splitEvenly = (total: number, nights: number, idx: number, currency = "VND") => {
+  const n = Math.max(1, nights);
+  const base = roundMoney(total / n, currency);
+  return idx === n - 1 ? roundMoney(total - base * (n - 1), currency) : base;
 };
 
 export type NightAuditOpts = {
@@ -48,7 +51,7 @@ export async function runNightAuditCore(svc: SupabaseClient, opts: NightAuditOpt
   // ----- 1) Khach san + ngay lam viec can chot -----
   const { data: hotel, error: hotelErr } = await svc
     .from("hotels")
-    .select("id, account_id, business_date, timezone")
+    .select("id, account_id, business_date, timezone, currency")
     .eq("id", hotelId)
     .single();
   if (hotelErr || !hotel)
@@ -62,6 +65,7 @@ export async function runNightAuditCore(svc: SupabaseClient, opts: NightAuditOpt
       { status: 403 },
     );
   const tz = (hotel.timezone as string | null) ?? "Asia/Ho_Chi_Minh";
+  const currency = (hotel.currency as string | null) ?? "VND"; // CURR3-20261218
   const today = todayInTz(tz);
   const storedBd = hotel.business_date as string | null;
   // Ngay can chot: ngay lam viec da luu; chua chay lan nao thi chay tay
@@ -227,7 +231,7 @@ export async function runNightAuditCore(svc: SupabaseClient, opts: NightAuditOpt
           if (!plan.derivedFromId) plan.prices[row.date] = Number(row.price);
           // Gia ghi de cua goi suy ra: chi nhung o lech khoi gia suy ra.
           else if (
-            resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods) !== Number(row.price)
+            resolvePlanPrice(plan, row.date, dbPlans, {}, basePeriods, currency) !== Number(row.price)
           )
             overrides[`${row.rate_plan_id}|${row.date}`] = Number(row.price);
         }
@@ -244,10 +248,10 @@ export async function runNightAuditCore(svc: SupabaseClient, opts: NightAuditOpt
     // dung bang tong cua kenh (sua lech Agoda: bang hien gia goi PMS).
     if (r.channex_booking_id) {
       const channelPlan = dbPlans.find((p) => p.id === (r.rate_plan_id as string | null));
-      let amount = splitEvenly(total, nights, idx);
+      let amount = splitEvenly(total, nights, idx, currency);
       if (channelPlan) {
-        const bd = applyNightlyRates(priceBreakdown(channelPlan, dbPlans, r.check_in as string, r.check_out as string, (r.adults as number | null) ?? 2, (r.children as number | null) ?? 0, overrides, basePeriods), (r.nightly_rates as Record<string, number> | null) ?? undefined);
-        if (bd.unpriced.length === 0) amount = allocateRoomCharges(total, bd.perNight).find((n) => n.date === current)?.price ?? amount;
+        const bd = applyNightlyRates(priceBreakdown(channelPlan, dbPlans, r.check_in as string, r.check_out as string, (r.adults as number | null) ?? 2, (r.children as number | null) ?? 0, overrides, basePeriods, currency), (r.nightly_rates as Record<string, number> | null) ?? undefined);
+        if (bd.unpriced.length === 0) amount = allocateRoomCharges(total, bd.perNight, currency).find((n) => n.date === current)?.price ?? amount;
       }
       postings.push({ resId, guestName: r.guest_name as string, amount, roomCount: roomCount.get(resId) ?? 1, taxSnapshot: (r.tax_snapshot as TaxSnapshot | null) ?? null });
       continue;
@@ -267,15 +271,16 @@ export async function runNightAuditCore(svc: SupabaseClient, opts: NightAuditOpt
         (r.children as number | null) ?? 0,
         overrides,
         basePeriods,
+        currency,
       ),
       (r.nightly_rates as Record<string, number> | null) ?? undefined,
     );
-    const allocated = bd.unpriced.length === 0 ? allocateRoomCharges(total, bd.perNight) : [];
+    const allocated = bd.unpriced.length === 0 ? allocateRoomCharges(total, bd.perNight, currency) : [];
     const night = allocated.find((n) => n.date === current);
     postings.push({
       resId,
       guestName: r.guest_name as string,
-      amount: night?.price ?? splitEvenly(total, nights, idx), // CASE37FIX-20261215
+      amount: night?.price ?? splitEvenly(total, nights, idx, currency), // CASE37FIX-20261215
       roomCount: roomCount.get(resId) ?? 1,
       taxSnapshot: (r.tax_snapshot as TaxSnapshot | null) ?? null,
     });
@@ -315,7 +320,7 @@ export async function runNightAuditCore(svc: SupabaseClient, opts: NightAuditOpt
     // (don cu khong snapshot: 8%) roi luu san — dem da chot khong tinh
     // lai khi thue doi, va dong nay la nguon cho VAT8 o trang chi tiet.
     const vat = roomVatOfSnapshot(p.taxSnapshot);
-    const taxAmount = Math.round((p.amount * vat.rate) / (100 + vat.rate));
+    const taxAmount = roundMoney((p.amount * vat.rate) / (100 + vat.rate), currency);
     // CASE37FIX-20261215: upsert de dong cho ghi (da chuyen folio/xuat hoa
     // don) thanh posted ma khong mat folio_id/invoice_id/pending_moves.
     const { error } = await svc.from("folio_items").upsert({
@@ -390,7 +395,7 @@ export async function runNightAuditCore(svc: SupabaseClient, opts: NightAuditOpt
     action: "night_audit_run",
     entity_type: "hotel",
     entity_id: hotelId,
-    summary: `Kiểm đêm ${fmtDate(current)}: ghi tiền phòng ${inserted} đơn, ${fmt(roomTotal)}₫${auto ? " (tự động 2 giờ sáng)" : ""}${advanced ? "" : " — ngày làm việc đã được chốt trước đó"}`,
+    summary: `Kiểm đêm ${fmtDate(current)}: ghi tiền phòng ${inserted} đơn, ${fmt(roomTotal, currency)}${auto ? " (tự động 2 giờ sáng)" : ""}${advanced ? "" : " — ngày làm việc đã được chốt trước đó"}`,
     details: { businessDate: current, roomsPosted: inserted, roomTotal, auto, splitSegmentsIncluded },
   });
 

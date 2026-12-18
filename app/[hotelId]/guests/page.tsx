@@ -9,6 +9,7 @@ import { Fragment, Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
 import { getChannelName, guestKey } from "@/lib/mock-data";
@@ -22,7 +23,7 @@ const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 const DAY_MS = 86_400_000;
 const toTime = (d: string) => new Date(d + "T00:00:00Z").getTime();
 const nightsOf = (a: string, b: string) => Math.max(1, Math.round((toTime(b) - toTime(a)) / DAY_MS));
-const fmt = (n: number) => n.toLocaleString("vi-VN");
+const fmt = (n: number, currency = "VND") => formatMoneyExact(n, currency); // CURR3-20261218
 const fmtDate = (d: string) => d.split("-").reverse().join("/");
 const normPhone = (p: string) => (p ?? "").replace(/\D/g, "");
 
@@ -64,6 +65,7 @@ function GuestsPageInner() {
   const [bookings, setBookings] = useState<DbBooking[] | null>(null);
   const [typeNames, setTypeNames] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
+  const [currency, setCurrency] = useState("VND"); // CURR3-20261218
   const [query, setQuery] = useState("");
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [tagsMap, setTagsMap] = useState<Record<string, string[]>>({});
@@ -78,12 +80,14 @@ function GuestsPageInner() {
 
   useEffect(() => {
     (async () => {
-      const [res, types, gp, gn] = await Promise.all([
+      const [hotelRes, res, types, gp, gn] = await Promise.all([
+        supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
         fetchAllPages((from, to) => supabase.from("reservations").select("id, guest_name, guest_phone, guest_email, channel_code, check_in, check_out, total_amount, paid_amount, status, room_type_id, split_stay_id, split_index").eq("hotel_id", HOTEL_ID).order("check_in", { ascending: false }).order("id").range(from, to)),
         supabase.from("room_types").select("id, name").eq("hotel_id", HOTEL_ID),
         fetchAllPages((from, to) => supabase.from("guest_profiles").select("id, key, tags").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("guest_notes").select("id, guest_profile_id, note, archived, created_at").eq("hotel_id", HOTEL_ID).order("created_at", { ascending: false }).order("id").range(from, to)),
       ]);
+      if (hotelRes.data?.currency) setCurrency(hotelRes.data.currency as string);
       if (res.error || types.error) {
         setError(((res.error ?? types.error) as { message?: string } | null)?.message ?? "Không đọc được dữ liệu");
         return;
@@ -293,7 +297,7 @@ function GuestsPageInner() {
                       <td className="px-3 py-3">{g.email || "—"}</td>
                       <td className="px-3 py-3">{g.stays}</td>
                       <td className="px-3 py-3">{g.nights}</td>
-                      <td className="px-3 py-3 font-semibold">{fmt(g.spent)}₫</td>
+                      <td className="px-3 py-3 font-semibold">{fmt(g.spent, currency)}</td>
                       <td className="px-3 py-3">{g.lastCheckOut ? fmtDate(g.lastCheckOut) : "—"}</td>
                       <td className="px-3 py-3">{g.lastChannel ? getChannelName(g.lastChannel) : "—"}</td>
                     </tr>
@@ -308,9 +312,9 @@ function GuestsPageInner() {
                                 <span className="text-muted">{typeNames[b.room_type_id] ?? b.room_type_id}</span>
                                 <span className="text-muted">{getChannelName(b.channel_code)}</span>
                                 <span className="text-muted">{STATUS_LABELS[b.status as keyof typeof STATUS_LABELS] ?? b.status}</span>
-                                <span className="font-semibold">{fmt(b.total_amount ?? 0)}₫</span>
+                                <span className="font-semibold">{fmt(b.total_amount ?? 0, currency)}</span>
                                 {(b.total_amount ?? 0) - (b.paid_amount ?? 0) > 0 && (
-                                  <span className="text-danger">còn nợ {fmt((b.total_amount ?? 0) - (b.paid_amount ?? 0))}₫</span>
+                                  <span className="text-danger">còn nợ {fmt((b.total_amount ?? 0) - (b.paid_amount ?? 0), currency)}</span>
                                 )}
                                 <Link href={`/${HOTEL_ID}/reservations/${b.id}`} className="font-medium text-primary hover:underline">Xem đơn →</Link>
                               </div>

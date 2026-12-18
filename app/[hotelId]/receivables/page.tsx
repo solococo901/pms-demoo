@@ -1,4 +1,5 @@
 "use client";
+// CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // MVP1B-20261218 — phan biet no khach bo di va no phat sinh sau tra phong.
 // NOMINUS2-20261217 — thu go dau tru: o do, khoa ghi tien toi khi xoa trong o.
 // FREEZE1-20261217 — code freeze fixes (see delivery notes).
@@ -12,7 +13,7 @@
 // (folio đã về 0 lúc chuyển sang).
 
 import Link from "next/link";
-import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, parseUnsignedMoney, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
+import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, moneyInputText, parseMoneyInput, parseUnsignedMoney, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
@@ -170,7 +171,7 @@ export default function ReceivablesPage() {
     // MVP1B-20261218: kenh tra du so goc sau dieu chinh giam thi phan
     // thua ghi vao Folio thanh tien thua cho xu ly (may chu kiem han muc).
     if (entry.debtorType !== "channel") {
-      const check = validatePayment(payAmount, remaining);
+      const check = validatePayment(payAmount, remaining, currency);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
     } else if (payAmount > remaining && !(await askConfirm(`Kênh trả ${formatMoneyExact(payAmount, currency)}, hơn khoản phải thu còn lại ${formatMoneyExact(remaining, currency)}: phần thừa ${formatMoneyExact(payAmount - remaining, currency)} sẽ ghi vào Folio đơn ${entry.reservationId} thành tiền kênh thừa chờ xử lý (chuyển đơn gia hạn hoặc admin ghi trả lại kênh), không hoàn cho khách tại quầy. Tiếp tục?`, "Ghi đủ tiền kênh"))) return;
     const { result, error } = await callFolioRpc("ar_record_payment_atomic", { idempotencyKey: intentKeys.current["pay:"+entry.id] ?? folioIdempotencyKey(), arEntryId: entry.id, amount: payAmount, method: payMethod });
@@ -322,7 +323,7 @@ export default function ReceivablesPage() {
                             <div className="flex flex-wrap items-center gap-2">
                               {payingId === e.id ? (
                                 <>
-                                  <span><input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={payAmountText} aria-invalid={minus.minusAttempt || isNegativeMoneyText(payAmountText)} onChange={(ev) => { const t = unsignedIntegerText(ev.target.value); setPayAmountText(t); setPayAmount(parseUnsignedMoney(t)); }} placeholder="Số tiền trả" className={`w-28 rounded-lg border px-2 py-2 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(payAmountText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />{(minus.minusAttempt || isNegativeMoneyText(payAmountText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</span>
+                                  <span><input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={payAmountText} aria-invalid={minus.minusAttempt || isNegativeMoneyText(payAmountText)} onChange={(ev) => { const t = moneyInputText(ev.target.value, currency); setPayAmountText(t); setPayAmount(parseMoneyInput(t, currency)); }} placeholder="Số tiền trả" className={`w-28 rounded-lg border px-2 py-2 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(payAmountText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />{(minus.minusAttempt || isNegativeMoneyText(payAmountText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</span>
                                   <select value={payMethod} onChange={(ev) => setPayMethod(ev.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none">
                                     {payMethods.filter((m) => m.code !== "direct_bill" && m.name.trim().toLowerCase() !== "công nợ" && m.active && m.displayPms && (acceptCards || m.kind !== "card_brand") && (e.debtorType === "guest" || isChannelPayMethod(m))).map((m) => (
                                       <option key={m.code} value={m.code}>{m.name}</option>

@@ -1,4 +1,5 @@
 "use client";
+// CHANPART1-20261219 — tu tao goi OTA con thieu trong PMS truoc khi tao tren Channex.
 // CHANNEW2 — upsert ma property cho khach san moi; chan tao property trung khi loai phong/goi da co ma Channex ma property bi mat mapping.
 
 // SETUP5 — components/ChannexSetup.tsx (thiet lap Channex ro rang hon)
@@ -145,13 +146,63 @@ export default function ChannexSetup() {
     return isWebsiteDerived(p);
   });
   const derivedMissing = plans.filter((p) => p.derived && !p.channexId && !isWebsiteDerived(p));
-  const nothingToDo = !!propertyId && missingTypes.length === 0 && missingPlans.length === 0 && derivedMissing.length === 0;
+  // CHANPART1: loai phong moi chua co goi PMS cua kenh nao thi Channex cung
+  // khong co goi do — phai tao goi PMS truoc, khong chi tao phan da co.
+  const missingPmsPlanCount = types.reduce((n, ty) => n + OTA_CHANNELS.filter((code) => !plans.some((pl) => pl.channelCode === code && pl.roomTypeId === ty.id)).length, 0);
+  const nothingToDo = !!propertyId && missingTypes.length === 0 && missingPlans.length === 0 && derivedMissing.length === 0 && missingPmsPlanCount === 0;
   const orphanMapping = !propertyId && (types.some((t) => !!t.channexId) || plans.some((p) => !!p.channexId));
+
+  // CHANPART1: tao goi chuan PMS con thieu (moi loai phong x 4 kenh OTA),
+  // ke thua gia goc Website + % kenh dang dung (chua co thi ke thua nguyen gia).
+  // Chi chay khi bam nut thiet lap; khong tao ket noi kenh OTA nao.
+  async function ensurePmsOtaPlans(): Promise<{ newPlans: PlanRow[]; errors: string[] }> {
+    const errors: string[] = [];
+    const newPlans: PlanRow[] = [];
+    const { data: fresh } = await supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID);
+    const rows = fresh ?? [];
+    const websiteByType = new Map<string, string>();
+    for (const ty of types) {
+      const web = rows.find((r) => r.channel_code === "website" && r.room_type_id === ty.id);
+      if (web) { websiteByType.set(ty.id, web.id); continue; }
+      const id = `plan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const { error } = await supabase.from("rate_plans").insert({
+        id, hotel_id: HOTEL_ID, account_id: "11111111-1111-1111-1111-111111111111",
+        room_type_id: ty.id, channel_code: "website", name: "Website",
+        cancellation_policy: "flexible", meal_plan: "room_only", policy_id: null,
+        derived_from_id: null, formula_id: null,
+      });
+      if (error) errors.push(`Gói Website ${ty.name}: ${error.message}`);
+      else websiteByType.set(ty.id, id);
+    }
+    for (const ty of types) {
+      for (const code of OTA_CHANNELS) {
+        if (rows.some((r) => r.channel_code === code && r.room_type_id === ty.id)) continue;
+        const webId = websiteByType.get(ty.id);
+        if (!webId) continue;
+        const formulaId = rows.find((r) => r.channel_code === code && r.formula_id)?.formula_id ?? null;
+        const id = `plan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const { error } = await supabase.from("rate_plans").insert({
+          id, hotel_id: HOTEL_ID, account_id: "11111111-1111-1111-1111-111111111111",
+          room_type_id: ty.id, channel_code: code, name: CHANNEL_NAMES[code],
+          cancellation_policy: "flexible", meal_plan: "room_only", policy_id: null,
+          derived_from_id: webId, formula_id: formulaId,
+        });
+        if (error) { errors.push(`Gói ${CHANNEL_NAMES[code]} ${ty.name}: ${error.message}`); continue; }
+        newPlans.push({
+          id, name: CHANNEL_NAMES[code], channelCode: code, roomTypeId: ty.id,
+          channexId: null, derived: true, mealPlan: "room_only", baseOccupancy: ty.maxAdults,
+          rate: "0.00", parentPmsId: webId, formulaId,
+        });
+      }
+    }
+    return { newPlans, errors };
+  }
 
   // Buoc A — tao khach san (neu chua co) + loai phong + goi chuan con thieu tren Channex.
   // Tra ve ten cac muc da tao, loi (neu co) va ma khach san hieu luc (moi tao hoac da co).
-  async function runSetupCore(): Promise<{ created: string[]; errors: string[]; propertyId: string | null }> {
-    if (propertyId && missingTypes.length === 0 && missingPlans.length === 0) {
+  async function runSetupCore(extraPlans: PlanRow[] = []): Promise<{ created: string[]; errors: string[]; propertyId: string | null }> {
+    const allMissingPlans = [...missingPlans, ...extraPlans];
+    if (propertyId && missingTypes.length === 0 && allMissingPlans.length === 0) {
       return { created: [], errors: [], propertyId };
     }
     const created: string[] = [];
@@ -170,7 +221,7 @@ export default function ChannexSetup() {
           pmsId: t.id, title: t.name, countOfRooms: Math.max(t.roomCount, 1),
           occAdults: t.maxAdults, occChildren: t.maxChildren, occInfants: t.maxInfants,
         })),
-        ratePlans: missingPlans.map((p) => ({
+        ratePlans: allMissingPlans.map((p) => ({
           pmsId: p.id, pmsRoomTypeId: p.roomTypeId, title: p.name,
           mealType: p.mealPlan, occupancy: p.baseOccupancy, rate: p.rate,
         })),
@@ -200,7 +251,7 @@ export default function ChannexSetup() {
     }
     for (const [pmsId, cid] of Object.entries(data.ratePlanIds ?? {})) {
       await supabase.from("rate_plans").update({ channex_id: cid }).eq("id", pmsId);
-      const p = plans.find((x) => x.id === pmsId);
+      const p = [...plans, ...extraPlans].find((x) => x.id === pmsId);
       if (p) created.push(`Gói giá ${CHANNEL_NAMES[p.channelCode] ?? p.name}`);
     }
     return { created, errors: data.errors ?? [], propertyId: effPropertyId };
@@ -272,7 +323,9 @@ export default function ChannexSetup() {
     setErrors([]);
     const allCreated: string[] = [];
     const allErrors: string[] = [];
-    const setup = await runSetupCore();
+    const ensured = await ensurePmsOtaPlans(); // CHANPART1
+    allErrors.push(...ensured.errors);
+    const setup = await runSetupCore(ensured.newPlans);
     allCreated.push(...setup.created);
     allErrors.push(...setup.errors);
     if (setup.propertyId) {
@@ -345,7 +398,9 @@ export default function ChannexSetup() {
                 const ps = plans.filter((p) => p.channelCode === code);
                 const withId = ps.filter((p) => !!p.channexId).length;
                 const done = ps.length > 0 && withId === ps.length;
-                const note = ps.length === 0
+                const note = ps.length < types.length
+                  ? `○ Còn thiếu gói cho ${types.length - ps.length} loại phòng — bấm nút dưới để tạo`
+                  : ps.length === 0
                   ? "○ Chưa có gói giá — nhập giá ở Lịch giá trước"
                   : withId > 0 && withId < ps.length
                     ? `○ Đã có ${withId}/${ps.length} gói — còn ${ps.length - withId} gói chưa có mã Channex`

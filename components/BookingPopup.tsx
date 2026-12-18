@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
 import {
   getChannelName,
   guestKey,
@@ -102,10 +103,7 @@ export default function BookingPopup({
   const [notesError, setNotesError] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
 
-  const money = (n: number) =>
-    currency === "USD"
-      ? `$${Math.round(n).toLocaleString("en-US")}`
-      : `${Math.round(n).toLocaleString("vi-VN")}₫`;
+  const money = (n: number) => formatMoneyExact(n, currency); // CURR3-20261218
   const totalDue = totalOverride ?? (r.totalAmount + (r.extrasTotal ?? 0)); // CASE23FIX2-20261213
   const balance = balanceOverride ?? (totalDue - r.paidAmount - (r.transferredAmount ?? 0));
   const unassignDisabledReason = r.roomNumbers.length === 0 ? undefined
@@ -283,7 +281,7 @@ export default function BookingPopup({
               <div className="font-medium text-ink">{fmtDate(r.checkIn)} – {fmtDate(r.checkOut)}</div>
             </div>
             {earlyCheckoutLabel(r) && <div className="rounded-lg bg-warning-soft px-2 py-1 text-xs font-semibold text-warning">{earlyCheckoutLabel(r)}{isChannelEarlyCheckout(r) ? " — phòng đã mở bán lại" : ""}</div>} {/* CASE29FIX-20261214 */}
-            {lateCheckoutLabel(r) && <div className="rounded-lg bg-warning-soft px-2 py-1 text-xs font-semibold text-warning">{lateCheckoutLabel(r)}</div>} {/* CASE23FIX-20261213 */}
+            {lateCheckoutLabel(r, currency) && <div className="rounded-lg bg-warning-soft px-2 py-1 text-xs font-semibold text-warning">{lateCheckoutLabel(r, currency)}</div>} {/* CASE23FIX-20261213 */}
             <div>
               <div className="text-xs text-muted">Khách</div>
               <div className="font-medium text-ink">{r.guests || 1}</div>

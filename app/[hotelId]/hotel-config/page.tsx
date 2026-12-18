@@ -1,4 +1,5 @@
 "use client";
+// CURR3-20261218 — tien te dung o chon VND/USD dung chung; nut Luu chung khong ghi de tien te nua.
 // FREEZE3FIX-20261217 — khong cho nhap dau tru (NOMINUS2-20261217: thu go dau tru thi o do + khoa luu toi khi xoa trong o).
 // NEGMONEY1-20261217 — cac o so con lai (phut/tuoi/nam/tang/km/nguong) am thi bao loi + chan luu.
 
@@ -22,6 +23,7 @@ import {
   type PaymentMethods,
 } from "@/lib/mock-data";
 import { useToast } from "@/components/Toast";
+import CurrencySelector from "@/components/CurrencySelector"; // CURR3-20261218
 
 const inputCls =
   "w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary";
@@ -229,7 +231,7 @@ export default function HotelConfigPage() {
         websiteUrl: profile.websiteUrl, bookingEngineUrl: profile.bookingEngineUrl,
         descriptionVi: profile.descriptionVi, descriptionEn: profile.descriptionEn,
       });
-      if (profile.config) { setConfig(profile.config as HotelConfig); setVatText(String((profile.config as HotelConfig).vatPercent ?? "")); setServiceFeeText(String((profile.config as HotelConfig).serviceFeePercent ?? "")); }
+      if (profile.config) { setConfig({ ...(profile.config as HotelConfig), currency: (row.currency as string) || "VND" }); setVatText(String((profile.config as HotelConfig).vatPercent ?? "")); setServiceFeeText(String((profile.config as HotelConfig).serviceFeePercent ?? "")); }
       setCurrency((row.currency as string) || "VND");
       setAmenities(profile.amenities ?? []);
       setPhotos(profile.photos ?? []);
@@ -267,7 +269,7 @@ export default function HotelConfigPage() {
       phone: hotel.phone, email: hotel.email, businessType: hotel.businessType,
       websiteUrl: hotel.websiteUrl, bookingEngineUrl: hotel.bookingEngineUrl, logoUrl: hotel.logoUrl,
       descriptionVi: hotel.descriptionVi, descriptionEn: hotel.descriptionEn, mapZoom: hotel.mapZoom,
-      config, amenities, photos, nearby,
+      config: { ...config, currency }, amenities, photos, nearby, // CURR3: config.currency chi la ban sao dong bo
       paymentPolicies: payPolicies,
       paymentMethods: methods, alerts,
     };
@@ -275,7 +277,7 @@ export default function HotelConfigPage() {
       name: hotel.name, address: hotel.address || null, city: hotel.city || null,
       star_rating: hotel.starRating ?? null,
       timezone: hotel.timezone || null,
-      currency: currency || "VND",
+      // CURR3: khong ghi hotels.currency o day — doi tien te chi qua o chon co canh bao.
       check_in_time: hotel.checkInTime, check_out_time: hotel.checkOutTime,
       latitude: hotel.latitude ?? null, longitude: hotel.longitude ?? null,
       profile,
@@ -428,12 +430,8 @@ export default function HotelConfigPage() {
 
             <GroupTitle>Đơn vị tiền tệ & mức thuế / phí</GroupTitle>
             <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <Field label="Đơn vị tiền tệ">
-                <select className={inputCls} value={currency} onChange={(e) => setCurrency(e.target.value)}>
-                  {["VND", "USD", "EUR", "GBP", "JPY", "KRW", "SGD", "THB", "AUD", "CAD", "CNY", "HKD"].map((c) => (
-                    <option key={c} value={c}>{c}</option>
-                  ))}
-                </select>
+              <Field label="Tiền tệ chính (VND/USD)">
+                <CurrencySelector hotelId={id} currency={currency} onChanged={(next) => { setCurrency(next); setConfig((c) => ({ ...c, currency: next })); }} className={inputCls} />
               </Field>
               <Field label="Thuế VAT (%)">
                 <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="text" inputMode="decimal" aria-invalid={isNegativeMoneyText(vatText)} className={`${inputCls} ${isNegativeMoneyText(vatText) ? "border-danger focus:border-danger" : ""}`} value={vatText} onChange={(e) => { const t = unsignedDecimalText(e.target.value); setVatText(t); setConfig({ ...config, vatPercent: parseUnsignedMoney(t) }); }} />{isNegativeMoneyText(vatText) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}

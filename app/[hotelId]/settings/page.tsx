@@ -3,7 +3,7 @@
 // SETTINGS1 — app/[hotelId]/settings/page.tsx (Cai dat)
 // Bo muc Nguoi dung & vai tro cu + cong tac dong bo dem (ca 2 deu khong con dung).
 // Chi tuy chon toan he thong: ngon ngu, mui gio, dinh dang ngay.
-// Tien te khong sua o day — tien te cua tung khach san sua o trang Cau hinh van hanh (cot hotels.currency).
+// CURR3-20261218 — Tien te khong sua o day: doi o Finance > Currencies hoac Cau hinh van hanh (hotels.currency, chi VND/USD).
 
 import { useEffect, useState } from "react";
 import Link from "next/link";

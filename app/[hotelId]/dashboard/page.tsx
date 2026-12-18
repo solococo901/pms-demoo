@@ -51,7 +51,7 @@ import {
 } from "@/lib/split-stay";
 import { useToast } from "@/components/Toast";
 import { writeAuditLog } from "@/lib/audit-log";
-import { formatMoney } from "@/lib/money";
+import { formatMoney, formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 import ConfirmDialog from "@/components/ConfirmDialog";
 import EarlyCheckoutDialog, { earlyCheckoutInfo, type EarlyCheckoutChoice, type EarlyCheckoutInfo } from "@/components/EarlyCheckoutDialog";
 import { adjustedExtrasDue, syncAssignmentCheckout, adjustedServiceItems, applyShortenServiceAdjustment, deleteRetainedEarlyCheckoutLines, insertRetainedEarlyCheckoutLines, isRetainedEarlyCheckoutItem, rollbackRetainedEarlyCheckoutLines, withoutRetainedEarlyCheckoutItems } from "@/lib/early-checkout-services"; // CASE24FIX-20261213
@@ -285,7 +285,7 @@ function DashboardPage() {
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
   // FIN1 — tien te doc tu hotels.currency (khong gan cung theo ten KS).
   const [currency, setCurrency] = useState("VND");
-  const fmtMoney = (n: number) => formatMoney(n, currency);
+  const fmtMoney = (n: number) => formatMoneyExact(n, currency); // CURR3: so chinh xac, giu xu USD
   // Bat dau RONG — khong dung du lieu mau lam nen (lo #31: man hinh
   // tung hien so lieu cua khach san mau MARK truoc khi tai xong).
   const [reservations, setReservations] = useState<Reservation[]>([]);
@@ -484,7 +484,7 @@ function DashboardPage() {
         nightlyRates: (row.nightly_rates as Record<string, number> | null) ?? undefined,
         taxSnapshot: row.tax_snapshot ?? undefined, channexBookingId: row.channex_booking_id ?? undefined,
         // FIN2: so con no gom ca VAT10 dich vu (VAT8 chi tach dong, khong cong them).
-        extrasTotal: folioExtrasTotal(folioByRes.get(row.id) ?? []) + folioServiceVatTotal(folioByRes.get(row.id) ?? []) + roomExclusiveAmountWithItems({ checkIn: row.check_in, checkOut: row.check_out, totalAmount: row.total_amount, nightlyRates: (row.nightly_rates as Record<string, number> | null) ?? undefined, taxSnapshot: row.tax_snapshot ?? undefined } as Reservation, folioByRes.get(row.id) ?? []), // CASE24FIX-20261213
+        extrasTotal: folioExtrasTotal(folioByRes.get(row.id) ?? []) + folioServiceVatTotal(folioByRes.get(row.id) ?? []) + roomExclusiveAmountWithItems({ checkIn: row.check_in, checkOut: row.check_out, totalAmount: row.total_amount, nightlyRates: (row.nightly_rates as Record<string, number> | null) ?? undefined, taxSnapshot: row.tax_snapshot ?? undefined } as Reservation, folioByRes.get(row.id) ?? [], (hotelRes.data?.currency as string | undefined) ?? "VND"), // CASE24FIX-20261213
         channelDue: channelDueAmount(row.total_amount, folioByRes.get(row.id) ?? [], arChannelMap.get(row.id) ?? 0),
         status: row.status as Reservation["status"],
         // Ngay dat don theo gio dia phuong (truoc day cat ngay UTC nen don
@@ -660,24 +660,24 @@ function DashboardPage() {
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
       if (check.warnings.length > 0 && !(await askConfirm(`Cảnh báo nhận phòng:\n${check.warnings.join("\n")}\n\nNhân viên xác nhận cho khách nhận phòng?`, "Xác nhận nhận phòng"))) return;
     } else if (status === "checked_out") {
-      const splitBlock = splitCheckOutBlock(r, reservations, folioItems);
+      const splitBlock = splitCheckOutBlock(r, reservations, folioItems, currency);
       if (splitBlock) { showToast(splitBlock, "error"); return; }
-      const early = earlyCheckoutInfo(r, localISO(new Date()));
-      if (early && !earlyChoice) { setEarlyReq({ reservation: r, info: early, extrasDue: adjustedExtrasDue(withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id), Math.max(1, nightsBetween(r.checkIn, early.actualCheckOut))), extrasDueKeep: folioExtrasTotal(withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id)) + folioServiceVatTotal(withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id)), onChoose: (c) => void setStatus(id, status, c) }); return; }
+      const early = earlyCheckoutInfo(r, localISO(new Date()), currency);
+      if (early && !earlyChoice) { setEarlyReq({ reservation: r, info: early, extrasDue: adjustedExtrasDue(withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id), Math.max(1, nightsBetween(r.checkIn, early.actualCheckOut)), currency), extrasDueKeep: folioExtrasTotal(withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id)) + folioServiceVatTotal(withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id)), onChoose: (c) => void setStatus(id, status, c) }); return; }
       const effectiveTotal = early && earlyChoice === "shorten" ? early.newTotal : r.totalAmount;
       const ownItems = withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === r.id), r.id);
-      const extrasDue = early && earlyChoice === "shorten" ? adjustedExtrasDue(ownItems, Math.max(1, nightsBetween(r.checkIn, early.actualCheckOut))) : folioExtrasTotal(ownItems) + folioServiceVatTotal(ownItems);
+      const extrasDue = early && earlyChoice === "shorten" ? adjustedExtrasDue(ownItems, Math.max(1, nightsBetween(r.checkIn, early.actualCheckOut)), currency) : folioExtrasTotal(ownItems) + folioServiceVatTotal(ownItems);
       const check = await validateFreshCheckout(HOTEL_ID, r.id, early && earlyChoice === "shorten" ? { shorten: early } : undefined);
       if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-      const lateWarnings = lateCheckoutWarnings(r, latePolicy, reservations); const allWarnings = [...check.warnings, ...lateWarnings]; if (allWarnings.length > 0 && !(await askConfirm(`Cảnh báo trả phòng:\n${allWarnings.join("\n")}\n\nNhân viên xác nhận cho khách trả phòng?`, "Xác nhận trả phòng"))) return;
+      const lateWarnings = lateCheckoutWarnings(r, latePolicy, reservations, new Date(), currency); const allWarnings = [...check.warnings, ...lateWarnings]; if (allWarnings.length > 0 && !(await askConfirm(`Cảnh báo trả phòng:\n${allWarnings.join("\n")}\n\nNhân viên xác nhận cho khách trả phòng?`, "Xác nhận trả phòng"))) return;
     }
-    const early = status === "checked_out" ? earlyCheckoutInfo(r, localISO(new Date())) : null;
+    const early = status === "checked_out" ? earlyCheckoutInfo(r, localISO(new Date()), currency) : null;
     const shorten = !!(early && earlyChoice === "shorten");
     const keepMoney = !!(early && !early.isChannel && earlyChoice === "keep"); // CASE24FIX-20261213
     const directEarly = !!(early && !early.isChannel);
     let retained: Awaited<ReturnType<typeof insertRetainedEarlyCheckoutLines>> | null = null;
     if (keepMoney) {
-      retained = await insertRetainedEarlyCheckoutLines(HOTEL_ID, ACCOUNT_ID, r, early!);
+      retained = await insertRetainedEarlyCheckoutLines(HOTEL_ID, ACCOUNT_ID, r, early!, currency);
       if (retained.error) { showToast("Chưa ghi được doanh thu phòng đêm chưa ở nên chưa trả phòng: " + retained.error, "error"); return; }
     } else if (shorten) {
       const del = await deleteRetainedEarlyCheckoutLines(id, early!);
@@ -698,7 +698,7 @@ function DashboardPage() {
     }
     if (retained) setFolioItems((prev) => [...prev.filter((f) => !retained!.items.some((x) => x.id === f.id)), ...retained!.items]);
     if (shorten) setFolioItems((prev) => prev.filter((f) => !isRetainedEarlyCheckoutItem(f, id)));
-    if (shorten) { const svc = await applyShortenServiceAdjustment(HOTEL_ID, ACCOUNT_ID, id, r.guestName, Math.max(1, nightsBetween(r.checkIn, early!.actualCheckOut))); if (svc.error) showToast("Đã trả phòng nhưng chưa rút ngắn được dịch vụ theo đêm: " + svc.error, "error"); else setFolioItems((prev) => adjustedServiceItems(prev.filter((f) => f.reservationId === id), Math.max(1, nightsBetween(r.checkIn, early!.actualCheckOut))).concat(prev.filter((f) => f.reservationId !== id))); }
+    if (shorten) { const svc = await applyShortenServiceAdjustment(HOTEL_ID, ACCOUNT_ID, id, r.guestName, Math.max(1, nightsBetween(r.checkIn, early!.actualCheckOut)), currency); if (svc.error) showToast("Đã trả phòng nhưng chưa rút ngắn được dịch vụ theo đêm: " + svc.error, "error"); else setFolioItems((prev) => adjustedServiceItems(prev.filter((f) => f.reservationId === id), Math.max(1, nightsBetween(r.checkIn, early!.actualCheckOut)), currency).concat(prev.filter((f) => f.reservationId !== id))); }
     setReservations((prev) =>
       prev.map((x) => (x.id === id ? { ...x, status, ...(status === "checked_out" ? { actualCheckOutDate, earlyCheckout: !!early } : {}), ...(shorten || keepMoney ? { checkOut: early!.actualCheckOut, totalAmount: early!.newTotal, nightlyRates: early!.trimmedNightlyRates, extrasTotal: (x.extrasTotal ?? 0) + (keepMoney && !folioItems.some((f) => isRetainedEarlyCheckoutItem(f, id)) ? early!.retainedTotal : 0) } : directEarly ? { checkOut: early!.actualCheckOut } : {}) } : x))
     );
@@ -946,7 +946,7 @@ function DashboardPage() {
                       <div className="text-xs text-muted">{hotelName} – {r.id}</div>
                       {chip && <span className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] ${chip.cls}`}>{chip.label}</span>}
                       
-                      {lateCheckoutLabel(r) && <span className="mt-1 ml-1 inline-block rounded-full bg-warning-soft px-2 py-0.5 text-[11px] font-semibold text-warning">{lateCheckoutLabel(r)}</span>} {/* CASE23FIX-20261213 */}
+                      {lateCheckoutLabel(r, currency) && <span className="mt-1 ml-1 inline-block rounded-full bg-warning-soft px-2 py-0.5 text-[11px] font-semibold text-warning">{lateCheckoutLabel(r, currency)}</span>} {/* CASE23FIX-20261213 */}
                     </td>
                     <td className="py-3 pr-2">
                       {r.roomNumbers.length > 0 ? (

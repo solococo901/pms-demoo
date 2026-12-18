@@ -1,4 +1,5 @@
 "use client";
+// CHANPART1-20261219 — max-stay 0/trong = bo gioi han.
 // NOMINUS2-20261217 — thu nhap dau tru o gia/so dem thi o do + khoa luu toi khi xoa trong o.
 // REG40FIX-20261216 — % kenh <=-100 bi chan, nhan am dung, ton thua ro rang.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh + map split fields.
@@ -41,7 +42,7 @@ import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { availabilityBreakdown, type AvailabilityBreakdown } from "@/lib/booking-rules"; // REG40FIX-20261216
 import { DatePicker, DateRangePicker } from "@/components/DatePicker";
 import { IconEdit, IconZap } from "@/components/icons";
-import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
+import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, moneyInputText, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -55,17 +56,12 @@ const dayParts = (d: string) => {
   const date = new Date(d + "T00:00:00");
   return { wd: WEEKDAYS[date.getDay()], label: `${date.getDate()}/${date.getMonth() + 1}`, dow: date.getDay() };
 };
-const fmt = (n: number) => n.toLocaleString("vi-VN");
+const fmtPrice = (n: number, currency = "VND") => currency.toUpperCase() === "VND" ? Math.round(n).toLocaleString("vi-VN") : n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); // CURR3-20261218
 const signedPct = (pct: number) => `${pct > 0 ? "+" : ""}${pct}%`; // REG40FIX-20261216
 const markupErrorText = (pct: number) => !Number.isFinite(pct) ? "Nhập % là số." : pct <= -100 ? "% phải lớn hơn -100% (nếu không giá kênh sẽ bằng 0 hoặc âm)." : "";
 
-// Nhap gia: "456.23" chi lay phan nguyen 456; dau "." sau 3 chu so van la phan cach nghin (1.050.000).
-const parsePriceInput = (raw: string) => {
-  // NOMINUS2-20261217: dau tru khong nhap duoc (chan o phim/dan), chi lay so.
-  const m = raw.match(/^(\d+)[.,](\d{1,2})$/);
-  const digits = m ? m[1] : raw.replace(/[^\d]/g, "");
-  return digits;
-};
+// CURR1-20261218: VND nguyen, USD 456.23.
+const parsePriceInput = (raw: string, currency = "VND") => moneyInputText(raw, currency);
 const WINDOW = 14;
 
 type Restriction = { stopSell?: boolean; minStay?: number; maxStay?: number; cta?: boolean; ctd?: boolean };
@@ -108,6 +104,7 @@ export default function RatesCalendar() {
   const [loading, setLoading] = useState(true);
   // FIN1 — tien te doc tu hotels.currency (khong gan cung "VND").
   const [currency, setCurrency] = useState("VND");
+  const fmt = (n: number) => fmtPrice(n, currency); // CURR3-20261218
   const [dirtyChannels, setDirtyChannels] = useState<Set<string>>(new Set());
   const [dbError, setDbError] = useState("");
 
@@ -385,9 +382,9 @@ export default function RatesCalendar() {
       const base = baseRatePrice(plan.roomTypeId, date);
       if (base === undefined) return undefined;
       const f = getFormula(plan.formulaId);
-      return f ? applyFormula(base, f) : base;
+      return f ? applyFormula(base, f, currency) : base;
     }
-    return resolvePlanPrice(plan, date, plans, overrides, basePeriods);
+    return resolvePlanPrice(plan, date, plans, overrides, basePeriods, currency);
   }
 
   // Ten hien thi cho log gia: ten loai phong + ten kenh + ngay dd/MM/yyyy.
@@ -426,10 +423,10 @@ export default function RatesCalendar() {
     return true;
   }
 
-  async function setPrice(planId: string, date: string, price: number) {
-    if (price < 0) { setDbError(NEGATIVE_MONEY_ERROR); return; } // NOMINUS2-20261217
+  async function setPrice(planId: string, date: string, price: number): Promise<boolean> { // CURR2-20261218
+    if (price < 0) { setDbError(NEGATIVE_MONEY_ERROR); return false; } // NOMINUS2-20261217
     const plan = plans.find((p) => p.id === planId);
-    if (!plan) return;
+    if (!plan) return false;
     const oldPrice = priceForCell(plan, date);
     // Goi suy ra: gia nhap tay la override — ghi vao bang overrides, khong ghi vao plan.prices.
     if (plan.derivedFromId) setOverrides((prev) => ({ ...prev, [keyOf(planId, date)]: price }));
@@ -448,6 +445,7 @@ export default function RatesCalendar() {
         details: { planId, date, oldPrice: oldPrice ?? null, newPrice: price, channelCode: plan.channelCode, roomTypeId: plan.roomTypeId },
       });
     }
+    return saved;
   }
 
   function clearPrice(planId: string, date: string) {
@@ -640,12 +638,12 @@ export default function RatesCalendar() {
   }
 
   // Luu o dang sua: bao ro gia cu -> gia moi + nut Hoan tac (tranh bam nham luu sai gia).
-  function commitEdit(moveNext: boolean) {
+  async function commitEdit(moveNext: boolean) { // CURR2-20261218
     if (!editing) return;
     if (cellMinus.minusAttempt) { setEditError(NEGATIVE_MONEY_ERROR); return; } // NOMINUS2-20261217: khong luu so duong sau dau tru
     const plan = plans.find((p) => p.id === editing.planId);
     const raw = editValue.trim();
-    const v = parsePriceInput(raw);
+    const v = parsePriceInput(raw, currency);
     const oldPrice = plan ? priceForCell(plan, editing.date) : undefined;
     const oldHad = plan
       ? plan.derivedFromId
@@ -670,12 +668,17 @@ export default function RatesCalendar() {
           () => { restoreOld(); showToast("Đã hoàn tác."); }
         );
       }
-    } else if (isNegativeMoneyText(raw) || !/^\d+$/.test(v)) {
+    } else if (isNegativeMoneyText(raw) || !/^\d+(\.\d{1,2})?$/.test(v)) { // CURR1-20261218
       setEditError(isNegativeMoneyText(raw) ? NEGATIVE_MONEY_ERROR : "Chỉ nhập số tiền (không âm)");
       return;
     } else {
       if (plan) {
-        setPrice(plan.id, editing.date, Number(v));
+        const saved = await setPrice(plan.id, editing.date, Number(v));
+        if (!saved) { // CURR2-20261218: khong bao thanh cong gia, giu o sua de luu lai
+          setEditError("Lưu giá không thành công — xem lỗi ở trên rồi lưu lại.");
+          showToast("Lưu giá không thành công — giá chưa vào database.", "error");
+          return;
+        }
         flashSaved([keyOf(editing.planId, editing.date)]);
         if (!moveNext) {
           showToast(
@@ -855,7 +858,7 @@ export default function RatesCalendar() {
     setCreatorSaving(false);
     if (!plan) { setCreatorError("Không tạo được giá cho kênh — thử lại sau."); return; }
     const base = standardPlanFor("website", creator.roomTypeId)?.prices[creator.date];
-    const preview = base !== undefined ? fmt(applyFormula(base, { id: "pv", name: "", kind: "percent", value: pct })) : "—";
+    const preview = base !== undefined ? fmt(applyFormula(base, { id: "pv", name: "", kind: "percent", value: pct }, currency)) : "—";
     showToast(`Đã tạo giá ${chName} cho ${typeName} — giá tự tính ${preview}.`);
     closeCreator();
   }
@@ -890,7 +893,7 @@ export default function RatesCalendar() {
     setQuError("");
 
     if (quKind === "price") {
-      const v = parsePriceInput(quPrice);
+      const v = parsePriceInput(quPrice, currency);
       if (isNegativeMoneyText(quPrice)) { setQuError(NEGATIVE_MONEY_ERROR); setQuSaving(false); return; } // NOMINUS2-20261217
       // Anh cu cho hoan tac + mo ta gia cu (1 muc gia duy nhat thi hien so, khac nhau thi ghi "nhieu muc gia").
       const snap = new Map<string, { price: number | undefined; had: boolean }>();
@@ -1438,6 +1441,8 @@ export default function RatesCalendar() {
                     const raw = e.target.value.trim();
                     if (raw === "") { setPopRestrError(""); setPopInvalidField(null); setRestriction(plan.id, popCell.date, { [field]: undefined }); return; }
                     const n = Number(raw);
+                    // CHANPART1: o toi da nhap 0 (hoac de trong) = bo gioi han.
+                    if (field === "maxStay" && raw === "0") { setPopRestrError(""); setPopInvalidField(null); setRestriction(plan.id, popCell.date, { maxStay: undefined }); return; }
                     if (!/^\d+$/.test(raw) || n < 1) { setPopInvalidField(field); setPopRestrError(`${label} phải là số nguyên từ 1 trở lên — không được nhập số âm.`); return; }
                     const nextMin = field === "minStay" ? n : r.minStay;
                     const nextMax = field === "maxStay" ? n : r.maxStay;
@@ -1484,7 +1489,7 @@ export default function RatesCalendar() {
     if (quDates.length > 0) {
       if (quKind === "price") {
         if (quPrice === "") hasChange = quDates.some((d) => priceForCell(plan, d) !== undefined);
-        else hasChange = quDates.some((d) => priceForCell(plan, d) !== Number(parsePriceInput(quPrice)));
+        else hasChange = quDates.some((d) => priceForCell(plan, d) !== Number(parsePriceInput(quPrice, currency)));
       } else if (quKind === "stop_sell") {
         hasChange = quStopSell !== "keep" && quDates.some((d) => !!(restrictions[keyOf(plan.id, d)]?.stopSell) !== (quStopSell === "on"));
       } else {
@@ -1499,7 +1504,7 @@ export default function RatesCalendar() {
     const stoppedCount = quDates.filter((d) => restrictions[keyOf(plan.id, d)]?.stopSell).length;
     // Gia tu tinh (khong sua tay) cua o vua bam — de nguoi dung biet gia hien tai la gia tu tinh hay gia sua tay.
     const isDerivedPlan = !!plan.derivedFromId;
-    const formulaPrice = isDerivedPlan ? resolvePlanPrice(plan, quick.date, plans, {}, basePeriods) : undefined;
+    const formulaPrice = isDerivedPlan ? resolvePlanPrice(plan, quick.date, plans, {}, basePeriods, currency) : undefined;
     const currentShownPrice = priceForCell(plan, quick.date);
     const isCurrentlyOverride = isDerivedPlan && overrides[keyOf(plan.id, quick.date)] !== undefined;
     const hasOverrideInRange = isDerivedPlan && quDates.length > 0 && quDates.some((d) => overrides[keyOf(plan.id, d)] !== undefined);
@@ -1556,7 +1561,7 @@ export default function RatesCalendar() {
                     inputMode="decimal"
                     autoFocus
                     value={quPrice === "" ? quPrice : (quPriceFocus || /[.,]/.test(quPrice)) ? quPrice : fmt(Number(quPrice))}
-                    onChange={(e) => { setQuPrice(e.target.value.replace(/[^\d.,]/g, "")); setQuError(""); }}
+                    onChange={(e) => { setQuPrice(moneyInputText(e.target.value, currency)); setQuError(""); }}
                     onFocus={() => setQuPriceFocus(true)}
                     onBlur={() => setQuPriceFocus(false)}
                     placeholder="Nhập giá mới"
@@ -1662,10 +1667,10 @@ export default function RatesCalendar() {
       return { typeName: t0.name, dateShort: d.split("-").reverse().join("/"), price: wp.prices[d] as number };
     })();
     const previewNew = previewBase && hasChange
-      ? applyFormula(previewBase.price, { id: "preview", name: "", kind: "percent", value: newPct })
+      ? applyFormula(previewBase.price, { id: "preview", name: "", kind: "percent", value: newPct }, currency)
       : undefined;
     const previewNow = previewBase
-      ? applyFormula(previewBase.price, { id: "now", name: "", kind: "percent", value: markup.currentPct })
+      ? applyFormula(previewBase.price, { id: "now", name: "", kind: "percent", value: markup.currentPct }, currency)
       : undefined;
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-transparent p-4" onClick={closeMarkup}>
@@ -1739,7 +1744,7 @@ export default function RatesCalendar() {
     const pctError = creatorPct.trim() === "" || creatorPct.trim() === "-" || creatorPct.trim() === "-." ? "Nhập % cộng thêm hợp lệ." : markupErrorText(pct);
     const pctOk = !pctError;
     const previewPrice = previewBase && pctOk && isOta
-      ? applyFormula(previewBase.price, { id: "pv", name: "", kind: "percent", value: pct })
+      ? applyFormula(previewBase.price, { id: "pv", name: "", kind: "percent", value: pct }, currency)
       : previewBase && !isOta
         ? previewBase.price
         : undefined;
@@ -1853,7 +1858,7 @@ export default function RatesCalendar() {
             type="text"
             inputMode="numeric"
             value={editValue}
-            onChange={(e) => { setEditValue(unsignedIntegerText(e.target.value)); setEditError(""); }}
+            onChange={(e) => { setEditValue(moneyInputText(e.target.value, currency)); setEditError(""); }}
             onFocus={(e) => e.target.select()}
             onBlur={() => commitEdit(false)}
             onKeyDown={(e) => { cellMinus.keyDown(e);
@@ -2133,7 +2138,7 @@ export default function RatesCalendar() {
                   )}
                 </div>
                 <div className="whitespace-nowrap text-[11px] font-medium text-muted">
-                  Giá bán (VNĐ)
+                  Giá bán ({currency})
                   {ch.code === "website" ? " ★" : ch.code === "frontdesk" ? " ±0%" : pct !== undefined ? ` ${signedPct(pct)}` : ""}
                 </div>
               </div>
