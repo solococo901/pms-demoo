@@ -1,4 +1,5 @@
 "use client";
+// MVP1B-20261218 — phan biet no khach bo di va no phat sinh sau tra phong.
 // NOMINUS2-20261217 — thu go dau tru: o do, khoa ghi tien toi khi xoa trong o.
 // FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // FOLIOFIX4-20261216 — AR ghi tien/xoa no/quyet dinh qua RPC nguyen tu; tien chinh xac.
@@ -136,7 +137,8 @@ export default function ReceivablesPage() {
   const outstanding = entries.filter((e) => e.status === "open").reduce((a, e) => a + (e.amount - e.paidAmount), 0);
   const received = entries.reduce((a, e) => a + e.paidAmount, 0); // CASE40FIX3-20261215: tien da thu van tinh sau khi xoa phan con lai
   const writtenOff = entries.filter((e) => e.status === "void").reduce((a, e) => a + Math.max(0, e.amount - e.paidAmount), 0);
-  const debtorLabel = (e: ArEntry) => e.debtorType === "guest" ? `${e.debtorName}${e.folioName ? ` · ${e.folioName}` : ""} (khách bỏ đi)` : `${getChannelName(e.debtorName)}${e.folioName ? ` · ${e.folioName}` : ""}`; // FOLIOFIX4-20261216
+  const isPostCheckoutGuest = (e: ArEntry) => e.debtorType === "guest" && (e.compensationDecision === "post_checkout_incidental" || (e.reason ?? "").startsWith("Phát sinh sau trả phòng")); // MVP1B-20261218
+  const debtorLabel = (e: ArEntry) => e.debtorType === "guest" ? `${e.debtorName}${e.folioName ? ` · ${e.folioName}` : ""} (${isPostCheckoutGuest(e) ? "phát sinh sau trả phòng" : "khách bỏ đi"})` : `${getChannelName(e.debtorName)}${e.folioName ? ` · ${e.folioName}` : ""}`; // FOLIOFIX4-20261216
   const openCount = entries.filter((e) => e.status === "open").length;
   const guestOutstanding = entries.filter((e) => e.status === "open" && e.debtorType === "guest").reduce((a, e) => a + e.amount - e.paidAmount, 0);
   const channelOutstanding = entries.filter((e) => e.status === "open" && e.debtorType !== "guest").reduce((a, e) => a + e.amount - e.paidAmount, 0);
@@ -165,14 +167,19 @@ export default function ReceivablesPage() {
     if (payMethod === "direct_bill") { showToast("“Công nợ” không phải tiền đã thu — chọn hình thức thu thật.", "error"); return; }
     if (minus.minusAttempt || isNegativeMoneyText(payAmountText)) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; }
     if (payAmount <= 0) return;
-    const check = validatePayment(payAmount, remaining);
-    if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
+    // MVP1B-20261218: kenh tra du so goc sau dieu chinh giam thi phan
+    // thua ghi vao Folio thanh tien thua cho xu ly (may chu kiem han muc).
+    if (entry.debtorType !== "channel") {
+      const check = validatePayment(payAmount, remaining);
+      if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
+    } else if (payAmount > remaining && !(await askConfirm(`Kênh trả ${formatMoneyExact(payAmount, currency)}, hơn khoản phải thu còn lại ${formatMoneyExact(remaining, currency)}: phần thừa ${formatMoneyExact(payAmount - remaining, currency)} sẽ ghi vào Folio đơn ${entry.reservationId} thành tiền kênh thừa chờ xử lý (chuyển đơn gia hạn hoặc admin ghi trả lại kênh), không hoàn cho khách tại quầy. Tiếp tục?`, "Ghi đủ tiền kênh"))) return;
     const { result, error } = await callFolioRpc("ar_record_payment_atomic", { idempotencyKey: intentKeys.current["pay:"+entry.id] ?? folioIdempotencyKey(), arEntryId: entry.id, amount: payAmount, method: payMethod });
     if (error || !result?.arEntry) { showToast("Ghi tiền không thành công: " + (error ?? "không có kết quả"), "error"); return; }
     mergeAr(result.arEntry as Record<string, unknown>);
     setPayingId(null); setPayAmountBoth(0);
     const settled = (result.arEntry as Record<string, unknown>).status === "settled";
-    showToast(`Đã ghi tiền trả ${formatMoneyExact(payAmount, currency)} (${paymentMethodName(payMethods, payMethod)}) — ${debtorLabel(entry)}.${settled ? " Khoản nợ đã nhận đủ." : ""}`, "success");
+    const excessAmt = typeof result.excessAmount === "number" ? result.excessAmount : 0;
+    showToast(`Đã ghi tiền trả ${formatMoneyExact(payAmount, currency)} (${paymentMethodName(payMethods, payMethod)}) — ${debtorLabel(entry)}.${settled ? " Khoản nợ đã nhận đủ." : ""}${excessAmt > 0 ? ` Phần thừa ${formatMoneyExact(excessAmt, currency)} đã vào Folio chờ xử lý.` : ""}`, "success");
   }
 
   async function saveCompensationDecision(entry: ArEntry) {
@@ -191,7 +198,7 @@ export default function ReceivablesPage() {
     const reason = voidReason.trim();
     if (!reason) { showToast("Nhập lý do xoá nợ.", "error"); return; }
     const remaining = entry.amount - entry.paidAmount;
-    if (entry.debtorType === "guest" && (!entry.compensationDecision || entry.compensationDecision === "pending_manager_decision" || entry.compensationDecision === "guest_still_liable")) { showToast("Chưa xoá nợ: quản lí phải quyết định nhân viên bù hoặc khách sạn chịu trước.", "error"); return; }
+    if (entry.debtorType === "guest" && entry.compensationDecision !== "post_checkout_incidental" && !(entry.reason ?? "").startsWith("Phát sinh sau trả phòng") && (!entry.compensationDecision || entry.compensationDecision === "pending_manager_decision" || entry.compensationDecision === "guest_still_liable")) { showToast("Chưa xoá nợ: quản lí phải quyết định nhân viên bù hoặc khách sạn chịu trước.", "error"); return; }
     if (!(await askConfirm(`Admin xoá nợ ${formatMoneyExact(remaining, currency)} còn lại của ${entry.debtorType === "guest" ? entry.debtorName : getChannelName(entry.debtorName)} (đơn ${entry.reservationId})? Lý do: ${reason}. Phần còn lại coi như không đòi nữa; tiền đã nhận (nếu có) vẫn giữ nguyên.`, "Xoá nợ"))) return;
     const { result, error } = await callFolioRpc("ar_void_atomic", { idempotencyKey: intentKeys.current["void:"+entry.id] ?? folioIdempotencyKey(), arEntryId: entry.id, reason });
     if (error || !result?.arEntry) { showToast("Hủy khoản nợ không thành công: " + (error ?? "không có kết quả"), "error"); return; }
@@ -292,10 +299,10 @@ export default function ReceivablesPage() {
                         <td className="py-2 pr-3 font-medium text-ink">{debtorLabel(e)}</td>
                         <td className="py-2 pr-3">
                           <Link href={`/${HOTEL_ID}/reservations/${e.reservationId}`} className="text-primary underline">{e.reservationId}</Link>
-                          <div className="text-xs text-muted">Chuyển {fmtDate(e.createdAt)}{e.debtorType === "guest" ? " · khách bỏ đi" : " · kênh"}</div>
+                          <div className="text-xs text-muted">Chuyển {fmtDate(e.createdAt)}{e.debtorType === "guest" ? (isPostCheckoutGuest(e) ? " · phát sinh sau trả phòng" : " · khách bỏ đi") : " · kênh"}</div>
                           {e.leftAt && <div className="text-xs text-muted">Rời phòng {String(e.leftAt).slice(0, 16).replace("T", " ")}</div>}
                           {e.reason && <div className="text-xs text-muted">{e.reason}</div>}
-                          {e.debtorType === "guest" && <div className="mt-1 space-y-0.5 text-xs text-muted">
+                          {e.debtorType === "guest" && !isPostCheckoutGuest(e) && <div className="mt-1 space-y-0.5 text-xs text-muted">
                             <div>Ca trực: {e.shiftName || "chưa ghi"} · Phụ trách: {e.responsibleStaff || "chưa ghi"} · Bàn giao: {e.handoverTo || "chưa ghi"}</div>
                             <div>Bằng chứng: {e.evidenceNote || "chưa ghi"}</div>
                             <div>Theo dõi thu: {e.collectionOwner || "chưa ghi"} · Hạn: {e.collectionDeadline ? fmtDate(e.collectionDeadline) : "chưa ghi"}{e.status === "open" && e.collectionDeadline && e.collectionDeadline < localToday() ? " · QUÁ HẠN" : ""}</div>
@@ -327,7 +334,7 @@ export default function ReceivablesPage() {
                               ) : (
                                 <>
                                   <button onClick={() => { minus.reset(); intentKeys.current["pay:"+e.id] = folioIdempotencyKey(); setPayingId(e.id); setPayAmountBoth(Math.max(0, e.amount - e.paidAmount)); const methods = payMethods.filter((m) => m.code !== "direct_bill" && m.active && m.displayPms && (acceptCards || m.kind !== "card_brand")); const preferred = e.debtorType === "guest" ? (methods.find((m) => m.code === "cash") ?? methods[0]) : methods.find((m) => isChannelPayMethod(m)); if (preferred) setPayMethod(preferred.code); }} className="cb-btn-ghost px-3 py-2 text-sm">{e.debtorType === "guest" ? "Ghi tiền khách trả nợ" : "Ghi tiền kênh trả"}</button>
-                                  {e.debtorType === "guest" && (decisionId === e.id ? (<>
+                                  {e.debtorType === "guest" && !isPostCheckoutGuest(e) && (decisionId === e.id ? (<>
                                     <select value={decision} onChange={(ev) => setDecision(ev.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none">
                                       <option value="guest_still_liable">Khách vẫn chịu trách nhiệm trả</option>
                                       <option value="staff_compensates">Nhân viên bù theo quyết định quản lí</option>

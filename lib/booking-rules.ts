@@ -1,3 +1,5 @@
+// MVP1A-20261218 — loadTaxTables nhan client tuy chon de may chu keo don dung chung.
+// MVP1B-20261218 — tien kenh ghi du ca khi dieu chinh giam lam thua (so du am cho xu ly), phat sinh sau tra phong, lien ket don gia han.
 // FREEZE2-20261217 — Split Cloudbeds co ban: Quick Edit moi cua, Override, tra toan ky khong huy doan sau.
 // FOLIOFIX4-20261216 — dieu chinh giam VAT dung phan, hoa don co thue cong them tren phong.
 // REG40FIX-20261216 — tra phong toan ky tu doan dang o, ton am giai thich duoc.
@@ -1337,7 +1339,7 @@ export function computeInvoiceVat(opts: {
 // loaded = false va dung gia tri mac dinh — khong bao gio nem loi.
 // Neu bang da co nhung trong (admin xoa het thue) thi loaded = true
 // va danh sach trong la that — khong tu phuc hoi thue seed.
-export async function loadTaxTables(hotelId: string): Promise<{
+export async function loadTaxTables(hotelId: string, client: typeof supabase = supabase): Promise<{
   taxes: TaxFee[];
   sourceAssignments: SourceTaxAssignment[];
   productAssignments: ProductTaxAssignment[];
@@ -1351,9 +1353,9 @@ export async function loadTaxTables(hotelId: string): Promise<{
   };
   try {
     const [tRes, sRes, pRes] = await Promise.all([
-      supabase.from("taxes_fees").select("*").eq("hotel_id", hotelId),
-      supabase.from("reservation_source_taxes").select("*").eq("hotel_id", hotelId),
-      supabase.from("product_taxes").select("*").eq("hotel_id", hotelId),
+      client.from("taxes_fees").select("*").eq("hotel_id", hotelId),
+      client.from("reservation_source_taxes").select("*").eq("hotel_id", hotelId),
+      client.from("product_taxes").select("*").eq("hotel_id", hotelId),
     ]);
     if (tRes.error || sRes.error || pRes.error) return fallback;
     const taxes: TaxFee[] = ((tRes.data ?? []) as Record<string, unknown>[]).map((r) => ({
@@ -1458,9 +1460,19 @@ export type PaymentBreakdown = {
   channelPaid: number; counterPaid: number; unattributedPaid: number;
   channelRoomDue: number; deskDue: number;
   channelCollectible: number; deskCollectible: number;
+  // MVP1B-20261218: channelRoomGross = tien phong kenh sau dieu chinh;
+  // channelRoomOriginal = truoc dieu chinh giam (so kenh thuc tra/VCC);
+  // channelRecordable = con ghi nhan tien kenh duoc (ke ca vuot so con no
+  // khi dieu chinh giam da ha tong — phan vuot thanh tien thua cho xu ly);
+  // excess/channelExcess/counterExcess = tien thua theo nguon.
+  channelRoomGross: number; channelRoomOriginal: number;
+  channelRecordable: number; excess: number; channelExcess: number; counterExcess: number;
 };
 /** CASE38FIX-20261215: tach tien kenh/tien quay; quay chi thu phat sinh,
-    khong thu lai tien phong kenh da thu ho. */
+    khong thu lai tien phong kenh da thu ho. MVP1B: dieu chinh giam tien
+    phong chi ghi PMS, kenh van tra du so goc — ghi nhan du tien kenh,
+    phan thua hien so du am cho xu ly (chuyen don lien ket / tra lai kenh),
+    khong chan ghi tien that da ve. */
 export function paymentBreakdown(booking: Reservation, totalDue: number, items: FolioItem[], transferred = 0, transferredChannel = transferred): PaymentBreakdown {
   // CASE40FIX2-20261215: "Cong no" khong phai tien da thu, ke ca dong cu.
   const directBillNet = liveFolioItems(items).filter((f) => f.method === "direct_bill" && (f.kind === "payment" || f.kind === "refund")).reduce((a, f) => a + f.amount, 0);
@@ -1468,11 +1480,17 @@ export function paymentBreakdown(booking: Reservation, totalDue: number, items: 
   const source = netPaidBySource(items, effectivePaid);
   const channelPaid = source.channel + source.unattributed;
   const balance = Math.max(0, totalDue - effectivePaid - transferred);
+  const excess = Math.max(0, effectivePaid + transferred - totalDue);
   if (booking.paymentCollector !== "channel_collect" || isCancelledOrNoShow(booking)) {
     const deskDue = Math.max(0, totalDue - source.counter - transferred);
-    return { channelPaid, counterPaid: source.counter, unattributedPaid: source.unattributed, channelRoomDue: 0, deskDue, channelCollectible: 0, deskCollectible: Math.min(balance, deskDue) };
+    return { channelPaid, counterPaid: source.counter, unattributedPaid: source.unattributed, channelRoomDue: 0, deskDue, channelCollectible: 0, deskCollectible: Math.min(balance, deskDue), channelRoomGross: 0, channelRoomOriginal: 0, channelRecordable: 0, excess, channelExcess: 0, counterExcess: excess };
   }
-  const channelRoomGross = Math.min(Math.max(0, totalDue), Math.max(0, booking.totalAmount + folioRoomRevenueTotal(items))); // CASE38FIX2-20261215
+  const roomAdj = liveFolioItems(items).filter((f) => !f.method && isRoomAdjustment(f)).reduce((a, f) => a + f.amount, 0);
+  const roomExc = roomExclusiveAmountWithItems(booking, items);
+  const excRate = roomExclusiveVatRateOf(booking);
+  const roomAdjExc = liveFolioItems(items).filter((f) => !f.method && isRoomAdjustment(f)).reduce((a, f) => a + Math.round((f.amount * excRate) / 100), 0);
+  const channelRoomOriginal = Math.max(0, booking.totalAmount + folioRoomRevenueTotal(items) + (roomExc - roomAdjExc));
+  const channelRoomGross = Math.min(Math.max(0, totalDue), Math.max(0, channelRoomOriginal + roomAdj + roomAdjExc));
   const deskCharges = Math.max(0, totalDue - channelRoomGross);
   const rawChannelDue = Math.max(0, channelRoomGross - channelPaid - Math.max(0, transferredChannel));
   const rawDeskDue = Math.max(0, deskCharges - source.counter - Math.max(0, transferred - transferredChannel));
@@ -1481,12 +1499,36 @@ export function paymentBreakdown(booking: Reservation, totalDue: number, items: 
   const rawDue = rawChannelDue + rawDeskDue;
   const channelRoomDue = rawDue > balance && rawDue > 0 ? Math.round((balance * rawChannelDue) / rawDue) : rawChannelDue;
   const deskDue = rawDue > balance ? Math.max(0, balance - channelRoomDue) : rawDeskDue;
+  const channelExcess = Math.min(excess, Math.max(0, channelPaid - channelRoomGross));
   return {
     channelPaid, counterPaid: source.counter, unattributedPaid: source.unattributed,
     channelRoomDue, deskDue,
     channelCollectible: Math.min(balance, channelRoomDue),
     deskCollectible: Math.min(balance - Math.min(balance, channelRoomDue), deskDue),
+    channelRoomGross, channelRoomOriginal,
+    channelRecordable: Math.max(0, channelRoomOriginal - channelPaid - Math.max(0, transferredChannel)),
+    excess, channelExcess, counterExcess: excess - channelExcess,
   };
+}
+
+/** MVP1B-20261218: ma don goc neu don nay la don gia han truc tiep.
+    Uu tien cot extension_of_id (SQL 57 + trigger tu ghi chu), khong co
+    thi doc ghi chu "Gia han tu don X" ma wizard da ghi tu CASE28FIX. */
+export function extensionSourceId(booking: { note?: string; extensionOfId?: string | null }): string | null {
+  if (booking.extensionOfId) return booking.extensionOfId;
+  const m = (booking.note ?? "").match(/Gia hạn từ đơn\s+(\S+)/);
+  return m ? m[1] : null;
+}
+
+/** MVP1B-20261218: hai don duoc chuyen tien thua qua lai khi la cap gia
+    han (don goc <-> don gia han) hoac hai doan cung ky tach. */
+export function canTransferCreditBetween(
+  a: { id: string; note?: string; extensionOfId?: string | null; splitStayId?: string | null },
+  b: { id: string; note?: string; extensionOfId?: string | null; splitStayId?: string | null },
+): boolean {
+  if (a.id === b.id) return false;
+  if (extensionSourceId(a) === b.id || extensionSourceId(b) === a.id) return true;
+  return !!a.splitStayId && a.splitStayId === b.splitStayId;
 }
 
 export type FreshCheckoutGuard = RuleResult & { deskDue: number; channelDue: number; balance: number };
@@ -1603,7 +1645,8 @@ export function transferableAmount(booking: Reservation, items: FolioItem[], tra
   if (booking.paymentCollector !== "channel_collect") return 0;
   const extras = folioExtrasTotal(items);
   const balance = booking.totalAmount + extras - booking.paidAmount - transferred;
-  const channelUnpaid = booking.totalAmount + folioRoomRevenueTotal(items) - channelPaidAmount(items);
+  const roomAdj = liveFolioItems(items).filter((f) => !f.method && isRoomAdjustment(f)).reduce((a, f) => a + f.amount, 0); // MVP1B-20261218
+  const channelUnpaid = booking.totalAmount + folioRoomRevenueTotal(items) + roomAdj - channelPaidAmount(items);
   return Math.max(0, Math.min(channelUnpaid, balance));
 }
 

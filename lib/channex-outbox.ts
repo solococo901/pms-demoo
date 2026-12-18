@@ -1,3 +1,4 @@
+// MVP1A-20261218 — trinh duyet nhan viec (claim sending) truoc khi gui de khong gui trung voi cron may chu.
 // ============================================================
 // CHANNEX OUTBOX — lib/channex-outbox.ts
 // Hang doi dong bo: moi thay doi trong PMS duoc tinh lai thanh
@@ -129,15 +130,46 @@ export type DrainResult = { sent: number; pending: number; failed: number; chann
 // 1500 muc van chi la 1 lan goi ton + 1 lan goi han che, duoi
 // gioi han 10 lan/phut cua Channex.
 export async function drainChannexOutbox(hotelId: string, propertyId: string): Promise<DrainResult> {
-  const { data: rows, error } = await supabase
+  // MVP1A: may chu dang gui do thi cho luot sau, tranh gui trung / gia cu de gia moi.
+  const { count: freshSending } = await supabase
+    .from("channex_outbox")
+    .select("id", { count: "exact", head: true })
+    .eq("hotel_id", hotelId)
+    .eq("status", "sending")
+    .gte("locked_at", new Date(Date.now() - 2 * 60_000).toISOString());
+  if ((freshSending ?? 0) > 0) return { sent: 0, pending: freshSending ?? 0, failed: 0, channels: [] };
+  const nowIso = new Date().toISOString();
+  const { data: dueRows, error } = await supabase
     .from("channex_outbox")
     .select("id, kind, payload, attempts")
     .eq("hotel_id", hotelId)
     .eq("status", "pending")
+    .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`)
     .order("created_at", { ascending: true })
     .limit(1500);
-  if (error) throw new Error(error.message);
-  if (!rows || rows.length === 0) return { sent: 0, pending: 0, failed: 0, channels: [] };
+  // Chua chay SQL 56 (thieu cot next_attempt_at): lay nhu cu.
+  const rows0 = error
+    ? (await supabase.from("channex_outbox").select("id, kind, payload, attempts")
+        .eq("hotel_id", hotelId).eq("status", "pending")
+        .order("created_at", { ascending: true }).limit(1500)).data
+    : dueRows;
+  if (!rows0 || rows0.length === 0) return { sent: 0, pending: 0, failed: 0, channels: [] };
+  const dueList = rows0;
+  // Nhan viec tung muc; chua chay SQL 56 (thieu cot locked_at) thi gui nhu cu.
+  const claimedIds = new Set<string>();
+  let claimFailed = false;
+  for (let i = 0; i < dueList.length; i += 300) {
+    const { data: claimed, error: claimErr } = await supabase
+      .from("channex_outbox")
+      .update({ status: "sending", locked_at: nowIso })
+      .in("id", dueList.slice(i, i + 300).map((r) => r.id))
+      .eq("status", "pending")
+      .select("id");
+    if (claimErr) { claimFailed = true; break; }
+    for (const c of claimed ?? []) claimedIds.add(c.id as string);
+  }
+  const rows = claimFailed ? dueList : dueList.filter((r) => claimedIds.has(r.id));
+  if (rows.length === 0) return { sent: 0, pending: dueList.length, failed: 0, channels: [] };
 
   const availability = rows
     .filter((r) => r.kind === "availability")
@@ -174,7 +206,7 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
   for (let i = 0; i < sentRows.length; i += 300) {
     await supabase
       .from("channex_outbox")
-      .update({ status: "sent", sent_at: new Date().toISOString(), last_error: null })
+      .update({ status: "sent", sent_at: new Date().toISOString(), last_error: null, locked_at: null, next_attempt_at: null })
       .in("id", sentRows.slice(i, i + 300).map((r) => r.id));
   }
   // CHANSYNC19: kenh nao vua nhan du lieu — de trang Kenh ban hien
@@ -227,6 +259,8 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
           attempts,
           last_error: kindErr(group[0]),
           status: giveUp ? "failed" : "pending",
+          locked_at: null,
+          next_attempt_at: giveUp ? null : new Date(Date.now() + Math.min(60, 2 ** Math.max(0, attempts - 1)) * 60_000).toISOString(),
         })
         .in("id", group.slice(i, i + 300).map((r) => r.id));
     }
@@ -274,11 +308,12 @@ export async function stampSyncTimes(hotelId: string, channelCodes: string[]) {
 }
 
 export async function countPendingOutbox(hotelId: string): Promise<number> {
+  // Dem ca muc dang gui (sending) de chip khong bao "da dong bo" som.
   const { count } = await supabase
     .from("channex_outbox")
     .select("id", { count: "exact", head: true })
     .eq("hotel_id", hotelId)
-    .eq("status", "pending");
+    .in("status", ["pending", "sending"]);
   return count ?? 0;
 }
 

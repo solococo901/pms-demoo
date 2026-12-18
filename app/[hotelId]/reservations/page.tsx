@@ -1,4 +1,5 @@
 "use client";
+// MVP1B-20261218 — tien thua theo nguon, lien ket don gia han, chuyen no khach phat sinh sau tra phong sang phai thu.
 // FREEZE2-20261217 — Split Cloudbeds co ban: Quick Edit moi cua, Override, tra toan ky khong huy doan sau.
 // FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // FOLIOFIX5-20261216 — AR kenh theo han muc may chu tinh, chi sau tra phong.
@@ -91,6 +92,7 @@ import {
   roomFits,
   standardPlanFor,
   transferableAmount,
+  extensionSourceId, // MVP1B-20261218
   validateEdit,
   validateExtend,
   isTrueChannelBooking, // CASE28FIX-20261214
@@ -305,6 +307,9 @@ export default function ReservationsPage() {
   // CASE39FIX3: chi no kenh chuyen phai thu duoc; no khach tai quay
   // khong co duong vong — thu du moi tra phong.
   const transferable = transferableChannel;
+  // MVP1B-20261218: lien ket gia han doc tu ghi chu don dem them.
+  const detailExtensionOf = detail ? extensionSourceId(detail) : null;
+  const detailExtensions = detail ? reservations.filter((r) => extensionSourceId(r) === detail.id && !isCancelledOrNoShow(r)) : [];
   const isChannelPay = detail?.paymentCollector === "channel_collect";
   // Ghi chu cu o cot note cua don (neu co) hien nhu 1 ghi chu dau tien.
   const detailAllNotes: Note[] = specialRequestText(detail?.note)
@@ -899,7 +904,7 @@ export default function ReservationsPage() {
     if (detail.paymentCollector !== "channel_collect") { showToast("Đơn này không phải đơn kênh thu hộ tiền phòng.", "error"); return; }
     const channelAmount = transferableChannel;
     if (channelAmount <= 0) return;
-    if (!(await askConfirm(`Admin chuyển ${fmtM(channelAmount)} nợ kênh ${getChannelName(detail.channelCode)} sang sổ phải thu theo từng Folio? Tiền kênh trả sau ghi trong Sổ phải thu. Nợ khách tại quầy (nếu có) không chuyển được.`, "Chuyển sang phải thu"))) return;
+    if (!(await askConfirm(`Admin chuyển ${fmtM(channelAmount)} nợ kênh ${getChannelName(detail.channelCode)} sang sổ phải thu theo từng Folio? Tiền kênh trả sau ghi trong Sổ phải thu. Nợ phát sinh tại quầy chuyển riêng bằng nút nợ khách bên dưới.`, "Chuyển sang phải thu"))) return;
     setTransferring(true);
     try {
       transferIntentKey.current ||= folioIdempotencyKey(); // FREEZE1-20261217
@@ -927,6 +932,37 @@ export default function ReservationsPage() {
     } finally {
       setTransferring(false);
     }
+  }
+
+  // MVP1B-20261218: no khach phat sinh sau tra phong -> So phai thu.
+  async function transferGuestToAr() {
+    if (!detail || transferring || !payBreakdown) return;
+    if (role !== "admin") { showToast("Chỉ admin mới được chuyển nợ khách sang sổ phải thu.", "error"); return; }
+    const amount = payBreakdown.deskCollectible;
+    if (detail.status !== "checked_out" || amount <= 0) return;
+    if (!(await askConfirm(`Admin chuyển ${fmtM(amount)} nợ khách ${detail.guestName} (phát sinh sau trả phòng) sang Sổ phải thu theo từng Folio?`, "Chuyển nợ khách sang phải thu"))) return;
+    setTransferring(true);
+    try {
+      const { result, error } = await callFolioRpc("ar_transfer_guest_atomic", {
+        reservationId: detail.id,
+        roomNights: roomNights.map((n) => ({ date: n.date, price: n.price })),
+        reason: "Phát sinh sau trả phòng",
+      });
+      if (error || !result) { showToast("Chuyển nợ khách sang phải thu không thành công: " + (error ?? "không có kết quả") + " (đã chạy SQL 57 MVP1B chưa?)", "error"); return; }
+      const entries = (result.arEntries ?? []) as Record<string, unknown>[];
+      setArEntries((prev) => [...prev, ...entries.map((row) => ({
+        id: String(row.id), reservationId: String(row.reservation_id), amount: Number(row.amount),
+        status: String(row.status), debtorType: row.debtor_type ? String(row.debtor_type) : undefined,
+        folioId: row.folio_id ? String(row.folio_id) : undefined,
+        folioName: row.folio_name ? String(row.folio_name) : undefined,
+      }))]);
+      setReservations((prev) => prev.map((r) => (r.id === detail.id ? {
+        ...r,
+        transferredAmount: typeof result.transferredAmount === "number" ? result.transferredAmount : r.transferredAmount,
+      } : r)));
+      showToast(`Đã chuyển ${fmtM(amount)} nợ khách sang Sổ phải thu.`, "success");
+      await loadDetailActivity(detail.id);
+    } finally { setTransferring(false); }
   }
 
   // ---------- sua don + gia han (mo trong drawer chi tiet) ----------
@@ -1785,7 +1821,7 @@ export default function ReservationsPage() {
                     <div className="flex items-center justify-between gap-3">
                       <div>
                         <div className="text-lg font-bold text-ink">{fmtM(Math.abs(balance))}</div>
-                        <div className="text-xs text-muted">{balance < 0 ? "Cần hoàn khách" : detail.status === "checked_out" && detail.paymentCollector === "channel_collect" && payBreakdown && payBreakdown.deskDue <= 0 && payBreakdown.channelRoomDue > 0 ? "Kênh còn phải trả" : "Còn nợ"} · Đã thu {fmtM(detail.paidAmount)} / Tổng {fmtM(totalDue)}</div>
+                        <div className="text-xs text-muted">{balance < 0 ? "Thừa tiền chờ xử lý" : detail.status === "checked_out" && detail.paymentCollector === "channel_collect" && payBreakdown && payBreakdown.deskDue <= 0 && payBreakdown.channelRoomDue > 0 ? "Kênh còn phải trả" : "Còn nợ"} · Đã thu {fmtM(detail.paidAmount)} / Tổng {fmtM(totalDue)}</div>
                       </div>
                       <button onClick={() => setDetailTab("folio")} className="shrink-0 rounded-full border border-primary px-3 py-1.5 text-xs font-semibold text-primary hover:bg-primary-soft">+ Thu tiền</button>
                     </div>
@@ -1955,7 +1991,13 @@ export default function ReservationsPage() {
                   {transferredAmount > 0 && (
                     <div className="flex justify-between"><span className="text-muted">Đã chuyển sang phải thu</span><span className="font-semibold text-ink">{fmtM(transferredAmount)}</span></div>
                   )}
-                  <div className="flex justify-between"><span className="font-semibold text-ink">{balance < 0 ? "Cần hoàn khách" : "Còn nợ"}</span><span className={`font-bold ${balance > 0 ? "text-danger" : "text-success"}`}>{balance !== 0 ? fmtM(Math.abs(balance)) : detail.status === "cancelled" || detail.status === "no_show" ? "Không còn nợ" : "Đã thanh toán đủ"}</span></div>
+                  <div className="flex justify-between"><span className="font-semibold text-ink">{balance < 0 ? "Thừa tiền chờ xử lý" : "Còn nợ"}</span><span className={`font-bold ${balance > 0 ? "text-danger" : "text-success"}`}>{balance !== 0 ? fmtM(Math.abs(balance)) : detail.status === "cancelled" || detail.status === "no_show" ? "Không còn nợ" : "Đã thanh toán đủ"}</span></div>
+                  {payBreakdown && payBreakdown.excess > 0 && (
+                    <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Tiền thừa {fmtM(payBreakdown.excess)}{payBreakdown.channelExcess > 0 ? ` (tiền kênh ${fmtM(payBreakdown.channelExcess)} — không hoàn tại quầy)` : ""}{payBreakdown.counterExcess > 0 ? ` (tiền quầy ${fmtM(payBreakdown.counterExcess)} — hoàn khách ở trang chi tiết)` : ""}. Mở trang chi tiết để chuyển sang đơn gia hạn/đoạn còn nợ hoặc admin ghi trả lại kênh.</p>
+                  )}
+                  {(detailExtensionOf || detailExtensions.length > 0) && (
+                    <p className="text-xs text-muted">{detailExtensionOf ? <>Đơn gia hạn từ đơn <button onClick={() => router.push(`/${HOTEL_ID}/reservations/${detailExtensionOf}`)} className="font-semibold text-ink underline">{detailExtensionOf}</button> — Folio riêng, xem tổng gộp ở trang chi tiết.</> : <>Đã có đơn gia hạn riêng: {detailExtensions.map((r) => (<button key={r.id} onClick={() => router.push(`/${HOTEL_ID}/reservations/${r.id}`)} className="font-semibold text-ink underline">{r.id}</button>))} — Folio riêng, xem tổng gộp ở trang chi tiết.</>}</p>
+                  )}
                   {!terminalTotals?.isTerminal && pendingTotal > 0 && (
                     <p className="text-xs text-muted">Trong đó {fmtM(pendingTotal)} là tiền phòng các đêm chưa tới (chờ ghi) — vẫn tính vào tổng phải thu và còn nợ, như Cloudbeds.</p>
                   )}
@@ -1967,7 +2009,13 @@ export default function ReservationsPage() {
                 {transferable > 0 && detail.status === "checked_out" && detail.paymentCollector === "channel_collect" && (
                   <div className="mt-3">
                     <button onClick={transferToAr} disabled={transferring || role !== "admin"} title={role !== "admin" ? "Chỉ admin mới được chuyển nợ sang phải thu" : undefined} className="cb-btn-ghost px-3 py-2 text-sm disabled:opacity-50">{transferring ? "Đang chuyển..." : `Chuyển sang phải thu (${fmtM(transferable)})`}</button>
-                    <p className="mt-1 text-xs text-muted">Chỉ admin chuyển nợ kênh sang sổ phải thu sau khi khách đã trả phòng, theo từng Folio. Nợ khách tại quầy không chuyển được.</p>
+                    <p className="mt-1 text-xs text-muted">Chỉ admin chuyển nợ kênh sang sổ phải thu sau khi khách đã trả phòng, theo từng Folio.</p>
+                  </div>
+                )}
+                {detail.status === "checked_out" && payBreakdown && payBreakdown.deskCollectible > 0 && (
+                  <div className="mt-3">
+                    <button onClick={transferGuestToAr} disabled={transferring || role !== "admin"} title={role !== "admin" ? "Chỉ admin mới được chuyển nợ khách sang phải thu" : undefined} className="cb-btn-ghost px-3 py-2 text-sm disabled:opacity-50">{transferring ? "Đang chuyển..." : `Chuyển nợ khách sang phải thu (${fmtM(payBreakdown.deskCollectible)})`}</button>
+                    <p className="mt-1 text-xs text-muted">Phát sinh sau trả phòng khách chưa trả — admin chuyển sang Sổ phải thu để theo dõi đòi sau, hoặc thu thêm ở trang chi tiết.</p>
                   </div>
                 )}
                 {detail.paymentCollector === "channel_collect" && (

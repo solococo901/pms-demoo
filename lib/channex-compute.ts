@@ -1,3 +1,4 @@
+// MVP1A-20261218 — compute dung duoc ca phia may chu (truyen client service_role).
 // REG40FIX-20261216 — tru giu phong con han khoi ton Channex, tranh ban lo.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh + map split fields.
 // ============================================================
@@ -20,6 +21,7 @@
 // ============================================================
 
 import { supabase } from "@/lib/supabase";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
 import { resolvePlanPrice, type BaseRatePeriod, type RatePlan } from "@/lib/mock-data";
@@ -60,7 +62,8 @@ type RestrictionRow = {
 
 export async function computeChannexValues(
   dates: string[],
-  hotelId: string = currentHotelId()
+  hotelId: string = currentHotelId(),
+  client: SupabaseClient = supabase
 ): Promise<{
   availability: AvailabilityValue[];
   restrictions: RestrictionValue[];
@@ -70,31 +73,31 @@ export async function computeChannexValues(
 
   const [typesRes, roomsRes, resRes, rrRes, blocksRes, invRes, plansRes, baseRes, hotelRes, holdsRes] =
     await Promise.all([
-      supabase.from("room_types").select("id, channex_id, active").eq("hotel_id", hotelId),
-      supabase.from("rooms").select("number, room_type_id, housekeeping_status").eq("hotel_id", hotelId),
-      fetchAllPages((from, to) => supabase
+      client.from("room_types").select("id, channex_id, active").eq("hotel_id", hotelId),
+      client.from("rooms").select("number, room_type_id, housekeeping_status").eq("hotel_id", hotelId),
+      fetchAllPages((from, to) => client
         .from("reservations")
         .select("id, room_type_id, check_in, check_out, status, split_stay_id, split_index")
         .eq("hotel_id", hotelId)
         .order("id")
         .range(from, to)),
-      fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
-      fetchAllPages((from, to) => supabase
+      fetchAllPages((from, to) => client.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
+      fetchAllPages((from, to) => client
         .from("room_blocks")
         .select("id, room_number, from_date, to_date, kind")
         .eq("hotel_id", hotelId)
         .order("id")
         .range(from, to)),
-      fetchAllPages((from, to) => supabase
+      fetchAllPages((from, to) => client
         .from("inventory_blocks")
         .select("id, scope, channel_code, room_type_id, from_date, to_date")
         .eq("hotel_id", hotelId)
         .order("id")
         .range(from, to)),
-      supabase.from("rate_plans").select("*").eq("hotel_id", hotelId),
-      supabase.from("base_rate_periods").select("*").eq("hotel_id", hotelId),
-      supabase.from("hotels").select("currency").eq("id", hotelId).single(),
-      fetchAllPages((from, to) => supabase.from("room_holds").select("room_number, from_date, to_date, status, expires_at").eq("hotel_id", hotelId).order("id").range(from, to)),
+      client.from("rate_plans").select("*").eq("hotel_id", hotelId),
+      client.from("base_rate_periods").select("*").eq("hotel_id", hotelId),
+      client.from("hotels").select("currency").eq("id", hotelId).single(),
+      fetchAllPages((from, to) => client.from("room_holds").select("room_number, from_date, to_date, status, expires_at").eq("hotel_id", hotelId).order("id").range(from, to)),
     ]);
   const loadErr = typesRes.error ?? roomsRes.error ?? resRes.error ?? plansRes.error ?? baseRes.error ?? holdsRes.error;
   if (loadErr) throw new Error((loadErr as { message: string }).message);
@@ -144,7 +147,7 @@ export async function computeChannexValues(
       min_stay: number | null; max_stay: number | null;
       stop_sell: boolean | null; cta: boolean | null; ctd: boolean | null;
     };
-    const priceRes = await fetchAllPages((from, to) => supabase
+    const priceRes = await fetchAllPages((from, to) => client
       .from("rate_prices")
       .select("*")
       .in("rate_plan_id", planRows.map((p) => p.id))

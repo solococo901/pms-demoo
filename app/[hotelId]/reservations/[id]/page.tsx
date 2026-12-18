@@ -1,4 +1,5 @@
 "use client";
+// MVP1B-20261218 — tien kenh ghi du khi dieu chinh giam (thua cho xu ly), phat sinh sau tra phong, lien ket don gia han + tong gop.
 // NOMINUS2-20261217 — thu nhap dau tru thi o do + khoa luu toi khi xoa trong o (khong thanh so duong luu duoc).
 // FREEZE2-20261217 — Quick Edit tai chi tiet + tra toan ky khong huy doan sau.
 // FREEZE1-20261217 — code freeze fixes (see delivery notes).
@@ -133,6 +134,7 @@ import {
   assignedRoomConflictError, // CASE20FIX2-20261213
   loadFreshAvailabilityData, // CASE20FIX-20261213
   validatePayment,
+  extensionSourceId, canTransferCreditBetween, // MVP1B-20261218
   validateRefund,
   specialRequestText, // CASE9FIX-20261213
   type AvailabilityData,
@@ -345,6 +347,8 @@ export default function ReservationDetailPage() {
   const [dPaySource, setDPaySource] = useState<"channel" | "counter">("channel");
   const [dRefundOriginalId, setDRefundOriginalId] = useState(""); // FOLIOFIX5-20261216
   const [arTransferBusy, setArTransferBusy] = useState(false); // FOLIOFIX5-20261216
+  const [creditBusy, setCreditBusy] = useState(false); // MVP1B-20261218
+  const [extensionLinks, setExtensionLinks] = useState<Record<string, string>>({}); // MVP1B-20261218: extension_of_id (SQL 57), thieu cot thi doc ghi chu
   const [dNote, setDNote] = useState("");
   const [dDate, setDDate] = useState("");
   const [dChargeType, setDChargeType] = useState("room");
@@ -541,6 +545,22 @@ export default function ReservationDetailPage() {
       });
   }, [detail?.id, detail?.groupId, HOTEL_ID]);
 
+  // MVP1B-20261218: doc cot lien ket gia han neu da chay SQL 57; chua
+  // chay thi loi cot khong ton tai — bo qua, van doc ghi chu don gia han.
+  useEffect(() => {
+    if (!HOTEL_ID) return;
+    let live = true;
+    void supabase.from("reservations").select("id, extension_of_id").eq("hotel_id", HOTEL_ID)
+      .not("extension_of_id", "is", null)
+      .then(({ data, error }) => {
+        if (!live || error || !data) return;
+        const map: Record<string, string> = {};
+        for (const row of data as { id: string; extension_of_id: string }[]) map[row.id] = row.extension_of_id;
+        setExtensionLinks(map);
+      });
+    return () => { live = false; };
+  }, [HOTEL_ID]);
+
   async function reviewChannex(apply: boolean) {
     if (!detail || !pendingChannex || channexReviewBusy) return;
     setChannexReviewBusy(true);
@@ -614,6 +634,24 @@ export default function ReservationDetailPage() {
   const totalDue = detail ? (isTerminal ? (terminalTotals?.totalDue ?? 0) : detail.totalAmount + extrasTotal + (taxLines?.vatService ?? 0) + (taxLines?.roomExclusive ?? 0)) : 0;
   const balance = detail ? (isTerminal ? (terminalTotals?.balance ?? 0) : totalDue - detail.paidAmount - transferredAmount) : 0;
   const payBreakdown = detail ? paymentBreakdown(detail, totalDue, detailExtras, transferredAmount, detail.transferredChannelAmount ?? 0) : null; // CASE38FIX-20261215
+  // MVP1B-20261218: don lien ket gia han (don goc <-> don truc tiep dem
+  // them) + doan cung ky tach: xem tong gop, chuyen tien thua qua lai.
+  // Don gia han giu rieng Folio (tien dem them khong phai tien kenh) nhu
+  // Cloudbeds khuyen nghi tao don rieng khi kenh khong duyet noi dai.
+  const extOf = (r: Reservation) => extensionLinks[r.id] ?? extensionSourceId(r);
+  const relatedRows = detail ? reservations
+    .filter((r) => r.id !== detail.id && !isCancelledOrNoShow(r) && canTransferCreditBetween({ ...detail, extensionOfId: extOf(detail) }, { ...r, extensionOfId: extOf(r) }))
+    .map((r) => {
+      const items = folioItems.filter((f) => f.reservationId === r.id);
+      const due = r.totalAmount + folioExtrasTotal(items) + folioServiceVatTotal(items) + roomExclusiveAmountWithItems(r, items);
+      const bal = due - r.paidAmount - (r.transferredAmount ?? 0);
+      const isExtension = extOf(r) === detail.id || extOf(detail) === r.id;
+      return { r, due, bal, isExtension };
+    })
+    .sort((a, b) => a.r.checkIn.localeCompare(b.r.checkIn)) : [];
+  const extensionRows = relatedRows.filter((x) => x.isExtension);
+  const extensionCombinedBalance = balance + extensionRows.reduce((a, x) => a + x.bal, 0);
+  const excessTargets = relatedRows.filter((x) => x.bal > 0);
   const roomNightRow = (n: { date: string; price: number | null }) => (
     <div key={n.date} className="flex justify-between gap-3">
       <span className="text-muted">Tiền phòng — đêm {fmtDate(n.date)}{(detail?.roomNumbers.length ?? 0) > 1 ? ` (${detail?.roomNumbers.length} phòng)` : ""}</span>
@@ -1856,6 +1894,81 @@ export default function ReservationDetailPage() {
     }
   }
 
+  // MVP1B-20261218: chuyen tien thua sang don lien ket (gia han/doan cung
+  // ky) con no — cap dong chuyen ghi ro nguon tien, may chu kiem lai.
+  async function transferExcessTo(target: Reservation, targetBalance: number) {
+    if (!detail || creditBusy || !payBreakdown || payBreakdown.excess <= 0) return;
+    const amount = Math.min(payBreakdown.excess, targetBalance);
+    if (amount <= 0) return;
+    if (!(await askConfirm(`Chuyển ${fmtM(amount)} tiền thừa của đơn ${detail.id} sang đơn ${target.id} (${fmtDate(target.checkIn)} → ${fmtDate(target.checkOut)}, còn nợ ${fmtM(targetBalance)})? Tiền thừa gồm ${payBreakdown.channelExcess > 0 ? `tiền kênh ${fmtM(Math.min(amount, payBreakdown.channelExcess))}` : ""}${payBreakdown.channelExcess > 0 && amount > payBreakdown.channelExcess ? " + " : ""}${amount > payBreakdown.channelExcess ? `tiền quầy ${fmtM(amount - Math.min(amount, payBreakdown.channelExcess))}` : ""}. Hai đơn vẫn giữ Folio riêng, chỉ chuyển tiền.`, "Chuyển tiền thừa"))) return;
+    setCreditBusy(true);
+    try {
+      const { result, error } = await callFolioRpc("folio_transfer_credit_atomic", {
+        reservationId: detail.id, targetReservationId: target.id, amount,
+        date: businessDate ?? (todayStr || localToday()),
+      });
+      if (error || !result) { showToast("Chuyển tiền thừa không thành công: " + (error ?? "không có kết quả") + " (đã chạy SQL 57 MVP1B chưa?)", "error"); return; }
+      mergeRpcResult(result);
+      if (typeof result.targetPaidAmount === "number") {
+        setReservations((prev) => prev.map((r) => (r.id === target.id ? { ...r, paidAmount: result.targetPaidAmount as number } : r)));
+      }
+      showToast(`Đã chuyển ${fmtM(amount)} tiền thừa sang đơn ${target.id}.`, "success");
+      await loadActivityLogs();
+    } finally { setCreditBusy(false); }
+  }
+
+  // MVP1B-20261218: admin ghi tra lai tien thua cho kenh khi kenh tru
+  // lai/hoan cho khach — khong phai hoan tien mat cho khach tai quay.
+  async function returnChannelExcess() {
+    if (!detail || creditBusy || !payBreakdown || payBreakdown.channelExcess <= 0) return;
+    if (role !== "admin") { showToast("Chỉ admin mới ghi trả lại tiền thừa cho kênh.", "error"); return; }
+    const amount = payBreakdown.channelExcess;
+    if (!(await askConfirm(`Ghi trả lại ${fmtM(amount)} tiền thừa cho kênh ${getChannelName(detail.channelCode)}? Chỉ ghi khi kênh đã trừ lại khoản này vào tiền trả khách sạn hoặc đã hoàn cho khách và khách sạn phải trả lại kênh. Đây không phải hoàn tiền mặt cho khách tại quầy.`, "Đã trả lại kênh"))) return;
+    setCreditBusy(true);
+    try {
+      const { result, error } = await callFolioRpc("folio_return_channel_excess_atomic", {
+        reservationId: detail.id, amount,
+        date: businessDate ?? (todayStr || localToday()),
+        reason: "Trả lại tiền kênh thừa do điều chỉnh giảm chỉ ghi PMS",
+      });
+      if (error || !result) { showToast("Ghi trả lại tiền kênh không thành công: " + (error ?? "không có kết quả") + " (đã chạy SQL 57 MVP1B chưa?)", "error"); return; }
+      mergeRpcResult(result);
+      showToast(`Đã ghi trả lại ${fmtM(amount)} tiền thừa cho kênh ${getChannelName(detail.channelCode)}.`, "success");
+      await loadActivityLogs();
+    } finally { setCreditBusy(false); }
+  }
+
+  // MVP1B-20261218: no khach phat sinh sau tra phong chua thu duoc thi
+  // admin chuyen sang So phai thu (Cloudbeds Transfer to AR sau checkout).
+  async function transferGuestDebtToAr() {
+    if (!detail || arTransferBusy || !payBreakdown) return;
+    if (role !== "admin") { showToast("Chỉ admin mới được chuyển nợ khách sang sổ phải thu.", "error"); return; }
+    const amount = payBreakdown.deskCollectible;
+    if (detail.status !== "checked_out" || amount <= 0) { showToast("Chỉ chuyển nợ khách sang phải thu sau khi đã trả phòng và còn nợ tại quầy.", "error"); return; }
+    if (!(await askConfirm(`Admin chuyển ${fmtM(amount)} nợ khách ${detail.guestName} (phát sinh sau trả phòng) sang Sổ phải thu theo từng Folio? Khách trả sau thì ghi thu trong Sổ phải thu.`, "Chuyển nợ khách sang phải thu"))) return;
+    setArTransferBusy(true);
+    try {
+      const { result, error } = await callFolioRpc("ar_transfer_guest_atomic", {
+        reservationId: detail.id, roomNights: roomNightsPayload(),
+        reason: "Phát sinh sau trả phòng",
+      });
+      if (error || !result) { showToast("Chuyển nợ khách sang phải thu không thành công: " + (error ?? "không có kết quả") + " (đã chạy SQL 57 MVP1B chưa?)", "error"); return; }
+      const entries = (result.arEntries ?? []) as Record<string, unknown>[];
+      setArEntries((prev) => [...prev, ...entries.map((row) => ({
+        id: String(row.id), amount: Number(row.amount), createdAt: String(row.created_at ?? new Date().toISOString()),
+        status: String(row.status), debtorType: row.debtor_type ? String(row.debtor_type) : undefined,
+        folioId: row.folio_id ? String(row.folio_id) : undefined,
+        folioName: row.folio_name ? String(row.folio_name) : undefined,
+      }))]);
+      setReservations((prev) => prev.map((r) => (r.id === detail.id ? {
+        ...r,
+        transferredAmount: typeof result.transferredAmount === "number" ? result.transferredAmount : r.transferredAmount,
+      } : r)));
+      showToast(`Đã chuyển ${fmtM(amount)} nợ khách sang Sổ phải thu.`, "success");
+      await loadActivityLogs();
+    } finally { setArTransferBusy(false); }
+  }
+
   const drawerIntentKey = useRef("");
   function openFolioDrawer(kind: "pay" | "refund" | "adjust" | "revenue" | "service") { // CASE31FIX2-20261214
     if (!detail) return;
@@ -1874,7 +1987,9 @@ export default function ReservationDetailPage() {
     setDRevType("manual");
     // CASE31FIX2-20261214: dich vu giua ky mac dinh tu ngay lam viec/hom
     // nay (khong truoc ngay den) toi ngay tra phong.
-    const serviceStart = [businessDate ?? (todayStr || localToday()), detail.checkIn].sort()[1] ?? detail.checkIn;
+    // MVP1B-20261218: da tra phong ma phat hien phat sinh (minibar, giat
+    // ui...) thi ngay dang phi nam trong ky o, mac dinh dem cuoi.
+    const serviceStart = detail.status === "checked_out" ? addDays(detail.checkOut, -1) : [businessDate ?? (todayStr || localToday()), detail.checkIn].sort()[1] ?? detail.checkIn;
     setDServiceCategory("room");
     setDService("extra_bed|Giường phụ");
     setDServiceGuest("booker");
@@ -1884,7 +1999,7 @@ export default function ReservationDetailPage() {
     setDServiceQty(1); setDServiceQtyText("1");
     setDServiceVat(0);
     // FOLIOFIX B1: mac dinh bang so no cua folio dang mo (khong phai ca don).
-    setDAmountBoth(kind === "pay" ? (isChannelPay && payBreakdown ? Math.min(Math.max(0, folioBalance(folioId)), payBreakdown.channelCollectible) : folioBalance(folioId)) : 0); // CASE38FIX-20261215
+    setDAmountBoth(kind === "pay" ? (isChannelPay && payBreakdown ? payBreakdown.channelRecordable : Math.max(0, folioBalance(folioId))) : 0); // MVP1B-20261218: tien kenh mac dinh ghi du so kenh tra (ke ca phan thua do dieu chinh giam)
     if (kind === "refund") {
       const first = refundOptionsForFolio(folioId)[0];
       setDRefundOriginalId(first?.item.id ?? "");
@@ -1896,14 +2011,19 @@ export default function ReservationDetailPage() {
   async function submitPayment() {
     if (!detail || busyRef.current) return;
     const fb = folioBalance(folioId);
-    const check = validatePayment(dAmount, fb);
-    if (!check.ok) { showToast(`Folio ${folioName(folioId)}: ${check.error ?? "Có lỗi xảy ra."}${dAmount > 0 && dAmount <= balance ? ` Cả đơn còn nợ ${fmtM(balance)} — chọn folio khác hoặc chuyển dòng sang folio này.` : ""}`, "error"); return; }
+    // MVP1B-20261218: tien kenh ghi du so kenh thuc tra ke ca vuot so con
+    // no sau dieu chinh giam (phan vuot thanh tien thua cho xu ly); tien
+    // quay van khong thu qua so no cua Folio.
+    const payCap = payIsChannel && payBreakdown ? payBreakdown.channelRecordable : fb;
+    const check = validatePayment(dAmount, payCap);
+    if (!check.ok) { showToast(`Folio ${folioName(folioId)}: ${payIsChannel ? `Kênh còn ghi nhận được tối đa ${fmtM(payCap)} (tiền phòng gốc kênh phải trả trừ phần kênh đã trả).` : check.error ?? "Có lỗi xảy ra."}${!payIsChannel && dAmount > 0 && dAmount <= balance ? ` Cả đơn còn nợ ${fmtM(balance)} — chọn folio khác hoặc chuyển dòng sang folio này.` : ""}`, "error"); return; }
     if (dMethod === "direct_bill") { showToast("“Công nợ” không phải tiền đã thu — không ghi thanh toán bằng hình thức này. Khách bỏ đi còn nợ: admin dùng nút riêng ở đầu đơn.", "error"); return; }
     if (!visiblePayMethods.some((m) => m.code === dMethod)) { showToast("Chưa có hình thức thanh toán đang bật — bật ở Finance → Payment Methods rồi ghi lại.", "error"); return; }
     if (dDate && dDate > (todayStr || localToday())) { showToast("Ngày ghi không được sau hôm nay — ngày tương lai (hẹn thu) để làm sau.", "error"); return; }
     if (businessDate !== null && dDate && dDate < businessDate) { showToast(`Ngày ghi ${fmtDate(dDate)} đã chốt kiểm đêm — chọn ngày làm việc hiện tại ${fmtDate(businessDate)} để ghi.`, "error"); return; }
     if (isChannelPay && payBreakdown && !payIsChannel && dAmount > payBreakdown.deskCollectible) { showToast(`Không thu tại quầy ${fmtM(dAmount)} được: tiền phòng do ${getChannelName(detail.channelCode)} thu hộ, quầy chỉ thu dịch vụ/phát sinh còn nợ ${fmtM(payBreakdown.deskCollectible)}. Thu thêm sẽ trùng tiền phòng kênh.`, "error"); return; }
-    if (isChannelPay && payBreakdown && payIsChannel && dAmount > payBreakdown.channelCollectible) { showToast(`Tiền kênh còn thiếu chỉ ${fmtM(payBreakdown.channelCollectible)} — không ghi nhận tiền kênh ${fmtM(dAmount)} (phần còn lại là tiền khách trả tại quầy cho phát sinh).`, "error"); return; }
+    if (isChannelPay && payBreakdown && payIsChannel && dAmount > payBreakdown.channelRecordable) { showToast(`Kênh còn ghi nhận được tối đa ${fmtM(payBreakdown.channelRecordable)} — không ghi nhận tiền kênh ${fmtM(dAmount)} (phần còn lại là tiền khách trả tại quầy cho phát sinh).`, "error"); return; }
+    if (payIsChannel && dAmount > fb && !(await askConfirm(`Ghi nhận tiền kênh ${fmtM(dAmount)} trong khi Folio chỉ còn nợ ${fmtM(Math.max(0, fb))}: phần thừa ${fmtM(dAmount - Math.max(0, fb))} (do điều chỉnh giảm chỉ ghi PMS, kênh vẫn trả đủ) sẽ hiện là tiền thừa chờ xử lý — chuyển sang đơn gia hạn/đoạn còn nợ, hoặc admin ghi trả lại cho kênh khi kênh trừ lại. Không hoàn phần này cho khách tại quầy. Tiếp tục?`, "Ghi đủ tiền kênh"))) return; // MVP1B-20261218
     if (isChannelPay && !payIsChannel && !(await askConfirm(`Thu tại quầy ${fmtM(dAmount)} — đây chỉ là tiền dịch vụ/phát sinh khách dùng thêm, KHÔNG phải tiền phòng (tiền phòng do ${getChannelName(detail.channelCode)} thu hộ). Đúng thì xác nhận.`, "Đúng, thu tiền phát sinh"))) return;
     busyRef.current = true;
     setDrawerBusy(true);
@@ -2032,18 +2152,22 @@ export default function ReservationDetailPage() {
   async function submitService() {
     if (!detail || busyRef.current) return;
     const [productCode, productName] = dService.split("|");
-    const minStart = [businessDate ?? (todayStr || localToday()), detail.checkIn].sort()[1] ?? detail.checkIn;
+    const postCheckout = detail.status === "checked_out"; // MVP1B-20261218
+    const minStart = postCheckout ? detail.checkIn : [businessDate ?? (todayStr || localToday()), detail.checkIn].sort()[1] ?? detail.checkIn;
     if (!productCode || !productName) { showToast("Hãy chọn sản phẩm/dịch vụ.", "error"); return; }
     const isDamage = productName === "Bồi thường / hỏng đồ"; // CASE33FIX-20261215
     if (isDamage && !dNote.trim()) { showToast("Bồi thường/hỏng đồ: bắt buộc ghi rõ đồ bị hỏng/mất trong ghi chú.", "error"); return; }
-    if (isDamage && !dDamageConfirmed) { showToast("Bồi thường/hỏng đồ: cần khách xác nhận (in Folio ký) trước khi ghi.", "error"); return; }
+    if (isDamage && !dDamageConfirmed && !postCheckout) { showToast("Bồi thường/hỏng đồ: cần khách xác nhận (in Folio ký) trước khi ghi.", "error"); return; }
+    if (postCheckout && role !== "admin") { showToast("Phát sinh sau trả phòng: chỉ admin ghi được (quyền ghi phí ngày đã qua kiểu Cloudbeds). Nhờ admin ghi kèm lý do.", "error"); return; } // MVP1B-20261218
+    if (postCheckout && !dNote.trim()) { showToast("Phát sinh sau trả phòng: bắt buộc ghi lý do/căn cứ (vd kiểm phòng thấy minibar đã dùng, ảnh chụp...) trong ghi chú.", "error"); return; }
     if (!(dAmount > 0)) { showToast("Giá sản phẩm/dịch vụ phải lớn hơn 0.", "error"); return; }
     if (!Number.isInteger(dServiceQty) || dServiceQty < 1 || dServiceQty > 20) { showToast("Số lượng phải là số nguyên từ 1 đến 20.", "error"); return; }
     if (!dServiceStart || !dServiceEnd) { showToast("Hãy chọn ngày đăng phí và ngày trả.", "error"); return; }
-    if (dServiceStart < minStart) { showToast(`Ngày bắt đầu không được trước ${fmtDate(minStart)} (hôm nay/ngày làm việc và ngày đến).`, "error"); return; }
+    if (dServiceStart < minStart) { showToast(postCheckout ? `Ngày đăng phí phải nằm trong kỳ ở ${fmtDate(detail.checkIn)} → ${fmtDate(detail.checkOut)}.` : `Ngày bắt đầu không được trước ${fmtDate(minStart)} (hôm nay/ngày làm việc và ngày đến).`, "error"); return; }
     if (dServiceEnd <= dServiceStart) { showToast("Ngày kết thúc phải sau ngày bắt đầu ít nhất 1 đêm.", "error"); return; }
     if (dServiceEnd > detail.checkOut) { showToast(`Ngày kết thúc không được sau ngày trả phòng ${fmtDate(detail.checkOut)}.`, "error"); return; }
-    if (detail.status === "checked_out" || detail.status === "cancelled" || detail.status === "no_show") { showToast("Đơn đã kết thúc — không thêm dịch vụ được nữa.", "error"); return; }
+    if (detail.status === "cancelled" || detail.status === "no_show") { showToast("Đơn đã huỷ/khách không đến — không thêm dịch vụ được nữa (chỉ ghi phí huỷ/không đến).", "error"); return; } // MVP1B-20261218: checked_out ghi phat sinh duoc (admin + ly do o tren)
+    if (postCheckout && !(await askConfirm(`Khách đã trả phòng. Ghi phát sinh ${productName} ${fmtM(serviceSubtotal)} (chưa VAT) ngày đăng phí ${fmtDate(dServiceStart)} vào Folio? Sau khi ghi, đơn còn nợ tại quầy — thu tiền khách trả thêm hoặc admin chuyển nợ khách sang Sổ phải thu. Lý do: ${dNote.trim()}`, "Ghi phát sinh sau trả phòng"))) return; // MVP1B-20261218
     busyRef.current = true;
     setDrawerBusy(true);
     try {
@@ -2054,20 +2178,31 @@ export default function ReservationDetailPage() {
       const lineVat = serviceVatForNewLine(serviceLineSubtotal, productCode, taxTables.taxes, taxTables.productAssignments);
       const totalVat = lineVat.taxAmount * serviceNights;
       const channelNote = isTrueChannelBooking(detail) ? "Phí sản phẩm/dịch vụ thu tại quầy — chỉ ghi PMS, không đồng bộ OTA" : "";
-      const note = [`Gán cho: ${assignedGuestName}`, channelNote, isDamage ? `Đồ hỏng/mất: ${dNote.trim()} · Khách đã xác nhận (ký Folio in)` : dNote.trim()].filter(Boolean).join(" · ");
+      const note = [`Gán cho: ${assignedGuestName}`, channelNote, postCheckout ? `Phát sinh sau trả phòng (admin ghi): ${dNote.trim()}` : isDamage ? `Đồ hỏng/mất: ${dNote.trim()} · Khách đã xác nhận (ký Folio in)` : dNote.trim()].filter(Boolean).join(" · "); // MVP1B-20261218
       const createdAt = new Date().toISOString();
       // Cloudbeds Add Products: moi ngay dang phi la 1 dong Folio rieng,
       // so luong/gia/VAT cua ngay do; insert ca lo de loi thi khong ghi nua chung.
       const items: FolioItem[] = servicePostingDates.map((postingDate) => ({ id: crypto.randomUUID(), reservationId: detail.id, date: postingDate, label: productName, amount: serviceLineSubtotal, kind: "service", note, quantity: dServiceQty, createdAt, folioId: folioId === "default" ? null : folioId, taxAmount: lineVat.taxAmount, taxCode: lineVat.taxCode ?? undefined }));
-      const { error } = await supabase.from("folio_items").insert(items.map((item) => ({
-        id: item.id, reservation_id: item.reservationId, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
-        date: item.date, label: item.label, amount: item.amount, note: item.note ?? null, quantity: item.quantity, kind: "service", folio_id: item.folioId ?? null,
-        tax_amount: item.taxAmount, tax_code: lineVat.taxCode,
-      })));
-      if (error) { showToast("Thêm sản phẩm/dịch vụ không thành công: " + error.message, "error"); return; }
-      setFolioItems((prev) => [...prev, ...items]);
+      if (postCheckout) {
+        // MVP1B-20261218: may chu kiem lai admin/ly do/ngay trong ky o.
+        const { result, error } = await callFolioRpc("folio_post_service_atomic", {
+          idempotencyKey: drawerIntentKey.current,
+          reservationId: detail.id, folioId, reason: dNote.trim(),
+          lines: items.map((item) => ({ id: item.id, date: item.date, label: item.label, amount: item.amount, quantity: item.quantity, note: item.note ?? null, taxAmount: item.taxAmount ?? 0, taxCode: lineVat.taxCode })),
+        });
+        if (error || !result) { showToast("Ghi phát sinh sau trả phòng không thành công: " + (error ?? "không có kết quả") + " (đã chạy SQL 57 MVP1B chưa?)", "error"); return; }
+        mergeRpcResult(result);
+      } else {
+        const { error } = await supabase.from("folio_items").insert(items.map((item) => ({
+          id: item.id, reservation_id: item.reservationId, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
+          date: item.date, label: item.label, amount: item.amount, note: item.note ?? null, quantity: item.quantity, kind: "service", folio_id: item.folioId ?? null,
+          tax_amount: item.taxAmount, tax_code: lineVat.taxCode,
+        })));
+        if (error) { showToast("Thêm sản phẩm/dịch vụ không thành công: " + error.message, "error"); return; }
+        setFolioItems((prev) => [...prev, ...items]);
+      }
       setDrawer("");
-      showToast(`Đã thêm ${productName} cho ${assignedGuestName}: ${serviceNights} dòng ngày đăng phí, ${fmtM(serviceSubtotal + totalVat)} gồm VAT. Ghi sai thì admin huỷ từng dòng ở menu ⋮.`);
+      showToast(postCheckout ? `Đã ghi phát sinh sau trả phòng ${productName} ${fmtM(serviceSubtotal + totalVat)} gồm VAT — đơn còn nợ tại quầy, thu thêm hoặc admin chuyển nợ khách sang Sổ phải thu.` : `Đã thêm ${productName} cho ${assignedGuestName}: ${serviceNights} dòng ngày đăng phí, ${fmtM(serviceSubtotal + totalVat)} gồm VAT. Ghi sai thì admin huỷ từng dòng ở menu ⋮.`); // MVP1B-20261218
       await writeAuditLog({
         hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "booking_updated", entityType: "reservation", entityId: detail.id,
         summary: `Thêm sản phẩm/dịch vụ ${productName} cho ${assignedGuestName} · ${serviceNights} ngày đăng phí ${fmtDate(dServiceStart)} → ${fmtDate(addDays(dServiceEnd, -1))} × ${dServiceQty} — ${fmtM(serviceSubtotal + totalVat)} gồm VAT`,
@@ -3781,6 +3916,38 @@ export default function ReservationDetailPage() {
         </div>
       )}
 
+      {/* MVP1B-20261218: don gia han lien ket — giu Folio rieng, xem tong gop */}
+      {extensionRows.length > 0 && detail && (
+        <div className="cb-card mt-4 p-5">
+          <h2 className="text-base font-bold text-ink">Đơn liên kết gia hạn</h2>
+          <p className="mt-1 text-sm text-muted">
+            {extOf(detail) ? `Đơn này là đêm thêm bán trực tiếp, gia hạn từ đơn ${extOf(detail)}.` : "Đêm thêm của khách đã tạo đơn trực tiếp riêng (đơn kênh gốc giữ nguyên ngày/tiền)."}
+            {" "}Mỗi đơn giữ Folio riêng; tổng gộp còn nợ:{" "}
+            <span className="font-semibold text-ink">{extensionCombinedBalance > 0 ? fmtM(extensionCombinedBalance) : extensionCombinedBalance < 0 ? `Thừa ${fmtM(-extensionCombinedBalance)}` : "Đã đủ tiền"}</span>
+            {" "}(đơn này {balance > 0 ? `còn nợ ${fmtM(balance)}` : balance < 0 ? `thừa ${fmtM(-balance)}` : "đủ tiền"}).
+          </p>
+          <table className="mt-3 w-full text-sm">
+            <thead><tr className="border-b border-line text-left text-muted">
+              <th className="py-2 pr-2">Đơn</th><th className="py-2 pr-2">Ngày ở</th>
+              <th className="py-2 pr-2 text-right">Tổng phải thu</th><th className="py-2 pr-2 text-right">Đã thu</th>
+              <th className="py-2 pr-2 text-right">Còn nợ</th><th className="py-2 text-right">Trạng thái</th>
+            </tr></thead>
+            <tbody>
+              {extensionRows.map(({ r, due, bal }) => (
+                <tr key={r.id} className="cursor-pointer border-t border-line hover:bg-primary-soft" onClick={() => router.push(`/${HOTEL_ID}/reservations/${r.id}`)}>
+                  <td className="py-2 pr-2 font-medium">{r.id} · {getChannelName(r.channelCode)}{r.roomNumbers.length > 0 ? ` · phòng ${r.roomNumbers.join(", ")}` : ""}</td>
+                  <td className="py-2 pr-2">{fmtDate(r.checkIn)} → {fmtDate(r.checkOut)}</td>
+                  <td className="py-2 pr-2 text-right">{fmtM(due)}</td>
+                  <td className="py-2 pr-2 text-right">{fmtM(r.paidAmount)}</td>
+                  <td className="py-2 pr-2 text-right">{bal > 0 ? fmtM(bal) : bal < 0 ? `Thừa ${fmtM(-bal)}` : "—"}</td>
+                  <td className="py-2 text-right">{STATUS_LABELS[r.status]}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {/* Yeu cau dac biet — hop rieng tren tab, kieu Cloudbeds (SPECREQ2):
           luon hien, khong co ghi chu thi bao "chua co" de thay duoc hop. */}
       <div className="cb-card mt-4 p-5">
@@ -4188,7 +4355,7 @@ export default function ReservationDetailPage() {
                 </>)}
                 {selectedFolioRefundIssued > 0 && (<div className="flex justify-between"><span className="text-muted">Đã hoàn (Refund Issued)</span><span className="font-semibold text-danger">{fmtM(selectedFolioRefundIssued)}</span></div>)}
                 {selectedFolioAr > 0 && (<div className="flex justify-between"><span className="text-muted">Đã chuyển sang phải thu</span><span className="font-semibold text-ink">{fmtM(selectedFolioAr)}</span></div>)}
-                <div className="flex justify-between border-t border-line pt-1.5"><span className="font-semibold text-ink">Còn nợ Folio này (Balance Due)</span><span className={`font-bold ${selectedFolioBalance > 0 ? "text-danger" : selectedFolioBalance < 0 ? "text-warning" : "text-success"}`}>{selectedFolioBalance > 0 ? fmtM(selectedFolioBalance) : selectedFolioBalance < 0 ? `Cần hoàn khách ${fmtM(-selectedFolioBalance)}` : "Đã thanh toán đủ"}</span></div>
+                <div className="flex justify-between border-t border-line pt-1.5"><span className="font-semibold text-ink">Còn nợ Folio này (Balance Due)</span><span className={`font-bold ${selectedFolioBalance > 0 ? "text-danger" : selectedFolioBalance < 0 ? "text-warning" : "text-success"}`}>{selectedFolioBalance > 0 ? fmtM(selectedFolioBalance) : selectedFolioBalance < 0 ? `Thừa tiền chờ xử lý ${fmtM(-selectedFolioBalance)}` : "Đã thanh toán đủ"}</span></div>
                 <div className="flex justify-between text-xs"><span className="text-muted">Cả đơn: tổng {fmtM(totalDue)} · đã thu {fmtM(detail.paidAmount)}</span><span className="font-semibold text-ink">Còn nợ cả đơn {fmtM(balance)}</span></div>
                 {isTerminal ? (<p className="text-xs text-muted">Đơn đã huỷ/khách không đến: tiền phòng chờ ghi đã được gỡ như Cloudbeds; chỉ phí huỷ/không đến ghi tay và dòng đã ghi sổ còn tính vào còn nợ{terminalTotals?.isChannel ? " — đơn kênh còn nợ tự về 0" : ""}.</p>) : pendingTotal > 0 && (<p className="text-xs text-muted">Trong đó {fmtM(pendingTotal)} là tiền phòng các đêm chưa tới (chờ ghi) — vẫn tính vào tổng phải thu và còn nợ, như Cloudbeds.</p>)}
                 {detail.totalAmount === 0 && detailNights > 0 && !["cancelled", "no_show"].includes(detail.status) && (<p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">⚠ Tổng đơn đang là {formatMoneyExact(0, currency)} — có thể do chưa nhập giá cho các đêm này ở Lịch giá. Kiểm tra giá theo kênh rồi sửa đơn.</p>)}
@@ -4203,6 +4370,26 @@ export default function ReservationDetailPage() {
                 <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
                   <button onClick={() => void transferChannelToAr()} disabled={arTransferBusy || role !== "admin"} title={role !== "admin" ? "Chỉ admin mới được chuyển nợ kênh sang phải thu" : undefined} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">{arTransferBusy ? "Đang chuyển..." : `Chuyển nợ kênh sang phải thu (${fmtM(payBreakdown.channelCollectible)})`}</button>
                   <span className="text-xs text-muted">Khách đã trả phòng; khoản này là tiền kênh còn phải trả, không thu lại tại quầy. Chỉ admin chuyển sang Sổ phải thu theo từng Folio.</span>
+                </div>
+              )}
+              {payBreakdown && payBreakdown.excess > 0 && (
+                <div className="mt-3 rounded-lg bg-warning-soft px-3 py-2 text-sm text-warning">
+                  <div className="font-semibold">Tiền thừa chờ xử lý: {fmtM(payBreakdown.excess)}{payBreakdown.channelExcess > 0 ? ` · tiền kênh ${fmtM(payBreakdown.channelExcess)}` : ""}{payBreakdown.counterExcess > 0 ? ` · tiền khách trả tại quầy ${fmtM(payBreakdown.counterExcess)}` : ""}</div>
+                  <p className="mt-1 text-xs">Tiền kênh thừa (điều chỉnh giảm chỉ ghi PMS, kênh vẫn trả đủ) không hoàn cho khách tại quầy — chuyển sang đơn gia hạn/đoạn còn nợ, hoặc admin ghi trả lại cho kênh khi kênh trừ lại. Tiền quầy thừa thì hoàn khách ở ADD/REFUND PAYMENT → Refund Payment.</p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {excessTargets.map(({ r, bal }) => (
+                      <button key={r.id} onClick={() => void transferExcessTo(r, bal)} disabled={creditBusy} className="cb-btn-primary px-3 py-1.5 text-xs disabled:opacity-50">{creditBusy ? "Đang chuyển..." : `Chuyển ${fmtM(Math.min(payBreakdown.excess, bal))} sang đơn ${r.id} (còn nợ ${fmtM(bal)})`}</button>
+                    ))}
+                    {payBreakdown.channelExcess > 0 && (
+                      <button onClick={() => void returnChannelExcess()} disabled={creditBusy || role !== "admin"} title={role !== "admin" ? "Chỉ admin mới ghi trả lại tiền thừa cho kênh" : undefined} className="cb-btn-ghost px-3 py-1.5 text-xs disabled:opacity-50">Admin ghi trả lại {fmtM(payBreakdown.channelExcess)} cho kênh</button>
+                    )}
+                  </div>
+                </div>
+              )}
+              {detail.status === "checked_out" && payBreakdown && payBreakdown.deskCollectible > 0 && (
+                <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
+                  <button onClick={() => void transferGuestDebtToAr()} disabled={arTransferBusy || role !== "admin"} title={role !== "admin" ? "Chỉ admin mới được chuyển nợ khách sang phải thu" : undefined} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">{arTransferBusy ? "Đang chuyển..." : `Chuyển nợ khách sang phải thu (${fmtM(payBreakdown.deskCollectible)})`}</button>
+                  <span className="text-xs text-muted">Phát sinh sau trả phòng khách chưa trả — thu thêm tại quầy nếu khách trả ngay, hoặc admin chuyển sang Sổ phải thu để theo dõi đòi sau.</span>
                 </div>
               )}
               {detail.paymentCollector === "channel_collect" && (<p className="mt-2 text-xs text-muted">Đơn này do kênh thu hộ tiền phòng — không thu lại tiền phòng tại quầy; quầy chỉ thu dịch vụ/phát sinh khách dùng thêm. Kênh trả bằng thẻ ảo (khách sạn tự trừ trên extranet của kênh) hoặc chuyển khoản; khi tiền đã về thì ghi nhận ở nút ADD/REFUND PAYMENT.</p>)}
@@ -4289,14 +4476,14 @@ export default function ReservationDetailPage() {
               <div className="flex justify-between"><span className="text-muted">Phòng</span><span className="font-medium text-ink">{detail.roomNumbers.length > 0 ? detail.roomNumbers.join(", ") : "Chưa gán phòng"}</span></div>
               <label className="block">
                 <span className="font-medium text-ink">Folio *</span>
-                <select value={folioId} onChange={(e) => { setFolioId(e.target.value); if (drawer === "pay") setDAmountBoth(isChannelPay && payBreakdown ? Math.min(Math.max(0, folioBalance(e.target.value)), payIsChannel ? payBreakdown.channelCollectible : payBreakdown.deskCollectible) : Math.max(0, folioBalance(e.target.value))); if (drawer === "refund") { const first = refundOptionsForFolio(e.target.value)[0]; setDRefundOriginalId(first?.item.id ?? ""); if (first?.item.method) setDMethod(first.item.method); setDAmountBoth(0); } }} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
+                <select value={folioId} onChange={(e) => { setFolioId(e.target.value); if (drawer === "pay") setDAmountBoth(isChannelPay && payBreakdown ? (payIsChannel ? payBreakdown.channelRecordable : Math.min(Math.max(0, folioBalance(e.target.value)), payBreakdown.deskCollectible)) : Math.max(0, folioBalance(e.target.value))); if (drawer === "refund") { const first = refundOptionsForFolio(e.target.value)[0]; setDRefundOriginalId(first?.item.id ?? ""); if (first?.item.method) setDMethod(first.item.method); setDAmountBoth(0); } }} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
                   {folioList.map((f) => (<option key={f.id} value={f.id}>{f.name}</option>))}
                 </select>
               </label>
               <label className="block">
                 <span className="font-medium text-ink">{drawer === "service" ? "Giá mỗi ngày *" : "Số tiền *"}</span>
                 <input onKeyDown={drawerMinus.keyDown} onPaste={drawerMinus.paste} onBeforeInput={drawerMinus.beforeInput} onDrop={drawerMinus.drop} onInput={drawerMinus.input} type="text" inputMode="numeric" value={dAmountText} aria-invalid={drawerMinus.minusAttempt || isNegativeMoneyText(dAmountText)} onChange={(e) => { const t = unsignedIntegerText(e.target.value); setDAmountText(t); setDAmount(parseUnsignedMoney(t)); }} placeholder="0" className={`mt-1 w-full rounded-lg border px-3 py-2 text-sm outline-none ${drawerMinus.minusAttempt || isNegativeMoneyText(dAmountText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />{(drawerMinus.minusAttempt || isNegativeMoneyText(dAmountText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
-                {drawer === "pay" && <span className="mt-1 block text-xs text-muted">Mặc định bằng {isChannelPay && payBreakdown ? (payIsChannel ? "phần tiền phòng kênh còn thiếu" : "phần dịch vụ/phát sinh còn thu tại quầy") : "số còn nợ của folio"}: {formatMoneyExact(isChannelPay && payBreakdown ? Math.min(Math.max(0, folioBalance(folioId)), payIsChannel ? payBreakdown.channelCollectible : payBreakdown.deskCollectible) : Math.max(0, folioBalance(folioId)), currency)} (chính xác, không làm tròn nghìn). Thu quá phần này thì bị chặn.</span>}
+                {drawer === "pay" && <span className="mt-1 block text-xs text-muted">Mặc định bằng {isChannelPay && payBreakdown ? (payIsChannel ? "số tiền kênh còn phải trả ghi nhận được (gồm phần thừa nếu đã điều chỉnh giảm trong PMS)" : "phần dịch vụ/phát sinh còn thu tại quầy") : "số còn nợ của folio"}: {formatMoneyExact(isChannelPay && payBreakdown ? (payIsChannel ? payBreakdown.channelRecordable : Math.min(Math.max(0, folioBalance(folioId)), payBreakdown.deskCollectible)) : Math.max(0, folioBalance(folioId)), currency)} (chính xác, không làm tròn nghìn). Thu quá phần này thì bị chặn.</span>}
                 {drawer === "refund" && (<span className="mt-1 block text-xs text-muted">{selectedRefundOriginal ? `${folioName(folioId)} đã thu tại quầy ${fmtM(selectedFolioCounterPaid)}; khoản thu gốc đã chọn còn hoàn được ${fmtM(selectedRefundOriginal.remaining)}. Tiền kênh do kênh hoàn lại cho khách.` : `${folioName(folioId)} không có khoản thu tại quầy nào còn hoàn được — không hoàn tiền của Folio khác hoặc tiền kênh.`}</span>)}
                 {drawer === "adjust" && <span className="mt-1 block text-xs text-muted">Số tiền TRỪ đi — ghi dòng âm ở cột Debit.</span>}
                 {drawer === "adjust" && <span className="mt-1 block text-xs text-muted">Nhập tổng số khách được giảm đã gồm VAT/thuế — hệ thống tự tách phần chưa thuế và VAT bị giảm.</span>}
@@ -4307,7 +4494,7 @@ export default function ReservationDetailPage() {
               {drawer === "pay" && isChannelPay && (
                 <div>
                   <span className="font-medium text-ink">Tiền của ai *</span>
-                  <label className="mt-1 flex items-center gap-2"><input type="radio" checked={dPaySource === "channel"} onChange={() => { setDPaySource("channel"); if (payBreakdown) setDAmountBoth(Math.min(Math.max(0, folioBalance(folioId)), payBreakdown.channelCollectible)); }} /> Kênh trả tiền phòng (thẻ ảo / chuyển khoản từ kênh) — còn thiếu {payBreakdown ? fmtM(payBreakdown.channelCollectible) : ""}</label>
+                  <label className="mt-1 flex items-center gap-2"><input type="radio" checked={dPaySource === "channel"} onChange={() => { setDPaySource("channel"); if (payBreakdown) setDAmountBoth(payBreakdown.channelRecordable); }} /> Kênh trả tiền phòng (thẻ ảo / chuyển khoản từ kênh) — ghi nhận được {payBreakdown ? fmtM(payBreakdown.channelRecordable) : ""}{payBreakdown && payBreakdown.channelRecordable > payBreakdown.channelCollectible ? ` (còn nợ ${fmtM(payBreakdown.channelCollectible)}, thừa ${fmtM(payBreakdown.channelRecordable - payBreakdown.channelCollectible)} do điều chỉnh giảm)` : ""}</label>
                   <label className="mt-1 flex items-center gap-2"><input type="radio" checked={dPaySource === "counter"} onChange={() => { setDPaySource("counter"); if (payBreakdown) setDAmountBoth(Math.min(Math.max(0, folioBalance(folioId)), payBreakdown.deskCollectible)); }} /> Khách trả tại quầy — chỉ dịch vụ/phát sinh, còn thu {payBreakdown ? fmtM(payBreakdown.deskCollectible) : ""}</label>
                   {dPaySource === "counter" && <p className="mt-1 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Không thu tiền phòng tại quầy — {getChannelName(detail.channelCode)} đã thu hộ. Thu quá phần phát sinh sẽ bị chặn để tránh trùng tiền.</p>}
                 </div>
@@ -4392,13 +4579,14 @@ export default function ReservationDetailPage() {
                     </select>
                   </label>
                   <div className="grid grid-cols-2 gap-3">
-                    <label className="block"><span className="font-medium text-ink">Ngày đăng phí từ *</span><div className="mt-1"><DatePicker value={dServiceStart} onChange={setDServiceStart} min={[businessDate ?? (todayStr || localToday()), detail.checkIn].sort()[1]} max={detail.checkOut} fullWidth /></div></label>
+                    <label className="block"><span className="font-medium text-ink">Ngày đăng phí từ *</span><div className="mt-1"><DatePicker value={dServiceStart} onChange={setDServiceStart} min={detail.status === "checked_out" ? detail.checkIn : [businessDate ?? (todayStr || localToday()), detail.checkIn].sort()[1]} max={detail.checkOut} fullWidth /></div></label>
                     <label className="block"><span className="font-medium text-ink">Đến ngày trả *</span><div className="mt-1"><DatePicker value={dServiceEnd} onChange={setDServiceEnd} min={dServiceStart || detail.checkIn} max={detail.checkOut} fullWidth /></div></label>
                   </div>
                   <p className="text-xs text-muted">Mỗi đêm trong khoảng này đăng 1 dòng Folio riêng theo ngày{servicePostingDates.length > 0 ? `: ${servicePostingDates.map((d) => fmtDate(d)).join(", ")}` : ""}.</p>
                   <label className="block"><span className="font-medium text-ink">Số lượng mỗi ngày *</span><input onKeyDown={drawerMinus.keyDown} onPaste={drawerMinus.paste} onBeforeInput={drawerMinus.beforeInput} onDrop={drawerMinus.drop} onInput={drawerMinus.input} type="text" inputMode="numeric" value={dServiceQtyText} aria-invalid={isNegativeMoneyText(dServiceQtyText)} onChange={(e) => { const t = unsignedIntegerText(e.target.value); setDServiceQtyText(t); setDServiceQty(Math.min(20, parseUnsignedMoney(t))); }} className={`mt-1 w-full rounded-lg border px-3 py-2 text-sm outline-none ${isNegativeMoneyText(dServiceQtyText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />{isNegativeMoneyText(dServiceQtyText) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</label>
                   {isTrueChannelBooking(detail) && <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Đơn kênh: phí sản phẩm/dịch vụ thu tại quầy, chỉ ghi trong PMS, không đồng bộ OTA và không đổi tiền kênh.</p>}
-                  {dService === "manual_service|Bồi thường / hỏng đồ" && (<div className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning"><p>Bắt buộc ghi rõ đồ bị hỏng/mất ở ô Ghi chú bên dưới. In Folio để khách ký xác nhận cùng lễ tân.</p><label className="mt-2 flex items-center gap-2 font-medium text-ink"><input type="checkbox" checked={dDamageConfirmed} onChange={(e) => setDDamageConfirmed(e.target.checked)} /> Khách đã xác nhận khoản bồi thường này *</label></div>)}
+                  {detail.status === "checked_out" && (<div className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Khách đã trả phòng — chỉ admin ghi phát sinh, bắt buộc ghi lý do/căn cứ ở ô Ghi chú, ngày đăng phí nằm trong kỳ ở. Ghi xong đơn còn nợ tại quầy: thu thêm hoặc chuyển nợ khách sang Sổ phải thu.</div>)}
+                  {dService === "manual_service|Bồi thường / hỏng đồ" && (<div className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning"><p>Bắt buộc ghi rõ đồ bị hỏng/mất ở ô Ghi chú bên dưới.{detail.status === "checked_out" ? " Khách đã đi: ghi căn cứ kiểm phòng/ảnh chụp thay cho chữ ký khách." : " In Folio để khách ký xác nhận cùng lễ tân."}</p>{detail.status !== "checked_out" && (<label className="mt-2 flex items-center gap-2 font-medium text-ink"><input type="checkbox" checked={dDamageConfirmed} onChange={(e) => setDDamageConfirmed(e.target.checked)} /> Khách đã xác nhận khoản bồi thường này *</label>)}</div>)}
                   <div className="rounded-lg bg-[var(--nui-bg)] px-3 py-3 text-sm">
                     <div className="flex justify-between"><span>{serviceNights > 0 ? `${serviceNights} đêm × ${dServiceQty || 0} × ${fmtM(dAmount)}` : "Chưa đủ ngày/giá"}</span><span>{fmtM(serviceSubtotal)}</span></div>
                     <div className="mt-1 flex justify-between text-muted"><span>VAT dịch vụ</span><span>{fmtM(dServiceVat)}</span></div>

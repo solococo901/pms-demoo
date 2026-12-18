@@ -1,4 +1,5 @@
 "use client";
+// MVP1A-20261218 — them the Tu dong hoa may chu (ChannexHealth).
 
 // RATES11 + CHANSYNC19 — app/[hotelId]/channels/page.tsx (Kenh ban)
 // CHANSYNC19: "Dong bo gan nhat" hien rieng tung kenh (last_sync_by_channel).
@@ -12,6 +13,7 @@ import { CHANNELS } from "@/lib/mock-data";
 import ChannexSetup from "@/components/ChannexSetup";
 import ChannexSync from "@/components/ChannexSync";
 import ChannexBookings from "@/components/ChannexBookings";
+import ChannexHealth from "@/components/ChannexHealth";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { addDaysStr, isoDay } from "@/lib/channex-compute";
@@ -214,6 +216,7 @@ export default function ChannelsPage() {
       <ChannexSetup />
       <ChannexSync />
       <ChannexBookings />
+      <ChannexHealth />
 
       {/* one card per channel — real state from the DB */}
       {loading ? (
