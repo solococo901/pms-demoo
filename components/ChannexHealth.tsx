@@ -1,3 +1,4 @@
+// WEBHOOK1-20261221 — trang thai webhook Vercel.
 // CHANCERT3-20261221 — hien 10 luot gui gan nhat kem ma task lam bang chung.
 "use client";
 // CHANCERT2-20261221 — luot gui gom theo dot (cung 2 giay = 1 dot), moi nhat truoc.
@@ -207,7 +208,7 @@ export default function ChannexHealth() {
   if (nightOverdue)
     todos.push({ tone: "red", text: `Kiểm đêm quá hạn: ngày làm việc đang ${fmtDate(health?.businessDate ?? null)}, hôm nay ${fmtDate(today)} — vào Kiểm đêm chạy chốt ngày.` });
   if (autoMissing)
-    todos.push({ tone: "yellow", text: "Kéo đơn tay được, tự động chưa bật: máy chủ còn thiếu khóa webhook/cron (chờ VPS + HTTPS). Đóng tab PMS thì đơn chưa tự về, kiểm đêm chưa tự chạy 2 giờ sáng." });
+    todos.push({ tone: "yellow", text: "Kéo đơn tay được, tự động chưa bật: máy chủ còn thiếu khóa webhook/cron trên Vercel/VPS. Đóng tab PMS thì đơn chưa tự về, kiểm đêm chưa tự chạy 2 giờ sáng." });
   if (configUnknown)
     todos.push({ tone: "yellow", text: "Chưa đọc được cấu hình máy chủ (/api/health) nên chưa khẳng định tự động hoá đã sẵn sàng." });
   if (health?.needsSql)

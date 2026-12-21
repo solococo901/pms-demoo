@@ -1,3 +1,4 @@
+// WEBHOOK1-20261221 — Vercel Cron goi GET + Authorization Bearer CRON_SECRET.
 // MVP1A-20261218 — app/api/cron/night-audit/route.ts
 // Cron may chu goi moi 15 phut (header x-cron-secret): toa nao da qua
 // 2 gio sang gio dia phuong va chua chot ngay thi chot, khong can ai mo
@@ -15,7 +16,7 @@ import { runNightAudit } from "@/lib/night-audit-server";
 
 export const dynamic = "force-dynamic";
 
-export async function POST(req: Request) {
+async function handle(req: Request) {
   if (!verifyCronSecret(req))
     return NextResponse.json({ ok: false, error: "cron secret không đúng hoặc chưa cấu hình CRON_SECRET" }, { status: 401 });
   const { svc, missing } = getServiceClient();
@@ -61,3 +62,6 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }
 }
+
+export const GET = handle;
+export const POST = handle;

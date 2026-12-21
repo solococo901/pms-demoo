@@ -1,3 +1,4 @@
+// WEBHOOK1-20261221 — payload long nhau + thieu revision thi keo feed dung property.
 // MVP1A-20261218 — app/api/channex/webhook/route.ts
 // Channex bao co don moi/sua/huy: kiem tra chu ky/bi mat, ghi hop thu ben
 // truoc, xu ly ngay neu duoc, tra 200 nhanh. Xu ly loi van tra 200 vi don
@@ -8,6 +9,7 @@ import { NextResponse } from "next/server";
 import {
   getServiceClient,
   loadConnectedHotels,
+  pollFeed,
   processInboxRow,
   upsertInbox,
   verifyChannexWebhook,
@@ -32,9 +34,11 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: "invalid json" }, { status: 400 });
   }
   const event = String(body?.event ?? "");
-  const propertyId = (body?.payload?.property_id ?? body?.property_id ?? null) as string | null;
-  const revisionId = (body?.payload?.revision_id ?? body?.payload?.booking_revision_id ?? null) as string | null;
-  const bookingId = (body?.payload?.booking_id ?? null) as string | null;
+  const payload = body?.payload ?? body?.data ?? {};
+  const attrs = payload?.attributes ?? {};
+  const propertyId = (payload?.property_id ?? attrs?.property_id ?? body?.property_id ?? null) as string | null;
+  const revisionId = (payload?.revision_id ?? payload?.booking_revision_id ?? payload?.revision?.id ?? (String(payload?.type ?? "").includes("revision") ? payload?.id : null) ?? null) as string | null;
+  const bookingId = (payload?.booking_id ?? attrs?.booking_id ?? null) as string | null;
 
   const { svc, missing } = getServiceClient();
   if (!svc)
@@ -46,6 +50,11 @@ export async function POST(req: Request) {
   try {
     const hotels = await loadConnectedHotels(svc);
     const conn = hotels.find((h) => h.propertyId === propertyId);
+    if (BOOKING_EVENTS.has(event) && !revisionId) {
+      await upsertInbox(svc, { bookingId, propertyId, hotelId: conn?.hotelId ?? null, accountId: conn?.accountId ?? null, event, payload: { webhook: body, via: "webhook-no-revision" }, status: "ignored" });
+      const poll = conn ? await pollFeed(svc, { force: true, hotelId: conn.hotelId }) : null;
+      return NextResponse.json({ ok: true, stored: true, outcome: poll ? "feed-polled" : "unknown-property" });
+    }
     if (BOOKING_EVENTS.has(event) && revisionId) {
       await upsertInbox(svc, {
         revisionId, bookingId, propertyId,
