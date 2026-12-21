@@ -1,3 +1,4 @@
+// CHANCERT1-20261221 — cho yen 8 giay gom nhieu lan luu thanh 1 lenh; luu ma task tung luot.
 // VERCELFIX3-20261221 — cap lib Channex dong bo pham vi goi/loai phong cho bulk/RatesCalendar.
 // CHANPART2-20261219 — delta dung pham vi, gom 1 luot/7 giay/toa, 429 cho retry_after.
 // MVP1A-20261218 — trinh duyet nhan viec (claim sending) truoc khi gui de khong gui trung voi cron may chu.
@@ -46,6 +47,7 @@ async function enqueueValues(
     })),
   ];
   if (rows.length === 0) return;
+  lastEnqueueAt.set(hotelId, Date.now());
   // Ban choi moi thay the ban choi cu chua gui (cung khoa)
   await supabase
     .from("channex_outbox")
@@ -149,10 +151,25 @@ export type DrainResult = { sent: number; pending: number; failed: number; chann
 // ngay tung lan thi cham 429; gom cac thay doi trong 7 giay thanh 1 luot
 // (ton + han che = 2 lan goi) nen toi da ~8 luot/phut, duoi gioi han.
 const lastDrainAt = new Map<string, number>();
+const lastEnqueueAt = new Map<string, number>();
+// CHANCERT1: nhieu lan luu sat nhau (doi kenh, doi loai han che o bulk)
+// gom thanh 1 lenh restrictions duy nhat: chi gui khi hang doi da yen
+// 8 giay. Don/gia van toi Channex trong ~10 giay, duoi gioi han toc do.
+const COALESCE_QUIET_MS = 8000;
 const drainTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const DRAIN_MIN_INTERVAL_MS = 7000;
 
 export async function drainChannexOutbox(hotelId: string, propertyId: string): Promise<DrainResult> {
+  const quietFor = Date.now() - (lastEnqueueAt.get(hotelId) ?? 0);
+  if (quietFor < COALESCE_QUIET_MS) {
+    if (!drainTimers.has(hotelId)) {
+      drainTimers.set(hotelId, setTimeout(() => {
+        drainTimers.delete(hotelId);
+        window.dispatchEvent(new Event("channex-outbox"));
+      }, COALESCE_QUIET_MS - quietFor));
+    }
+    return { sent: 0, pending: await countPendingOutbox(hotelId).catch(() => 0), failed: 0, channels: [] };
+  }
   const since = Date.now() - (lastDrainAt.get(hotelId) ?? 0);
   if (since < DRAIN_MIN_INTERVAL_MS) {
     if (!drainTimers.has(hotelId)) {
@@ -235,6 +252,21 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
   const errMsg = (data?.error as string | undefined) ?? `Channex sync HTTP ${res.status}`;
   const kindErr = (r: (typeof rows)[number]) =>
     r.kind === "availability" ? avErr ?? errMsg : reErr ?? errMsg;
+  // CHANCERT1: luu ma task tung luot gui de dien form chung nhan + bang chung gioi han toc do.
+  try {
+    const runRows = (["availability", "restrictions"] as const)
+      .filter((k) => rows.some((r) => r.kind === k))
+      .map((k) => ({
+        hotel_id: hotelId, account_id: ACCOUNT_ID, kind: k,
+        task_ids: (k === "availability" ? data?.availabilityTaskIds : data?.restrictionsTaskIds) ?? [],
+        values_count: (k === "availability" ? data?.availabilityValues : data?.restrictionsValues) ?? rows.filter((r) => r.kind === k).length,
+        api_calls: (k === "availability" ? data?.availabilityCalls : data?.restrictionsCalls) ?? 0,
+        status: (k === "availability" ? avFailed : reFailed) ? (data?.retryAfterSec ? "rate_limited" : "failed") : "sent",
+        error: (k === "availability" ? avErr : reErr) ?? null,
+        retry_after_sec: data?.retryAfterSec ?? null,
+      }));
+    if (runRows.length) await supabase.from("channex_sync_runs").insert(runRows);
+  } catch { /* chua chay SQL 63: khong chan dong bo */ }
   const sentRows = rows.filter((r) => (r.kind === "availability" ? !avFailed : !reFailed));
   const failedRows = rows.filter((r) => (r.kind === "availability" ? avFailed : reFailed));
 

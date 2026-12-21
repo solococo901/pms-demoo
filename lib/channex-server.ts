@@ -1,3 +1,4 @@
+// CHANCERT1-20261221 — may chu nen khoang ngay + luu ma task tung luot gui.
 // CURR3-20261218 — keo don giu xu USD; lech tien te kenh/khach san thi giu don chua ack.
 // MVP1A-20261218 — lib/channex-server.ts
 // Bo xu ly Channex phia may chu dung chung cho webhook, keo bu dinh ky va
@@ -8,7 +9,7 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { fetchAllPages } from "@/lib/paged-query";
-import { computeChannexValues } from "@/lib/channex-compute";
+import { computeChannexValues, compressChannexValues } from "@/lib/channex-compute";
 import { buildRoomTaxSnapshot, defaultRoomTaxSnapshot, loadTaxTables } from "@/lib/booking-rules";
 import { DEFAULT_TAXES, type SourceTaxAssignment, type TaxFee } from "@/lib/mock-data";
 import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
@@ -916,7 +917,7 @@ export async function drainOutboxServer(svc: SupabaseClient) {
       for (const kind of ["availability", "restrictions"] as const) {
         const kindRows = rows.filter((r: any) => r.kind === kind);
         if (kindRows.length === 0) continue;
-        const values = kindRows.map((r: any) => ({ property_id: conn.propertyId, ...(r.payload as object) }));
+        const values = compressChannexValues(kindRows.map((r: any) => ({ property_id: conn.propertyId, ...(r.payload as object) })));
         let reply: ChannexReply | null = null;
         let networkError: string | null = null;
         try {
@@ -932,6 +933,17 @@ export async function drainOutboxServer(svc: SupabaseClient) {
           for (let i = 0; i < ids.length; i += 300)
             await svc.from("channex_outbox").update(patch).in("id", ids.slice(i, i + 300));
         };
+        // CHANCERT1: ghi ma task/bang chung 429 tung luot (loi thi bo qua).
+        try {
+          await svc.from("channex_sync_runs").insert({
+            hotel_id: conn.hotelId, account_id: "11111111-1111-1111-1111-111111111111", kind,
+            task_ids: (reply?.json?.data ?? []).map((t: any) => String(t?.id ?? "")).filter(Boolean),
+            values_count: kindRows.length, api_calls: 1,
+            status: reply && reply.status >= 200 && reply.status < 300 ? "sent" : reply?.status === 429 ? "rate_limited" : "failed",
+            error: reply && reply.status >= 200 && reply.status < 300 ? null : networkError ?? `HTTP ${reply?.status ?? 0}`,
+            retry_after_sec: reply?.retryAfterSec ?? null,
+          });
+        } catch { /* chua chay SQL 63 */ }
         if (reply && reply.status >= 200 && reply.status < 300) {
           warnings += (reply.json?.meta?.warnings ?? []).length;
           await updateByIds({ status: "sent", sent_at: new Date().toISOString(), last_error: null, locked_at: null, next_attempt_at: null });

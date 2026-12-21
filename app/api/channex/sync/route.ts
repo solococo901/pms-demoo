@@ -1,3 +1,4 @@
+// CHANCERT1-20261221 — nen khoang ngay, tra ma task + so lenh goi tung loai.
 // CHANPART1-20261219 — 429 tra retryAfterSec, loc ngay qua khu.
 // ============================================================
 // API ROUTE — app/api/channex/sync/route.ts
@@ -19,6 +20,7 @@
 // ============================================================
 
 import { NextResponse } from "next/server";
+import { compressChannexValues } from "@/lib/channex-compute";
 
 type SyncBody = {
   propertyId: string;
@@ -38,8 +40,11 @@ type SyncBody = {
 
 const CHUNK = 2000;
 
-async function postValues(base: string, key: string, path: string, values: Record<string, unknown>[]) {
+async function postValues(base: string, key: string, path: string, rawValues: Record<string, unknown>[]) {
+  const values = compressChannexValues(rawValues);
   const warnings: unknown[] = [];
+  const taskIds: string[] = [];
+  let calls = 0;
   let sent = 0;
   for (let i = 0; i < values.length; i += CHUNK) {
     const slice = values.slice(i, i + CHUNK);
@@ -49,6 +54,7 @@ async function postValues(base: string, key: string, path: string, values: Recor
       body: JSON.stringify({ values: slice }),
       cache: "no-store",
     });
+    calls += 1;
     const body = await res.json().catch(() => null);
     if (!res.ok) {
       const detail = body?.errors?.details ?? body?.errors?.title ?? `HTTP ${res.status}`;
@@ -59,9 +65,10 @@ async function postValues(base: string, key: string, path: string, values: Recor
       throw err;
     }
     sent += slice.length;
+    for (const t of body?.data ?? []) if (t?.id) taskIds.push(String(t.id));
     for (const w of body?.meta?.warnings ?? []) warnings.push(w);
   }
-  return { sent, warnings };
+  return { sent, warnings, taskIds, calls, compressed: values.length };
 }
 
 export async function POST(req: Request) {
@@ -78,7 +85,7 @@ export async function POST(req: Request) {
     const avValues = input.availability.filter((v) => v.date >= todayVN).map((v) => ({ property_id: input.propertyId, ...v }));
     const reValues = input.restrictions.filter((v) => v.date >= todayVN).map((v) => ({ property_id: input.propertyId, ...v }));
     // 2 lan goi doc lap: 1 loai loi khong chan loai kia.
-    let av: { sent: number; warnings: unknown[] } = { sent: 0, warnings: [] };
+    let av = { sent: 0, warnings: [] as unknown[], taskIds: [] as string[], calls: 0, compressed: 0 };
     let avErr: string | null = null;
     let retryAfterSec: number | undefined;
     try {
@@ -87,7 +94,7 @@ export async function POST(req: Request) {
       avErr = e instanceof Error ? e.message : String(e);
       retryAfterSec = (e as { retryAfterSec?: number })?.retryAfterSec;
     }
-    let re: { sent: number; warnings: unknown[] } = { sent: 0, warnings: [] };
+    let re = { sent: 0, warnings: [] as unknown[], taskIds: [] as string[], calls: 0, compressed: 0 };
     let reErr: string | null = null;
     try {
       re = await postValues(base, key, "/api/v1/restrictions", reValues);
@@ -101,6 +108,12 @@ export async function POST(req: Request) {
       env,
       availabilitySent: av.sent,
       restrictionsSent: re.sent,
+      availabilityTaskIds: av.taskIds,
+      restrictionsTaskIds: re.taskIds,
+      availabilityCalls: av.calls,
+      restrictionsCalls: re.calls,
+      availabilityValues: avValues.length,
+      restrictionsValues: reValues.length,
       availabilityError: avErr,
       restrictionsError: reErr,
       warnings: [...av.warnings, ...re.warnings].slice(0, 10),

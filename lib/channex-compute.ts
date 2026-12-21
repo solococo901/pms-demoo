@@ -1,3 +1,4 @@
+// CHANCERT1-20261221 — nen ngay lien tiep gia tri giong nhau thanh date_from/date_to, gom 1 lenh.
 // VERCELFIX3-20261221 — cap lib Channex dong bo pham vi goi/loai phong cho bulk/RatesCalendar.
 // CHANPART2b-20261219 — gop 2 pham vi (goi + loai phong) thi lay ca hai, khong roi dong ban.
 // MVP1A-20261218 — compute dung duoc ca phia may chu (truyen client service_role).
@@ -63,6 +64,37 @@ type RestrictionRow = {
 };
 
 export type ChannexScope = { ratePlanIds?: string[]; roomTypeIds?: string[] };
+
+// CHANCERT1: Channex nhan date_from/date_to. Nen cac ngay lien tiep co
+// cung gia tri (cung goi/loai phong) thanh 1 muc khoang ngay — full sync
+// 500 ngay x 8 goi tu 4000 muc xuong vai chuc muc, di trong 1 lenh duy nhat
+// dung yeu cau bai 1/3-8 chung nhan. Gia tri khac nhau giu nguyen tung ngay.
+export function compressChannexValues<T extends Record<string, unknown>>(values: T[]): Record<string, unknown>[] {
+  const groups = new Map<string, T[]>();
+  for (const v of values) {
+    const key = String(v.rate_plan_id ?? v.room_type_id ?? "");
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(v);
+  }
+  const out: Record<string, unknown>[] = [];
+  for (const list of groups.values()) {
+    const sorted = [...list].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    let start = sorted[0];
+    let prev = sorted[0];
+    const sig = (v: T) => JSON.stringify(Object.fromEntries(Object.entries(v).filter(([k]) => k !== "date")));
+    const flush = () => {
+      const { date: _d, ...rest } = start as Record<string, unknown>;
+      if (start.date === prev.date) out.push({ ...rest, date: start.date });
+      else out.push({ ...rest, date_from: start.date, date_to: prev.date });
+    };
+    for (const v of sorted.slice(1)) {
+      if (sig(v) === sig(start) && addDaysStr(String(prev.date), 1) === v.date) { prev = v; continue; }
+      flush(); start = v; prev = v;
+    }
+    if (sorted.length) flush();
+  }
+  return out;
+}
 
 export async function computeChannexValues(
   dates: string[],
