@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1229-20261222 — mot Select Source duy nhat; Le tan kem nguon phu trong cung o chon.
+// AUDIT1228-20261222 — Availability layout Cloudbeds: bang loai phong/gia/ton/khach/so luong + sua gia inline.
 // AUDIT1227-20261222 — doi kenh/ngay/loai dat ve chua tim + nut SEARCH o khung trong; hang nguon thang hang.
 // AUDIT1225-20261221 — Details tren 14 dem: thang thu gon het, bam moi mo tung dem.
 // AUDIT1224-20261221 — don dai: sua gia cuon trong the + nut dinh, Details gop thang, tom tat het tran.
@@ -15,7 +17,7 @@
 // Buoc 1 them tung phong vao gio (moi phong = 1 don rieng); buoc 2-4 xac nhan, khach, dich vu them; buoc 5 Payment chua lam.
 // Doi sang token toi gian 2026-11-21; moi buoc kiem tra qua lib/booking-rules.ts truoc khi luu.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, moneyInputText, parseMoneyInput, parseUnsignedMoney, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
@@ -192,6 +194,11 @@ export default function NewReservationWizard({
   const [searched, setSearched] = useState(false);
   // So khach rieng tung dong loai phong o buoc 1 (mac dinh = so khach o form tim).
   const [rowGuests, setRowGuests] = useState<Record<string, { adults: number; children: number }>>({});
+  const [rowQty, setRowQty] = useState<Record<string, number>>({}); // AUDIT1228: so luong phong moi dong (Cloudbeds QUANTITY)
+  const [typeFilter, setTypeFilter] = useState("all"); // AUDIT1228
+  const [policyFilter, setPolicyFilter] = useState("all"); // AUDIT1228: loc theo goi gia
+  const [priceMode, setPriceMode] = useState<"starting" | "avg">("starting"); // AUDIT1228
+  const [displayMode, setDisplayMode] = useState("base"); // AUDIT1228
   const [cart, setCart] = useState<CartItem[]>([]);
   // Trang thai mac dinh cho don moi: doc tu profile.defaultDirectStatus cua KS.
   const [defaultStatus, setDefaultStatus] = useState<"confirmed" | "pending">("confirmed");
@@ -360,6 +367,12 @@ export default function NewReservationWizard({
     ? `${getChannelName(source)} (OTA)`
     : (primarySources.find((x) => x.code === effectiveSourceCode)?.name ?? sourceOptions.find((x) => x.code === effectiveSourceCode)?.name ?? getChannelName(source));
   const bookSourceId = primarySources.find((x) => x.code === effectiveSourceCode)?.id ?? null;
+  // AUDIT1229: mot o Select Source duy nhat nhu Cloudbeds. OTA/Website la
+  // mot lua chon; Le tan tach thanh nguon phu ngay trong cung o chon
+  // (gia van theo goi Front Desk, nguon phu chi ghi nhan + chup thue).
+  const frontDeskSubSources = sourceOptions.filter((o) => o.code !== "website");
+  const frontDeskSubCode = frontDeskSubSources.some((o) => o.code === bookSourceCode) ? bookSourceCode : "front-desk";
+  const selectSourceValue = source === "frontdesk" ? `frontdesk:${frontDeskSubCode}` : source;
   // Anh chup thue tien phong cho don moi: theo nguon da chon; bang thue
   // chua tai duoc (chua chay SQL) thi dung ban chup mac dinh VAT8.
   const bookingSnapshot = () =>
@@ -481,6 +494,7 @@ export default function NewReservationWizard({
     setSearched(false);
     setCart([]);
     setRowGuests({});
+    setRowQty({});
     setRateEdits({});
     setEditingTypeId(null);
     setEditDraft({});
@@ -499,11 +513,12 @@ export default function NewReservationWizard({
     if (!Number.isFinite(g.children) || g.children < 0) return setError("Số trẻ em không âm.");
     if (g.adults + g.children > offer.type.maxOccupancy) return;
     const already = cart.filter((i) => i.roomTypeId === offer.type.id).length;
-    if (already >= offer.left) return; // da them het so phong con trong cua loai nay
+    const qty = Math.min(Math.max(rowQty[offer.type.id] ?? 1, 1), offer.left - already);
+    if (qty < 1) return; // da them het so phong con trong cua loai nay
     setCart((prev) => [
       ...prev,
-      {
-        key: `ci-${Date.now()}-${prev.length}`,
+      ...Array.from({ length: qty }, (_, i) => ({
+        key: `ci-${Date.now()}-${prev.length + i}`,
         roomTypeId: offer.type.id,
         planId: plan.id,
         adults: g.adults,
@@ -511,7 +526,7 @@ export default function NewReservationWizard({
         roomNumber: "",
         status: defaultStatus,
         ...(rateEdits[offer.type.id] ? { nightlyRates: rateEdits[offer.type.id] } : {}),
-      },
+      })),
     ]);
     setError("");
   }
@@ -974,193 +989,146 @@ export default function NewReservationWizard({
         </div>
       </div>
 
-      {/* hang tim kiem — buoc 1 (kieu Cloudbeds) */}
+      {/* hang tim kiem — buoc 1, layout Cloudbeds (AUDIT1228) */}
       {step === 1 && (
-        <div className="cb-card mt-4 space-y-3 p-4">
-          <div className="flex flex-wrap items-start gap-3">
-          <label className="text-sm text-ink">
-            Kênh bán *
-            <select
-              value={source}
-              onChange={(e) => {
-                const v = e.target.value;
-                setSource(v);
-                // Doi kenh truc tiep thi nguon theo: website -> Website,
-                // frontdesk -> Le tan (kenh OTA giu nguyen nguon dang chon).
-                setBookSourceCode(CHANNEL_SOURCE_CODE[v] ?? "front-desk"); // CASE38FIX-20261215
-                setSearched(false);
-                clearCartForNewSearch();
-              }}
-              className={`${inputCls} mt-1 block w-44`}
-            >
-              {CHANNELS.map((c) => (
-                <option key={c.code} value={c.code}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="text-sm text-ink">
-            Nguồn đặt phòng
-            <select
-              value={effectiveSourceCode}
-              disabled={lockedSourceCode !== null}
-              onChange={(e) => setBookSourceCode(e.target.value)}
-              className={`${inputCls} mt-1 block w-44 disabled:opacity-70`}
-              title={lockedSourceCode !== null ? "Nguồn tự theo kênh đã chọn" : undefined}
-            >
-              {lockedSourceCode !== null
-                ? <option value={effectiveSourceCode}>{effectiveSourceName}</option>
-                : sourceOptions.map((o) => (
-                    <option key={o.code} value={o.code}>
-                      {o.name}
-                    </option>
-                  ))}
-            </select>
-          </label>
-          <div className="text-sm text-ink">
-            Loại đặt
-            <span className="mt-1 flex h-[38px] items-stretch rounded-lg bg-[var(--nui-bg)] p-1">
-              <button
-                type="button"
-                onClick={() => { if (isLongStayTab) { setIsLongStayTab(false); clearCartForNewSearch(); } }}
-                className={`rounded-md px-3 text-sm font-medium ${!isLongStayTab ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
-              >
-                Đặt thường
-              </button>
-              <button
-                type="button"
-                onClick={() => { if (!isLongStayTab) { setIsLongStayTab(true); clearCartForNewSearch(); } }}
-                className={`rounded-md px-3 text-sm font-medium ${isLongStayTab ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
-              >
-                Dài hạn
-              </button>
-            </span>
-          </div>
-          </div>
-          {isLongStayTab && (
-            <p className="text-xs text-muted">Đơn dài hạn: phòng phải trống 1 ngày trước ngày nhận phòng (để chuẩn bị phòng).</p>
-          )}
-          {!isLongStayTab && nights > LONG_STAY_NIGHTS && (
-            <p className="text-xs font-medium text-warning">
-              Đơn trên {LONG_STAY_NIGHTS} đêm — có phải đơn dài hạn không?{" "}
-              <button type="button" onClick={() => { setIsLongStayTab(true); clearCartForNewSearch(); }} className="font-semibold underline hover:brightness-90">
-                Chuyển sang Dài hạn
-              </button>{" "}
-              để giữ 1 ngày trống trước khi nhận phòng.
-            </p>
-          )}
-          <div className="flex flex-wrap items-end gap-3">
-          <label className="text-sm text-ink">
-            Check-In
-            <span className="mt-1 block">
-              <DatePicker
-                value={checkIn}
-                onChange={(v) => {
-                  setCheckIn(v);
-                  // Chon ngay den >= ngay di thi ngay di tu nhay sang hom sau (khong khoa chet o ngay den).
-                  if (v && checkOut && v >= checkOut) setCheckOut(addDays(v, 1));
-                  clearCartForNewSearch();
+        <div className="cb-card mt-4 p-4">
+          <div className="grid items-end gap-4 md:grid-cols-2 xl:grid-cols-[1.25fr_1fr_1fr_1.25fr_1fr_auto]">
+            <label className="text-sm font-medium text-ink">
+              Select Source *
+              <select
+                value={selectSourceValue}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v.startsWith("frontdesk:")) {
+                    // Doi nguon phu Le tan: gia/goi khong doi, giu nguyen gio + ket qua tim.
+                    setSource("frontdesk");
+                    setBookSourceCode(v.slice("frontdesk:".length));
+                    if (source !== "frontdesk") clearCartForNewSearch();
+                  } else {
+                    setSource(v);
+                    setBookSourceCode(CHANNEL_SOURCE_CODE[v] ?? "front-desk");
+                    if (source !== v) clearCartForNewSearch();
+                  }
                 }}
-                min={todayStr || undefined}
-              />
-            </span>
-          </label>
-          <label className="text-sm text-ink">
-            Check-Out
-            <span className="mt-1 block">
-              <DatePicker
-                value={checkOut}
-                onChange={(v) => {
-                  setCheckOut(v);
-                  clearCartForNewSearch();
-                }}
-                min={checkIn ? addDays(checkIn, 1) : todayStr ? addDays(todayStr, 1) : undefined}
-                rangeStart={checkIn || undefined}
-              />
-            </span>
-          </label>
-          <label className="text-sm text-ink">
-            Người lớn
-            <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
-              type="number" min={1} value={adults}
-              onChange={(e) => {
-                setAdults(Number(e.target.value));
-                setRowGuests({});
-              }}
-              className={`${inputCls} mt-1 block w-20`}
-            />
-          </label>
-          <label className="text-sm text-ink">
-            Trẻ em
-            <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
-              type="number" min={0} value={children}
-              onChange={(e) => {
-                setChildren(Number(e.target.value));
-                setRowGuests({});
-              }}
-              className={`${inputCls} mt-1 block w-20`}
-            />
-          </label>
-          <button onClick={runSearch} disabled={minus.minusAttempt} className="inline-flex items-center gap-2 rounded-lg bg-success px-6 py-2.5 text-sm font-bold text-white hover:brightness-95 disabled:opacity-50">
-            <IconSearch className="h-4 w-4" /> SEARCH
-          </button>
-          {minus.minusAttempt && <span className="pb-2 text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
-          <span className="max-w-xl pb-2 text-xs text-muted">
-            Kênh quyết định giá, nguồn đặt phòng và bên thu tiền: OTA do kênh thu hộ tiền phòng (quầy chỉ thu dịch vụ phát sinh), Lễ tân / Website do khách sạn tự thu.
-          </span>
+                className="mt-1 block h-[42px] w-full rounded-md border border-primary bg-primary px-3 text-sm font-semibold uppercase text-white shadow-sm transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40"
+              >
+                {CHANNELS.flatMap((c) =>
+                  c.code === "frontdesk"
+                    ? frontDeskSubSources.map((o) => (
+                        <option key={`frontdesk:${o.code}`} value={`frontdesk:${o.code}`}>Front Desk — {o.name}</option>
+                      ))
+                    : [<option key={c.code} value={c.code}>{c.name}</option>]
+                )}
+              </select>
+            </label>
+            <label className="text-sm font-medium text-ink">
+              Check-In
+              <span className="mt-1 block">
+                <DatePicker value={checkIn} onChange={(v) => { setCheckIn(v); if (v && checkOut && v >= checkOut) setCheckOut(addDays(v, 1)); clearCartForNewSearch(); }} min={todayStr || undefined} />
+              </span>
+            </label>
+            <label className="text-sm font-medium text-ink">
+              Check-Out
+              <span className="mt-1 block">
+                <DatePicker value={checkOut} onChange={(v) => { setCheckOut(v); clearCartForNewSearch(); }} min={checkIn ? addDays(checkIn, 1) : todayStr ? addDays(todayStr, 1) : undefined} rangeStart={checkIn || undefined} />
+              </span>
+            </label>
+            <label className="text-sm font-medium text-ink">
+              Allotment Block
+              <select disabled value="none" className="mt-1 block h-[42px] w-full rounded-md border border-line bg-[var(--nui-bg)] px-3 text-sm uppercase text-muted" title="Chưa dùng allotment block">
+                <option value="none">NONE SELECTED</option>
+              </select>
+            </label>
+            <label className="text-sm font-medium text-ink">
+              Promo code
+              <input disabled placeholder="Enter promo code" className="mt-1 block h-[42px] w-full border-0 border-b border-line bg-transparent px-1 text-sm text-muted outline-none" title="Chưa dùng mã khuyến mãi" />
+            </label>
+            <button onClick={runSearch} disabled={minus.minusAttempt} className="inline-flex h-[42px] items-center justify-center gap-2 rounded-full bg-success px-8 text-sm font-bold text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50">
+              <IconSearch className="h-4 w-4" /> SEARCH
+            </button>
+          </div>
+          {/* logic rieng cityhouse: nguon dat + dai han + so khach mac dinh */}
+          <div className="mt-3 flex flex-wrap items-end gap-3 border-t border-line pt-3">
+            <div className="text-xs font-medium text-muted">
+              Loại đặt
+              <span className="mt-1 flex h-[38px] items-stretch rounded-lg bg-[var(--nui-bg)] p-1">
+                <button type="button" onClick={() => { if (isLongStayTab) { setIsLongStayTab(false); clearCartForNewSearch(); } }} className={`rounded-md px-3 text-sm font-medium transition hover:brightness-95 active:scale-[0.96] ${!isLongStayTab ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}>Đặt thường</button>
+                <button type="button" onClick={() => { if (!isLongStayTab) { setIsLongStayTab(true); clearCartForNewSearch(); } }} className={`rounded-md px-3 text-sm font-medium transition hover:brightness-95 active:scale-[0.96] ${isLongStayTab ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}>Dài hạn</button>
+              </span>
+            </div>
+            <label className="text-xs font-medium text-muted">
+              Người lớn
+              <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="number" min={1} value={adults} onChange={(e) => { setAdults(Number(e.target.value)); setRowGuests({}); }} className={`${inputCls} mt-1 block w-20`} />
+            </label>
+            <label className="text-xs font-medium text-muted">
+              Trẻ em
+              <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="number" min={0} value={children} onChange={(e) => { setChildren(Number(e.target.value)); setRowGuests({}); }} className={`${inputCls} mt-1 block w-20`} />
+            </label>
+            {isLongStayTab && <p className="pb-2 text-xs text-muted">Đơn dài hạn: phòng phải trống 1 ngày trước ngày nhận phòng (để chuẩn bị phòng).</p>}
+            {!isLongStayTab && nights > LONG_STAY_NIGHTS && (
+              <p className="pb-2 text-xs font-medium text-warning">
+                Đơn trên {LONG_STAY_NIGHTS} đêm — có phải đơn dài hạn không?{" "}
+                <button type="button" onClick={() => { setIsLongStayTab(true); clearCartForNewSearch(); }} className="font-semibold underline transition hover:brightness-90">Chuyển sang Dài hạn</button>{" "}
+                để giữ 1 ngày trống trước khi nhận phòng.
+              </p>
+            )}
+            {minus.minusAttempt && <span className="pb-2 text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
+            <span className="max-w-xl pb-2 text-xs text-muted">OTA do kênh thu hộ tiền phòng (quầy chỉ thu dịch vụ phát sinh); Website / Front Desk do khách sạn tự thu.</span>
           </div>
         </div>
       )}
 
-      <div className="mt-4 grid min-w-0 gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
-        {/* cot trai: ACCOMMODATIONS — phong da chon */}
-        <div className="h-fit overflow-hidden rounded-xl border border-line bg-surface">
-          <div className="bg-primary px-4 py-3 text-sm font-bold text-white">ACCOMMODATIONS</div>
+      <div className="mt-4 grid min-w-0 overflow-hidden rounded-xl border border-line bg-surface lg:grid-cols-[280px_minmax(0,1fr)]">
+        {/* cot trai: ACCOMMODATIONS — phong da chon, layout Cloudbeds */}
+        <div className="border-b border-line lg:border-b-0 lg:border-r">
+          <div className="bg-primary px-4 py-3 text-sm font-bold tracking-wide text-white">ACCOMMODATIONS</div>
           {cart.length === 0 ? (
             <div className="p-5 text-center">
               <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[var(--nui-bg)]"><IconBed className="h-7 w-7 text-muted" /></div>
               <p className="mt-3 text-sm text-muted">Add accommodations to start your reservation</p>
             </div>
           ) : (
-            <div className="space-y-3 p-4 text-sm">
+            <div className="space-y-4 p-4 text-sm">
               {cart.map((item) => {
                 const t = roomTypes.find((x) => x.id === item.roomTypeId);
                 const bd = breakdownFor(item);
                 const plan = ratePlans.find((p) => p.id === item.planId);
+                const cap = Math.max(t?.maxOccupancy ?? 1, 1);
                 return (
-                  <div key={item.key} className="rounded-lg border border-line p-3">
+                  <div key={item.key} className="border-b border-line pb-4 last:border-b-0 last:pb-0">
                     <div className="flex items-start justify-between gap-2">
-                      <b className="text-ink">{t?.name ?? item.roomTypeId}</b>
-                      <button onClick={() => removeFromCart(item.key)} disabled={minus.minusAttempt} className="text-danger hover:underline disabled:opacity-50" title="Xoá phòng này khỏi đơn">✕</button>
+                      <div className="min-w-0 text-ink"><span className="font-medium">{t?.name ?? item.roomTypeId}</span> - <span className="whitespace-nowrap">{bd ? money(bd.roomTotal + bd.feesTotal) : "—"}</span></div>
+                      <button onClick={() => removeFromCart(item.key)} disabled={minus.minusAttempt} className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--nui-bg)] text-xs text-muted transition hover:bg-danger-soft hover:text-danger active:scale-[0.96] disabled:opacity-50" title="Xoá phòng này khỏi đơn">✕</button>
                     </div>
-                    <div className="mt-1 text-muted">
-                      {fmtDate(checkIn)} → {fmtDate(checkOut)} · {nights} đêm · {item.adults + item.children} khách
+                    <div className="mt-1 text-muted">{fmtDate(checkIn)} - {fmtDate(checkOut)}</div>
+                    <div className="mt-1 space-y-1 text-ink">
+                      <label className="flex items-center gap-2">
+                        <select value={item.adults} onChange={(e) => updateCartItem(item.key, { adults: Number(e.target.value) })} className="rounded border border-transparent bg-transparent px-1 py-0.5 font-medium transition hover:border-line focus:border-primary focus:outline-none">
+                          {item.adults < 1 && <option value={item.adults}>{item.adults}</option>}
+                          {Array.from({ length: cap }, (_, i) => i + 1).map((n) => (<option key={n} value={n}>{n}</option>))}
+                        </select>
+                        Adult,
+                      </label>
+                      <label className="flex items-center gap-2">
+                        <select value={item.children} onChange={(e) => updateCartItem(item.key, { children: Number(e.target.value) })} className="rounded border border-transparent bg-transparent px-1 py-0.5 font-medium transition hover:border-line focus:border-primary focus:outline-none">
+                          {item.children < 0 && <option value={item.children}>{item.children}</option>}
+                          {Array.from({ length: cap + 1 }, (_, i) => i).map((n) => (<option key={n} value={n}>{n}</option>))}
+                        </select>
+                        Children, {nights} nights
+                      </label>
                     </div>
-                    <div className="text-muted">Gói: {plan?.name ?? "—"}</div>
-                    <div className="text-muted">Phòng: {item.roomNumber ? `Phòng ${item.roomNumber}` : "Chưa gán — gán sau trên lịch"}</div>
-                    <div className="mt-1 flex items-baseline justify-between gap-2">
-                      <span className="min-w-0 text-muted">Tiền phòng + phụ thu</span>
-                      <b className="shrink-0 whitespace-nowrap text-ink">{bd ? money(bd.roomTotal + bd.feesTotal) : "—"}</b>
-                    </div>
+                    <select value={item.planId} onChange={(e) => updateCartItem(item.key, { planId: e.target.value })} className="mt-2 block h-9 w-full rounded bg-[var(--nui-bg)] px-2 text-sm uppercase text-ink transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40">
+                      {plansFor(source, item.roomTypeId).map((p) => (<option key={p.id} value={p.id}>{p.name}{p.derivedFromId ? " (kế thừa)" : ""}</option>))}
+                      {plansFor(source, item.roomTypeId).length === 0 && <option value="">— chưa có gói giá —</option>}
+                    </select>
+                    <span className="mt-1 inline-block rounded bg-primary-soft px-2 py-0.5 text-xs text-primary">{plan?.name ?? "—"}{item.roomNumber ? ` · Phòng ${item.roomNumber}` : " · Chưa gán phòng"}</span>
                   </div>
                 );
               })}
-              <div className="space-y-1 border-t border-[var(--nui-bg)] pt-2">
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="min-w-0 text-muted">Tiền phòng + phụ thu</span>
-                  <b className="shrink-0 whitespace-nowrap text-ink">{money(cartRoomSum)}</b>
-                </div>
-                {addOnsAll > 0 && (
-                  <div className="flex justify-between">
-                    <span className="text-muted">Dịch vụ thêm</span>
-                    <b className="text-ink">{money(addOnsAll)}</b>
-                  </div>
-                )}
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="font-semibold text-ink">Tổng</span>
-                  <b className="shrink-0 whitespace-nowrap text-ink">{money(grandTotal)}</b>
-                </div>
+              <div className="space-y-1 border-t border-line pt-3">
+                <div className="flex items-baseline justify-between gap-2"><span className="min-w-0 text-muted">Tiền phòng + phụ thu</span><b className="shrink-0 whitespace-nowrap text-ink">{money(cartRoomSum)}</b></div>
+                {addOnsAll > 0 && (<div className="flex items-baseline justify-between gap-2"><span className="text-muted">Dịch vụ thêm</span><b className="shrink-0 whitespace-nowrap text-ink">{money(addOnsAll)}</b></div>)}
+                <div className="flex items-baseline justify-between gap-2"><span className="font-semibold text-ink">Tổng</span><b className="shrink-0 whitespace-nowrap text-ink">{money(grandTotal)}</b></div>
               </div>
             </div>
           )}
@@ -1169,179 +1137,181 @@ export default function NewReservationWizard({
         {/* cot phai: noi dung tung buoc */}
         <div className="min-w-0">
           {step === 1 && (
-            <div className="cb-card p-4">
-              <div className="flex flex-wrap items-center gap-3 text-sm">
-                <span className="font-semibold text-ink">Select accommodations:</span>
-                <span className="rounded bg-[var(--nui-bg)] px-3 py-1.5 text-muted">
-                  {cart.length > 0 ? `Đã thêm ${cart.length} phòng` : "ALL ROOM TYPES"}
-                </span>
-                <span className="text-muted">
-                  {nights > 0 ? `${nights} đêm · ${fmtDate(checkIn)} → ${fmtDate(checkOut)} · ${adults + children} khách` : "Chọn ngày đến / ngày đi rồi bấm SEARCH."}
-                </span>
+            <div>
+              {/* hang loc — layout Cloudbeds */}
+              <div className="flex flex-wrap items-end gap-x-5 gap-y-3 border-b-2 border-primary px-4 py-3">
+                <div className="text-sm text-ink">
+                  View <span className="text-muted" title="Danh sách loại phòng">ⓘ</span>
+                  <span className="mt-1 flex overflow-hidden rounded border border-line">
+                    <button type="button" className="bg-ink px-3 py-1.5 text-sm text-white transition hover:brightness-125 active:scale-[0.96]" title="Dạng danh sách">≡</button>
+                    <button type="button" disabled className="bg-surface px-3 py-1.5 text-sm text-muted opacity-50" title="Dạng lưới chưa dùng">▦</button>
+                  </span>
+                </div>
+                <label className="text-sm text-ink">
+                  Display:
+                  <select value={displayMode} onChange={(e) => setDisplayMode(e.target.value)} className="mt-1 block h-9 rounded bg-[var(--nui-bg)] px-2 text-sm uppercase text-ink transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40">
+                    <option value="base">BASE RATES</option>
+                    <option value="channel">CHANNEL RATES</option>
+                  </select>
+                </label>
+                <label className="text-sm text-ink">
+                  Select accommodations:
+                  <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} className="mt-1 block h-9 rounded bg-[var(--nui-bg)] px-2 text-sm uppercase text-ink transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40">
+                    <option value="all">ALL ROOM TYPES</option>
+                    {roomTypes.filter((t) => t.active !== false).map((t) => (<option key={t.id} value={t.id}>{t.name}</option>))}
+                  </select>
+                </label>
+                <label className="text-sm text-ink">
+                  <span className="sr-only">Policies</span>
+                  <select value={policyFilter} onChange={(e) => setPolicyFilter(e.target.value)} className="mt-1 block h-9 rounded bg-[var(--nui-bg)] px-2 text-sm uppercase text-ink transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40">
+                    <option value="all">ALL POLICIES</option>
+                    {Array.from(new Set(offers.map((o) => o.plan?.name).filter(Boolean))).map((n) => (<option key={n} value={n}>{n}</option>))}
+                  </select>
+                </label>
+                <div className="text-sm text-ink">
+                  Price:
+                  <span className="mt-1 flex overflow-hidden rounded border border-line">
+                    <button type="button" onClick={() => setPriceMode("starting")} className={`px-3 py-1.5 text-xs font-semibold uppercase transition hover:brightness-95 active:scale-[0.96] ${priceMode === "starting" ? "bg-primary text-white" : "bg-surface text-ink"}`}>STARTING FROM</button>
+                    <button type="button" onClick={() => setPriceMode("avg")} className={`px-3 py-1.5 text-xs font-semibold uppercase transition hover:brightness-95 active:scale-[0.96] ${priceMode === "avg" ? "bg-primary text-white" : "bg-surface text-ink"}`}>EST. AVG/NIGHT</button>
+                  </span>
+                </div>
+                <span className="pb-1 text-xs text-muted">{nights > 0 ? `${nights} đêm · ${fmtDate(checkIn)} → ${fmtDate(checkOut)} · ${adults + children} khách${cart.length > 0 ? ` · Đã thêm ${cart.length} phòng` : ""}` : "Chọn ngày đến / ngày đi rồi bấm SEARCH."}</span>
               </div>
 
               {!searched ? (
                 <div className="py-16 text-center">
                   <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-[var(--nui-bg)]"><IconCalendar className="h-8 w-8 text-muted" /></div>
-                  <p className="mt-4 text-sm text-muted">
-                    {nights > 0
-                      ? `Đã chọn ${nights} đêm · ${fmtDate(checkIn)} → ${fmtDate(checkOut)} — bấm SEARCH để xem phòng trống.`
-                      : "Chọn ngày đến / ngày đi rồi bấm SEARCH để xem phòng trống."}
-                  </p>
-                  <button onClick={runSearch} disabled={minus.minusAttempt} className="mt-4 inline-flex items-center gap-2 rounded-lg bg-success px-6 py-2.5 text-sm font-bold text-white hover:brightness-95 disabled:opacity-50">
-                    <IconSearch className="h-4 w-4" /> SEARCH
-                  </button>
+                  <p className="mt-4 text-sm text-muted">{nights > 0 ? `Đã chọn ${nights} đêm · ${fmtDate(checkIn)} → ${fmtDate(checkOut)} — bấm SEARCH để xem phòng trống.` : "Chọn ngày đến / ngày đi rồi bấm SEARCH để xem phòng trống."}</p>
+                  <button onClick={runSearch} disabled={minus.minusAttempt} className="mt-4 inline-flex items-center gap-2 rounded-full bg-success px-6 py-2.5 text-sm font-bold text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50"><IconSearch className="h-4 w-4" /> SEARCH</button>
                 </div>
               ) : roomTypes.filter((t) => t.active !== false).length === 0 ? (
-                <p className="py-10 text-center text-sm text-muted">
-                  Khách sạn chưa có loại phòng nào — tạo loại phòng ở Thiết lập khách sạn trước.
-                </p>
+                <p className="py-10 text-center text-sm text-muted">Khách sạn chưa có loại phòng nào — tạo loại phòng ở Thiết lập khách sạn trước.</p>
               ) : (
-                <div className="mt-4 space-y-3">
-                  {offers.map((o) => {
-                    const g = o.guests;
-                    const overCapacity = g.adults + g.children > o.type.maxOccupancy;
-                    const noAdult = !Number.isFinite(g.adults) || g.adults < 1 || !Number.isFinite(g.children) || g.children < 0; // CASE5FIX-20261213
-                    const noPlan = !o.plan;
-                    const unpriced = o.bd !== null && o.bd.unpriced.length > 0;
-                    const already = cart.filter((i) => i.roomTypeId === o.type.id).length;
-                    const soldOut = o.left - already < 1;
-                    const disabled = noPlan || unpriced || soldOut || overCapacity || noAdult || !!o.blockErr; // CASE5FIX-20261213
-                    const shownBd = o.bd ? applyNightlyRates(o.bd, rateEdits[o.type.id]) : null;
-                    const shownMin =
-                      shownBd && shownBd.perNight.length > 0
-                        ? Math.min(...shownBd.perNight.map((n) => n.price ?? Number.POSITIVE_INFINITY))
-                        : null;
-                    const cap = Math.max(o.type.maxOccupancy, 1);
-                    return (
-                      <div key={o.type.id} className="rounded-xl border border-line px-4 py-3">
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                          <div className="font-bold text-ink">{o.type.name}</div>
-                          <div className="text-xs text-muted">
-                            {o.type.bedConfig ? `${o.type.bedConfig} · ` : ""}tối đa {o.type.maxOccupancy} khách
-                            {o.plan ? ` · gói ${o.plan.name}` : ""}
-                          </div>
-                          {noPlan && (
-                            <div className="mt-1 text-xs text-warning">Kênh này chưa có gói giá cho loại phòng này — tạo gói giá ở Kênh bán.</div>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[980px] border-collapse text-sm">
+                    <thead>
+                      <tr className="border-b border-line text-left text-xs font-medium uppercase tracking-wide text-muted">
+                        <th className="px-4 py-3 font-medium">TYPE</th>
+                        <th className="px-3 py-3 font-medium">{priceMode === "starting" ? "STARTING FROM" : "EST. AVG/NIGHT"}</th>
+                        <th className="px-3 py-3 font-medium">CHECK-IN</th>
+                        <th className="px-3 py-3 font-medium">CHECK-OUT</th>
+                        <th className="px-3 py-3 text-center font-medium">AVAILABLE</th>
+                        <th className="px-3 py-3 font-medium">ADULT</th>
+                        <th className="px-3 py-3 font-medium">CHILD</th>
+                        <th className="px-3 py-3 font-medium">QUANTITY</th>
+                        <th className="px-4 py-3"><span className="sr-only">ADD</span></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {offers.filter((o) => (typeFilter === "all" || o.type.id === typeFilter) && (policyFilter === "all" || o.plan?.name === policyFilter)).map((o) => {
+                        const g = o.guests;
+                        const overCapacity = g.adults + g.children > o.type.maxOccupancy;
+                        const noAdult = !Number.isFinite(g.adults) || g.adults < 1 || !Number.isFinite(g.children) || g.children < 0;
+                        const noPlan = !o.plan;
+                        const unpriced = o.bd !== null && o.bd.unpriced.length > 0;
+                        const already = cart.filter((i) => i.roomTypeId === o.type.id).length;
+                        const remaining = o.left - already;
+                        const soldOut = remaining < 1;
+                        const disabled = noPlan || unpriced || soldOut || overCapacity || noAdult || !!o.blockErr;
+                        const shownBd = o.bd ? applyNightlyRates(o.bd, rateEdits[o.type.id]) : null;
+                        const prices = shownBd ? shownBd.perNight.map((n) => n.price).filter((v): v is number => v !== null) : [];
+                        const shownPrice = prices.length > 0 ? (priceMode === "starting" ? Math.min(...prices) : prices.reduce((a, b) => a + b, 0) / prices.length) : null;
+                        const cap = Math.max(o.type.maxOccupancy, 1);
+                        const qty = Math.min(Math.max(rowQty[o.type.id] ?? 1, 1), Math.max(remaining, 1));
+                        const warn = noPlan ? "Kênh này chưa có gói giá cho loại phòng này — tạo gói giá ở Kênh bán."
+                          : unpriced && o.bd ? `Chưa có giá ${o.bd.unpriced.length} đêm (${o.bd.unpriced.slice(0, 5).map(fmtDate).join(", ")}${o.bd.unpriced.length > 5 ? ` và ${o.bd.unpriced.length - 5} đêm nữa` : ""}) — nhập giá ở Lịch giá.`
+                          : o.blockErr ? o.blockErr
+                          : soldOut ? (already > 0 ? `Đã thêm hết ${o.left} phòng còn trống của loại này.` : `Hết phòng${o.worstDate ? ` đêm ${fmtDate(o.worstDate)}` : ""} — không tạo được đơn.`)
+                          : overCapacity ? "Quá sức chứa loại phòng này."
+                          : noAdult ? "Phải có ít nhất 1 người lớn." : "";
+                        return (
+                          <Fragment key={o.type.id}>
+                          <tr className="border-b border-line align-middle transition hover:bg-primary-soft/40">
+                            <td className="px-4 py-3">
+                              <div className="font-medium text-ink">{o.type.name}</div>
+                              <span className="mt-1 inline-block rounded bg-primary-soft px-2 py-0.5 text-xs text-primary">{o.plan ? o.plan.name : "Chưa có gói giá"}</span>
+                              <div className="mt-1 text-xs text-muted">{o.type.bedConfig ? `${o.type.bedConfig} · ` : ""}tối đa {o.type.maxOccupancy} khách</div>
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-3">
+                              {shownPrice !== null && !unpriced ? (
+                                <span className="flex items-center gap-2">
+                                  <button type="button" disabled={disabled} onClick={() => openRateEditor(o)} className="text-primary underline transition hover:brightness-90 active:scale-[0.96] disabled:opacity-40" title="Sửa giá từng đêm">Edit</button>
+                                  <span className="font-medium text-ink">{money(shownPrice)}</span>
+                                  {rateEdits[o.type.id] && <span className="rounded-full bg-warning-soft px-2 py-0.5 text-xs text-warning">Đã sửa giá</span>}
+                                </span>
+                              ) : <span className="text-muted">—</span>}
+                              {shownBd && !unpriced && <div className="mt-1 text-xs text-muted">{money(shownBd.grandTotal)} / {nights} đêm · Đã gồm VAT 8%</div>}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-3 text-muted">{fmtDate(checkIn)}</td>
+                            <td className="whitespace-nowrap px-3 py-3 text-muted">{fmtDate(checkOut)}</td>
+                            <td className="px-3 py-3 text-center">{soldOut ? <span className="text-base text-danger" title="Hết phòng">⊘</span> : <span className="font-medium text-ink">{remaining}</span>}</td>
+                            <td className="px-3 py-3">
+                              <select aria-label={`Người lớn ${o.type.name}`} value={g.adults} onChange={(e) => setRowGuests((prev) => ({ ...prev, [o.type.id]: { ...g, adults: Number(e.target.value) } }))} className="h-9 w-[72px] rounded bg-[var(--nui-bg)] px-2 text-sm text-ink transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40">
+                                {g.adults < 1 && <option value={g.adults}>{g.adults}</option>}
+                                {Array.from({ length: cap }, (_, i) => i + 1).map((n) => (<option key={n} value={n}>{n}</option>))}
+                              </select>
+                            </td>
+                            <td className="px-3 py-3">
+                              <select aria-label={`Trẻ em ${o.type.name}`} value={g.children} onChange={(e) => setRowGuests((prev) => ({ ...prev, [o.type.id]: { ...g, children: Number(e.target.value) } }))} className="h-9 w-[72px] rounded bg-[var(--nui-bg)] px-2 text-sm text-ink transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40">
+                                {g.children < 0 && <option value={g.children}>{g.children}</option>}
+                                {Array.from({ length: cap + 1 }, (_, i) => i).map((n) => (<option key={n} value={n}>{n}</option>))}
+                              </select>
+                            </td>
+                            <td className="px-3 py-3">
+                              <select aria-label={`Số lượng ${o.type.name}`} value={qty} disabled={soldOut} onChange={(e) => setRowQty((prev) => ({ ...prev, [o.type.id]: Number(e.target.value) }))} className="h-9 w-[72px] rounded bg-[var(--nui-bg)] px-2 text-sm text-ink transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-50">
+                                {Array.from({ length: Math.max(Math.min(remaining, 20), 1) }, (_, i) => i + 1).map((n) => (<option key={n} value={n}>{n}</option>))}
+                              </select>
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              <button disabled={disabled || minus.minusAttempt} onClick={() => addToCart(o)} className="rounded bg-primary px-6 py-2 text-sm font-semibold uppercase text-white transition hover:brightness-95 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-40">ADD</button>
+                            </td>
+                          </tr>
+                          {warn && (
+                            <tr key={`${o.type.id}-warn`} className="border-b border-line"><td colSpan={9} className="px-4 py-1.5 text-xs text-warning">{warn}</td></tr>
                           )}
-                          {unpriced && o.bd && (
-                            <div className="mt-1 text-xs text-warning">
-                              Chưa có giá {o.bd.unpriced.length} đêm ({o.bd.unpriced.slice(0, 5).map(fmtDate).join(", ")}{o.bd.unpriced.length > 5 ? ` và ${o.bd.unpriced.length - 5} đêm nữa` : ""}) — nhập giá ở Lịch giá.
-                            </div>
-                          )}
-                          {o.blockErr && (
-                            <div className="mt-1 text-xs text-warning">{o.blockErr}</div>
-                          )}
-                          {soldOut && !noPlan && !unpriced && (
-                            <div className="mt-1 text-xs text-danger">
-                              {already > 0
-                                ? `Đã thêm hết ${o.left} phòng còn trống của loại này.`
-                                : `Hết phòng${o.worstDate ? ` đêm ${fmtDate(o.worstDate)}` : ""} — không tạo được đơn.`}
-                            </div>
-                          )}
-                          {overCapacity && (
-                            <div className="mt-1 text-xs text-danger">Quá sức chứa loại phòng này.</div>
-                          )}
-                          {noAdult && (
-                            <div className="mt-1 text-xs text-danger">Phải có ít nhất 1 người lớn.</div>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-3">
-                          <label className="text-xs text-muted">
-                            Người lớn
-                            <select
-                              value={g.adults}
-                              onChange={(e) => setRowGuests((prev) => ({ ...prev, [o.type.id]: { ...g, adults: Number(e.target.value) } }))}
-                              className={`${inputCls} ml-1 w-16 px-2 py-1.5`}
-                            >
-                              {g.adults < 1 && <option value={g.adults}>{g.adults}</option>}
-                              {Array.from({ length: cap }, (_, i) => i + 1).map((n) => (<option key={n} value={n}>{n}</option>))}
-                            </select>
-                          </label>
-                          <label className="text-xs text-muted">
-                            Trẻ em
-                            <select
-                              value={g.children}
-                              onChange={(e) => setRowGuests((prev) => ({ ...prev, [o.type.id]: { ...g, children: Number(e.target.value) } }))}
-                              className={`${inputCls} ml-1 w-16 px-2 py-1.5`}
-                            >
-                              {g.children < 0 && <option value={g.children}>{g.children}</option>}
-                              {Array.from({ length: cap + 1 }, (_, i) => i).map((n) => (<option key={n} value={n}>{n}</option>))}
-                            </select>
-                          </label>
-                          <div className="text-right">
-                            <span className={`rounded-full px-3 py-1 text-xs font-medium ${soldOut ? "bg-danger-soft text-danger" : "bg-success-soft text-success"}`}>
-                              {soldOut ? "Hết phòng" : `Còn ${o.left - already} phòng`}
-                            </span>
-                            {shownBd && !unpriced && shownMin !== null && Number.isFinite(shownMin) && (
-                              <div className="mt-1 text-sm">
-                                <b className="text-ink">{money(shownBd.grandTotal)}</b>
-                                <span className="text-muted"> / {nights} đêm · từ {money(shownMin)}/đêm · Đã gồm VAT 8%</span>
-                                {rateEdits[o.type.id] && <span className="ml-2 rounded-full bg-warning-soft px-2 py-0.5 text-xs text-warning">Đã sửa giá</span>}
-                              </div>
-                            )}
-                          </div>
-                          <button
-                            disabled={disabled}
-                            onClick={() => openRateEditor(o)}
-                            className="cb-btn-ghost px-3 py-2 text-sm disabled:opacity-40"
-                          >
-                            Sửa giá
-                          </button>
-                          <button
-                            disabled={disabled || minus.minusAttempt}
-                            onClick={() => addToCart(o)}
-                            className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-40"
-                          >
-                            ADD
-                          </button>
-                        </div>
-                      </div>
-                      {editingTypeId === o.type.id && o.bd && (
-                          <div className="mt-3 min-w-0 max-w-full space-y-2 overflow-hidden rounded-lg bg-primary-soft px-3 py-3">
-                            <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 bg-primary-soft pb-1">
-                              <div className="text-xs font-medium text-ink">
-                                Sửa giá từng đêm — {o.type.name} · {o.bd.perNight.length} đêm · Tổng{" "}
-                                <b>{money(o.bd.perNight.reduce((sum, n) => sum + (parseMoneyInput(editDraft[n.date] ?? "", currency) || 0), 0))}</b>
-                              </div>
-                              <div className="flex flex-wrap gap-2">
-                                <button onClick={() => { minus.reset(); setRateEdits((prev) => { const next = { ...prev }; delete next[o.type.id]; return next; }); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Về giá gốc</button>
-                                <button onClick={() => { minus.reset(); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Huỷ</button>
-                                <button onClick={() => applyRateEdit(o)} disabled={minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))} className="cb-btn-primary px-3 py-1.5 text-xs disabled:opacity-50">Áp dụng</button>
-                              </div>
-                            </div>
-                            <div className="max-w-full overflow-x-auto pb-2">
-                              <div className="flex w-max gap-4">
-                                {groupByMonth(o.bd.perNight).map((g) => (
-                                  <div key={g.key} className="shrink-0">
-                                    <div className="mb-1 text-xs font-bold text-ink">{g.label} · {g.rows.length} đêm</div>
-                                    <div className="flex gap-2">
-                                      {g.rows.map((n) => (
-                                        <label key={n.date} className="w-28 shrink-0 space-y-1 text-xs text-muted">
-                                          <span className="block text-center">Đêm {fmtDate(n.date)}</span>
-                                          <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
-                                            type="text"
-                                            inputMode="decimal"
-                                            value={editDraft[n.date] ?? ""}
-                                            aria-invalid={minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "")}
-                                            onChange={(e) => setEditDraft((prev) => ({ ...prev, [n.date]: moneyInputText(e.target.value, currency) }))}
-                                            className={`${inputCls} w-full px-2 py-1.5 text-right ${minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "") ? "border-danger focus:border-danger" : ""}`}
-                                          />
-                                        </label>
+                          {editingTypeId === o.type.id && o.bd && (
+                            <tr key={`${o.type.id}-edit`} className="border-b border-line bg-primary-soft/60">
+                              <td colSpan={9} className="px-4 py-3">
+                                <div className="min-w-0 max-w-full space-y-2 overflow-hidden">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="text-sm text-ink">Total Price <b>{money(o.bd.perNight.reduce((sum, n) => sum + (parseMoneyInput(editDraft[n.date] ?? "", currency) || 0), 0))}</b> <span className="text-xs text-muted">· {o.type.name} · {o.bd.perNight.length} đêm</span></div>
+                                    <div className="flex flex-wrap gap-2">
+                                      <button onClick={() => { minus.reset(); setRateEdits((prev) => { const next = { ...prev }; delete next[o.type.id]; return next; }); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Về giá gốc</button>
+                                      <button onClick={() => { minus.reset(); setEditingTypeId(null); }} className="rounded bg-[var(--nui-bg)] px-4 py-1.5 text-xs font-semibold uppercase text-ink transition hover:brightness-95 active:scale-[0.96]">CANCEL</button>
+                                      <button onClick={() => applyRateEdit(o)} disabled={minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))} className="rounded bg-primary px-4 py-1.5 text-xs font-semibold uppercase text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50">APPLY</button>
+                                    </div>
+                                  </div>
+                                  <div className="max-w-full overflow-x-auto pb-2">
+                                    <div className="flex w-max gap-5">
+                                      {groupByMonth(o.bd.perNight).map((grp) => (
+                                        <div key={grp.key} className="shrink-0">
+                                          <div className="mb-1 text-xs font-bold uppercase text-ink">{grp.label} · {grp.rows.length} đêm</div>
+                                          <div className="flex gap-2">
+                                            {grp.rows.map((n) => (
+                                              <label key={n.date} className="w-24 shrink-0 space-y-1 text-xs text-muted">
+                                                <span className="block text-center">{fmtDate(n.date).slice(0, 5)}</span>
+                                                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="decimal" value={editDraft[n.date] ?? ""} aria-invalid={minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "")} onChange={(e) => setEditDraft((prev) => ({ ...prev, [n.date]: moneyInputText(e.target.value, currency) }))} className={`w-full border-0 border-b bg-transparent px-1 py-1.5 text-right text-sm text-ink outline-none transition focus:border-primary ${minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "") ? "border-danger" : "border-line"}`} />
+                                              </label>
+                                            ))}
+                                          </div>
+                                        </div>
                                       ))}
                                     </div>
                                   </div>
-                                ))}
-                              </div>
-                            </div>
-                            {(minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))) && <p className="text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</p>}
-                            <p className="text-xs text-muted">Giá sửa chỉ áp cho đơn này, không đổi giá của gói. Kéo thanh cuộn ngang trong khung để xem các tháng sau.</p>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                                  {(minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))) && <p className="text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</p>}
+                                  <p className="text-xs text-muted">Giá sửa chỉ áp cho đơn này, không đổi giá của gói. Cuộn ngang trong khung để xem các tháng sau.</p>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                          </Fragment>
+                        );
+                      })}
+                      {offers.filter((o) => (typeFilter === "all" || o.type.id === typeFilter) && (policyFilter === "all" || o.plan?.name === policyFilter)).length === 0 && (
+                        <tr><td colSpan={9} className="px-4 py-10 text-center text-muted">Không có loại phòng nào khớp bộ lọc.</td></tr>
+                      )}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </div>
@@ -1351,7 +1321,7 @@ export default function NewReservationWizard({
             <div className="cb-card space-y-4 p-5 text-sm">
               <h2 className="text-base font-bold text-ink">Details — xác nhận thông tin từng phòng</h2>
               <p className="text-muted">
-                {cart.length} phòng · {fmtDate(checkIn)} → {fmtDate(checkOut)} · {nights} đêm · nguồn {getChannelName(source)}{extendSource ? ` · Gia hạn từ đơn ${extendSource.sourceBookingId}, đơn gốc giữ nguyên${extendSource.moveFromRoom ? `, khách chuyển phòng ${extendSource.moveFromRoom} → ${extendSource.roomNumber}` : ""}` : ""}
+                {cart.length} phòng · {fmtDate(checkIn)} → {fmtDate(checkOut)} · {nights} đêm · nguồn {effectiveSourceName}{extendSource ? ` · Gia hạn từ đơn ${extendSource.sourceBookingId}, đơn gốc giữ nguyên${extendSource.moveFromRoom ? `, khách chuyển phòng ${extendSource.moveFromRoom} → ${extendSource.roomNumber}` : ""}` : ""}
               </p>
               {cart.map((item) => {
                 const t = roomTypes.find((x) => x.id === item.roomTypeId);
