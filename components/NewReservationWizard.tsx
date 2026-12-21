@@ -1,8 +1,8 @@
 "use client";
+// AUDIT1227-20261222 — doi kenh/ngay/loai dat ve chua tim + nut SEARCH o khung trong; hang nguon thang hang.
 // AUDIT1225-20261221 — Details tren 14 dem: thang thu gon het, bam moi mo tung dem.
 // AUDIT1224-20261221 — don dai: sua gia cuon trong the + nut dinh, Details gop thang, tom tat het tran.
 // AUDIT1223-20261221 — wizard dong bo booking-rules moi nhat, het gach do stopSellError.
-// AUDIT1222-20261221 — gio nhieu phong kiem ton cong don + gop dich vu trung, khoa tao don 2 lan.
 // STOPLOAD1-20261219 — wizard hien chan dong ban theo goi ngay o buoc chon phong.
 // NOMINUS2-20261217 — thu go dau tru: o do, khoa luu toi khi xoa trong o.
 // EMAIL1-20261216 — tao don truc tiep xong gui xac nhan email, loi khong lam hong don.
@@ -475,8 +475,10 @@ export default function NewReservationWizard({
     setSearched(true);
   }
 
-  // Doi nguon/ngay thi gio cu khong con dung (gia + ton theo ngay/nguon moi).
+  // Doi kenh/ngay/loai dat thi gio cu + ket qua tim cu khong con dung:
+  // ve chua tim de tieu de (so dem) va than trang khong lech nhau (AUDIT1227).
   function clearCartForNewSearch() {
+    setSearched(false);
     setCart([]);
     setRowGuests({});
     setRateEdits({});
@@ -974,9 +976,10 @@ export default function NewReservationWizard({
 
       {/* hang tim kiem — buoc 1 (kieu Cloudbeds) */}
       {step === 1 && (
-        <div className="cb-card mt-4 flex flex-wrap items-end gap-3 p-4">
+        <div className="cb-card mt-4 space-y-3 p-4">
+          <div className="flex flex-wrap items-start gap-3">
           <label className="text-sm text-ink">
-            Select Source *
+            Kênh bán *
             <select
               value={source}
               onChange={(e) => {
@@ -1014,33 +1017,40 @@ export default function NewReservationWizard({
                     </option>
                   ))}
             </select>
-            {lockedSourceCode !== null && <span className="mt-1 block text-xs text-muted">Nguồn tự theo kênh — không chọn lệch được.</span>}
           </label>
           <div className="text-sm text-ink">
             Loại đặt
-            <span className="mt-1 flex rounded-lg bg-[var(--nui-bg)] p-1">
+            <span className="mt-1 flex h-[38px] items-stretch rounded-lg bg-[var(--nui-bg)] p-1">
               <button
                 type="button"
-                onClick={() => setIsLongStayTab(false)}
-                className={`rounded-md px-3 py-2 text-sm font-medium ${!isLongStayTab ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
+                onClick={() => { if (isLongStayTab) { setIsLongStayTab(false); clearCartForNewSearch(); } }}
+                className={`rounded-md px-3 text-sm font-medium ${!isLongStayTab ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
               >
                 Đặt thường
               </button>
               <button
                 type="button"
-                onClick={() => setIsLongStayTab(true)}
-                className={`rounded-md px-3 py-2 text-sm font-medium ${isLongStayTab ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
+                onClick={() => { if (!isLongStayTab) { setIsLongStayTab(true); clearCartForNewSearch(); } }}
+                className={`rounded-md px-3 text-sm font-medium ${isLongStayTab ? "bg-primary text-white" : "text-ink hover:bg-primary-soft"}`}
               >
                 Dài hạn
               </button>
             </span>
           </div>
+          </div>
           {isLongStayTab && (
-            <p className="w-full text-xs text-muted">Đơn dài hạn: phòng phải trống 1 ngày trước ngày nhận phòng (để chuẩn bị phòng).</p>
+            <p className="text-xs text-muted">Đơn dài hạn: phòng phải trống 1 ngày trước ngày nhận phòng (để chuẩn bị phòng).</p>
           )}
           {!isLongStayTab && nights > LONG_STAY_NIGHTS && (
-            <p className="w-full text-xs font-medium text-warning">Đơn trên {LONG_STAY_NIGHTS} đêm — có phải đơn dài hạn không? Chuyển sang tab Dài hạn để giữ 1 ngày trống trước khi nhận phòng.</p>
+            <p className="text-xs font-medium text-warning">
+              Đơn trên {LONG_STAY_NIGHTS} đêm — có phải đơn dài hạn không?{" "}
+              <button type="button" onClick={() => { setIsLongStayTab(true); clearCartForNewSearch(); }} className="font-semibold underline hover:brightness-90">
+                Chuyển sang Dài hạn
+              </button>{" "}
+              để giữ 1 ngày trống trước khi nhận phòng.
+            </p>
           )}
+          <div className="flex flex-wrap items-end gap-3">
           <label className="text-sm text-ink">
             Check-In
             <span className="mt-1 block">
@@ -1096,9 +1106,10 @@ export default function NewReservationWizard({
             <IconSearch className="h-4 w-4" /> SEARCH
           </button>
           {minus.minusAttempt && <span className="pb-2 text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
-          <span className="pb-2 text-xs text-muted">
+          <span className="max-w-xl pb-2 text-xs text-muted">
             Kênh quyết định giá, nguồn đặt phòng và bên thu tiền: OTA do kênh thu hộ tiền phòng (quầy chỉ thu dịch vụ phát sinh), Lễ tân / Website do khách sạn tự thu.
           </span>
+          </div>
         </div>
       )}
 
@@ -1172,7 +1183,14 @@ export default function NewReservationWizard({
               {!searched ? (
                 <div className="py-16 text-center">
                   <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-[var(--nui-bg)]"><IconCalendar className="h-8 w-8 text-muted" /></div>
-                  <p className="mt-4 text-sm text-muted">Select check-in and check-out dates to search for availability</p>
+                  <p className="mt-4 text-sm text-muted">
+                    {nights > 0
+                      ? `Đã chọn ${nights} đêm · ${fmtDate(checkIn)} → ${fmtDate(checkOut)} — bấm SEARCH để xem phòng trống.`
+                      : "Chọn ngày đến / ngày đi rồi bấm SEARCH để xem phòng trống."}
+                  </p>
+                  <button onClick={runSearch} disabled={minus.minusAttempt} className="mt-4 inline-flex items-center gap-2 rounded-lg bg-success px-6 py-2.5 text-sm font-bold text-white hover:brightness-95 disabled:opacity-50">
+                    <IconSearch className="h-4 w-4" /> SEARCH
+                  </button>
                 </div>
               ) : roomTypes.filter((t) => t.active !== false).length === 0 ? (
                 <p className="py-10 text-center text-sm text-muted">
@@ -1209,7 +1227,7 @@ export default function NewReservationWizard({
                           )}
                           {unpriced && o.bd && (
                             <div className="mt-1 text-xs text-warning">
-                              Chưa có giá đêm {o.bd.unpriced.map(fmtDate).join(", ")} — nhập giá ở Lịch giá.
+                              Chưa có giá {o.bd.unpriced.length} đêm ({o.bd.unpriced.slice(0, 5).map(fmtDate).join(", ")}{o.bd.unpriced.length > 5 ? ` và ${o.bd.unpriced.length - 5} đêm nữa` : ""}) — nhập giá ở Lịch giá.
                             </div>
                           )}
                           {o.blockErr && (

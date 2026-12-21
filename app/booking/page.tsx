@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1227-20261222 — dem chua co gia chi liet ke 5 dem dau + so dem con lai.
 // AUDIT1226-20261221 — don tren 14 dem: gop thang thu gon mac dinh, bam moi mo tung dem (mau AUDIT1225).
 // STOPLOAD1-20261219 — loader nap stop_sell theo goi, chan tao/sua/gia han/dat online dem dong ban.
 // CURR3-20261218 — tien te khach san VND/USD dung luat so le.
@@ -685,7 +686,7 @@ export default function BookingPage() {
                           <div className="font-medium text-[var(--cb-text)]">{p.name.replace("WEB - ", "")}</div>
                           <div className="text-xs text-[var(--cb-muted)]">{p.cancellationPolicy === "flexible" ? "Huỷ miễn phí trước ngày đến" : "Không hoàn tiền — rẻ hơn"}</div>
                           {unpriced.length > 0 && (
-                            <div className="mt-1 text-xs font-medium text-[#e5484d]">Chưa có giá đêm {unpriced.map((d) => fmtDate(d)).join(", ")} — chưa đặt online được.</div>
+                            <div className="mt-1 text-xs font-medium text-[#e5484d]">Chưa có giá {unpriced.length} đêm ({unpriced.slice(0, 5).map((d) => fmtDate(d)).join(", ")}{unpriced.length > 5 ? ` và ${unpriced.length - 5} đêm nữa` : ""}) — chưa đặt online được.</div>
                           )}
                           {tooManyGuests && (
                             <div className="mt-1 text-xs font-medium text-[#e5484d]">Quá sức chứa — loại phòng này ở tối đa {type.maxOccupancy} khách.</div>
