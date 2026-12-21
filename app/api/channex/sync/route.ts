@@ -1,3 +1,4 @@
+// CHANCERT3-20261221 — 1 lenh duy nhat moi loai bat ke so gia tri (da nen khoang ngay).
 // CHANCERT1-20261221 — nen khoang ngay, tra ma task + so lenh goi tung loai.
 // CHANPART1-20261219 — 429 tra retryAfterSec, loc ngay qua khu.
 // ============================================================
@@ -38,7 +39,6 @@ type SyncBody = {
   }[];
 };
 
-const CHUNK = 2000;
 
 async function postValues(base: string, key: string, path: string, rawValues: Record<string, unknown>[]) {
   const values = compressChannexValues(rawValues);
@@ -46,8 +46,8 @@ async function postValues(base: string, key: string, path: string, rawValues: Re
   const taskIds: string[] = [];
   let calls = 0;
   let sent = 0;
-  for (let i = 0; i < values.length; i += CHUNK) {
-    const slice = values.slice(i, i + CHUNK);
+  if (values.length) {
+    const slice = values;
     const res = await fetch(`${base}${path}`, {
       method: "POST",
       headers: { "user-api-key": key, "Content-Type": "application/json" },

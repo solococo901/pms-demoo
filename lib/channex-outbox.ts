@@ -1,3 +1,5 @@
+// CHANCERT3-20261221 — lay het hang doi theo trang, 1 lenh restrictions bat ke so gia tri; dedupe chuan hoa.
+// CHANCERT2-20261221 — cua gom xac dinh: yen 8s tu lan luu CUOI + cho tinh xong, khong tach lenh.
 // CHANCERT1-20261221 — cho yen 8 giay gom nhieu lan luu thanh 1 lenh; luu ma task tung luot.
 // VERCELFIX3-20261221 — cap lib Channex dong bo pham vi goi/loai phong cho bulk/RatesCalendar.
 // CHANPART2-20261219 — delta dung pham vi, gom 1 luot/7 giay/toa, 429 cho retry_after.
@@ -47,16 +49,39 @@ async function enqueueValues(
     })),
   ];
   if (rows.length === 0) return;
-  lastEnqueueAt.set(hotelId, Date.now());
+  // CHANCERT2: bo gia tri giong het lan da gui gan nhat (bang chung delta sach).
+  try {
+    const canon = (v: unknown): string => {
+      if (v === null || v === undefined) return "null";
+      if (Array.isArray(v)) return "[" + v.map(canon).join(",") + "]";
+      if (typeof v === "object") return "{" + Object.entries(v as Record<string, unknown>).filter(([, x]) => x !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => JSON.stringify(k) + ":" + canon(x)).join(",") + "}";
+      if (typeof v === "string" && /^\d+(\.\d+)?$/.test(v)) return String(Number(v));
+      return JSON.stringify(v);
+    };
+    const lastSent = new Map<string, string>();
+    for (let i = 0; i < rows.length; i += 300) {
+      const { data: sentRows, error: sentErr } = await supabase.from("channex_outbox").select("dedupe_key, payload, sent_at")
+        .eq("hotel_id", hotelId).eq("status", "sent").in("dedupe_key", rows.slice(i, i + 300).map((r) => r.dedupe_key))
+        .order("sent_at", { ascending: false }).limit(3000);
+      if (sentErr) throw sentErr;
+      for (const r of sentRows ?? []) if (!lastSent.has(r.dedupe_key)) lastSent.set(r.dedupe_key, canon(r.payload));
+    }
+    const changed = rows.filter((r) => lastSent.get(r.dedupe_key) !== canon(r.payload));
+    if (changed.length === 0) { window.dispatchEvent(new Event("channex-outbox")); return; }
+    rows.splice(0, rows.length, ...changed);
+  } catch { /* khong doc duoc lich su: gui nhu cu */ }
   // Ban choi moi thay the ban choi cu chua gui (cung khoa)
-  await supabase
-    .from("channex_outbox")
-    .delete()
-    .eq("hotel_id", hotelId)
-    .eq("status", "pending")
-    .in("dedupe_key", rows.map((r) => r.dedupe_key));
-  const { error } = await supabase.from("channex_outbox").insert(rows);
+  for (let i = 0; i < rows.length; i += 300) {
+    await supabase.from("channex_outbox").delete().eq("hotel_id", hotelId).eq("status", "pending")
+      .in("dedupe_key", rows.slice(i, i + 300).map((r) => r.dedupe_key));
+  }
+  let error: { message: string } | null = null;
+  for (let i = 0; i < rows.length && !error; i += 500) {
+    const res = await supabase.from("channex_outbox").insert(rows.slice(i, i + 500));
+    error = res.error;
+  }
   if (error) throw new Error("Ghi hàng đợi Channex lỗi: " + error.message);
+  lastEnqueueAt.set(hotelId, Date.now());
   window.dispatchEvent(new Event("channex-outbox"));
 }
 
@@ -64,6 +89,8 @@ async function enqueueValues(
 // Goi duoc tu moi diem luu trong PMS: cac ngay duoc GOM lai,
 // sau 1,5 giay im lang moi tinh 1 lan (sua hang loat khong
 // phai tinh lai tung o).
+const lastQueueAt = new Map<string, number>();
+const computingByHotel = new Map<string, number>();
 const pendingByHotel = new Map<string, { dates: Set<string>; scope?: ChannexScope; full: boolean }>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -114,8 +141,9 @@ export function queueChannexDates(dates: string[], hotelId: string = currentHote
   // Bao chip dong bo ngay co thay doi moi (truoc ca 1,5 giay cho
   // gom ngay): chip chuyen sang "dang cho gui" thay vi van hien
   // "da dong bo" cua lan dong bo truoc.
-  if (added) window.dispatchEvent(new Event("channex-pending"));
-  if (!added || flushTimer) return;
+  if (added) { lastQueueAt.set(hotelId, Date.now()); window.dispatchEvent(new Event("channex-pending")); }
+  if (!added) return;
+  if (flushTimer) clearTimeout(flushTimer);
   flushTimer = setTimeout(() => {
     flushTimer = null;
     const jobs = [...pendingByHotel.entries()];
@@ -123,6 +151,7 @@ export function queueChannexDates(dates: string[], hotelId: string = currentHote
     void (async () => {
       for (const [hid, job] of jobs) {
         const set = job.dates;
+        computingByHotel.set(hid, (computingByHotel.get(hid) ?? 0) + 1);
         try {
           const { availability, restrictions } = await computeChannexValues([...set], hid, undefined, job.full ? undefined : job.scope);
           await enqueueValues(availability, restrictions, hid);
@@ -133,6 +162,9 @@ export function queueChannexDates(dates: string[], hotelId: string = currentHote
           queueErrors.set(hid, { hotelId: hid, dates: [...set], message: msg, at: new Date().toISOString() });
           window.dispatchEvent(new Event("channex-queue-error"));
           console.warn("Channex queue:", e);
+        } finally {
+          computingByHotel.set(hid, Math.max(0, (computingByHotel.get(hid) ?? 1) - 1));
+          window.dispatchEvent(new Event("channex-outbox"));
         }
       }
     })();
@@ -160,14 +192,16 @@ const drainTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const DRAIN_MIN_INTERVAL_MS = 7000;
 
 export async function drainChannexOutbox(hotelId: string, propertyId: string): Promise<DrainResult> {
-  const quietFor = Date.now() - (lastEnqueueAt.get(hotelId) ?? 0);
-  if (quietFor < COALESCE_QUIET_MS) {
-    if (!drainTimers.has(hotelId)) {
-      drainTimers.set(hotelId, setTimeout(() => {
-        drainTimers.delete(hotelId);
-        window.dispatchEvent(new Event("channex-outbox"));
-      }, COALESCE_QUIET_MS - quietFor));
-    }
+  const lastActivity = Math.max(lastEnqueueAt.get(hotelId) ?? 0, lastQueueAt.get(hotelId) ?? 0);
+  const quietFor = Date.now() - lastActivity;
+  const busy = pendingByHotel.has(hotelId) || (computingByHotel.get(hotelId) ?? 0) > 0;
+  if (busy || quietFor < COALESCE_QUIET_MS) {
+    const wait = busy ? 1000 : COALESCE_QUIET_MS - quietFor;
+    const old = drainTimers.get(hotelId); if (old) clearTimeout(old);
+    drainTimers.set(hotelId, setTimeout(() => {
+      drainTimers.delete(hotelId);
+      window.dispatchEvent(new Event("channex-outbox"));
+    }, wait));
     return { sent: 0, pending: await countPendingOutbox(hotelId).catch(() => 0), failed: 0, channels: [] };
   }
   const since = Date.now() - (lastDrainAt.get(hotelId) ?? 0);
@@ -190,20 +224,25 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
     .gte("locked_at", new Date(Date.now() - 2 * 60_000).toISOString());
   if ((freshSending ?? 0) > 0) return { sent: 0, pending: freshSending ?? 0, failed: 0, channels: [] };
   const nowIso = new Date().toISOString();
-  const { data: dueRows, error } = await supabase
-    .from("channex_outbox")
-    .select("id, kind, payload, attempts")
-    .eq("hotel_id", hotelId)
-    .eq("status", "pending")
-    .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`)
-    .order("created_at", { ascending: true })
-    .limit(1500);
-  // Chua chay SQL 56 (thieu cot next_attempt_at): lay nhu cu.
-  const rows0 = error
-    ? (await supabase.from("channex_outbox").select("id, kind, payload, attempts")
-        .eq("hotel_id", hotelId).eq("status", "pending")
-        .order("created_at", { ascending: true }).limit(1500)).data
-    : dueRows;
+  // CHANCERT3: lay HET muc den han theo trang 1000 — tran 1500 cu cat
+  // bai nua nam (214 ngay x 8 goi = 1712) thanh 2 lenh.
+  const rows0: { id: string; kind: string; payload: Record<string, unknown>; attempts: number }[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data: page, error } = await supabase
+      .from("channex_outbox").select("id, kind, payload, attempts")
+      .eq("hotel_id", hotelId).eq("status", "pending")
+      .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`)
+      .order("created_at", { ascending: true }).order("id", { ascending: true })
+      .range(from, from + 999);
+    const got = error
+      ? (await supabase.from("channex_outbox").select("id, kind, payload, attempts")
+          .eq("hotel_id", hotelId).eq("status", "pending")
+          .order("created_at", { ascending: true }).order("id", { ascending: true }).range(from, from + 999)).data
+      : page;
+    if (!got?.length) break;
+    rows0.push(...(got as typeof rows0));
+    if (got.length < 1000) break;
+  }
   if (!rows0 || rows0.length === 0) return { sent: 0, pending: 0, failed: 0, channels: [] };
   const dueList = rows0;
   // Nhan viec tung muc; chua chay SQL 56 (thieu cot locked_at) thi gui nhu cu.

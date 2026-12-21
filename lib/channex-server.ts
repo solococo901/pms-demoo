@@ -843,7 +843,7 @@ export async function pollFeed(
 // so lan thu. Loi 4xx (du lieu/mapping) dung ngay + bao; loi tam thoi
 // (5xx/mang) thu lai gian cach tang dan toi da 20 lan.
 const OUTBOX_MAX_ATTEMPTS = 20;
-const OUTBOX_BATCH = 2000;
+const OUTBOX_BATCH = 2000; // CHANCERT3-20261221: kich thuoc trang, khong phai tran luot gui
 
 async function stampSyncTimesServer(svc: SupabaseClient, conn: HotelConn, channels: string[]) {
   if (channels.length === 0) return;
@@ -886,13 +886,19 @@ export async function drainOutboxServer(svc: SupabaseClient) {
         continue;
       }
       const nowIso = new Date().toISOString();
-      const { data: dueRows, error: dueErr } = await svc.from("channex_outbox")
-        .select("id, kind, payload, attempts")
-        .eq("hotel_id", conn.hotelId).eq("status", "pending")
-        .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`)
-        .order("created_at", { ascending: true })
-        .limit(OUTBOX_BATCH);
-      if (dueErr) throw new Error(dueErr.message);
+      const dueRows: any[] = [];
+      for (let from = 0; ; from += 1000) {
+        const { data: page, error: dueErr } = await svc.from("channex_outbox")
+          .select("id, kind, payload, attempts")
+          .eq("hotel_id", conn.hotelId).eq("status", "pending")
+          .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`)
+          .order("created_at", { ascending: true }).order("id", { ascending: true })
+          .range(from, from + 999);
+        if (dueErr) throw new Error(dueErr.message);
+        if (!page?.length) break;
+        dueRows.push(...page);
+        if (page.length < 1000) break;
+      }
       if (!dueRows || dueRows.length === 0) {
         summary.push({ hotelId: conn.hotelId, sent: 0, pending: 0 });
         continue;

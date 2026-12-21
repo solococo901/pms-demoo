@@ -1,4 +1,6 @@
+// CHANCERT3-20261221 — hien 10 luot gui gan nhat kem ma task lam bang chung.
 "use client";
+// CHANCERT2-20261221 — luot gui gom theo dot (cung 2 giay = 1 dot), moi nhat truoc.
 // CHANCERT1-20261221 — hien ma task Channex gan nhat de dien form chung nhan.
 // HEALTHPAGE2-20261221 — components/ChannexHealth.tsx
 // Suc khoe he thong theo toa dang chon tren trang Kenh ban: hang doi/lỗi
@@ -136,7 +138,7 @@ export default function ChannexHealth() {
       supabase.from("audit_logs").select("created_at").eq("hotel_id", HOTEL_ID)
         .order("created_at", { ascending: false }).limit(1).maybeSingle(),
       supabase.from("channex_sync_runs").select("kind, task_ids, values_count, api_calls, status, created_at")
-        .eq("hotel_id", HOTEL_ID).order("created_at", { ascending: false }).limit(10),
+        .eq("hotel_id", HOTEL_ID).order("created_at", { ascending: false }).order("kind", { ascending: true }).limit(20),
     ]);
     const settings = (conn.data?.settings ?? {}) as Record<string, unknown>;
     setHealth({
@@ -309,7 +311,7 @@ export default function ChannexHealth() {
                 `Hộp thư đơn kênh: ${health.inboxPending} chờ${health.inboxAlert ? `, ${health.inboxAlert} cần xử lý tay` : ""}${health.inboxFailed ? `, ${health.inboxFailed} đang thử lại` : ""}.`,
                 `Nhận đơn kênh gần nhất: ${relTime(health.lastReceivedAt)}. Gửi giá/tồn gần nhất: ${relTime(health.lastSyncAt)}.`,
                 health.syncRuns.length
-                  ? "Mã task gần nhất (điền form chứng nhận): " + health.syncRuns.slice(0, 4).map((r) => `${r.kind === "availability" ? "Tồn" : "Giá/hạn chế"} ${r.values} giá trị/${r.calls} lệnh ${r.status}: ${r.taskIds.join(", ") || "—"}`).join(" · ")
+                  ? "Mã task gần nhất (điền form chứng nhận): " + health.syncRuns.slice(0, 10).map((r) => `[${new Date(r.at).toLocaleTimeString("vi-VN", { hour12: false })}] ${r.kind === "availability" ? "Tồn" : "Giá/hạn chế"} ${r.values} giá trị/${r.calls} lệnh ${r.status}: ${r.taskIds.join(", ") || "—"}`).join(" · ")
                   : "Chưa có mã task nào được lưu (chạy SQL 63 rồi đồng bộ lại).",
               ]
             )}

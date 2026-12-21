@@ -1135,7 +1135,7 @@ export default function BulkRatesPage() {
         });
       }
       setProgress(100);
-      queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...new Set(restrTargets.map((t) => t.typeId))] }); // BULKFIX2
+      queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...new Set(restrTargets.map((t) => t.typeId))] }); // CHANCERT2-20261221 han che theo loai phong: gia tri trung bi loai o outbox
       if (changedDates.size > 0) {
         const blockedDays = restrTargets.filter((t) => t.wantBlocked).length;
         const unblockedDays = restrTargets.filter((t) => !t.wantBlocked).length;
@@ -1183,7 +1183,7 @@ export default function BulkRatesPage() {
             })),
             ...toClearRateSell.map((row) => supabase.from("rate_prices").upsert({ ...row, stop_sell: true })),
           ]);
-          queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...new Set(restrTargets.map((t) => t.typeId))] });
+          queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...new Set(restrTargets.map((t) => t.typeId))] }); // CHANCERT2-20261221
         })();
         showToast("Đã hoàn tác.");
       });
