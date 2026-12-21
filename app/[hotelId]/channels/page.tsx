@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1222-20261221 — kiem tra ket noi gui token + hotelId; ma tai khoan lay tu toa, bo ma demo.
 // HEALTHPAGE1-20261221 — the Suc khoe he thong len dau trang Kenh ban.
 // MVP1A-20261218 — them the Tu dong hoa may chu (ChannexHealth).
 
@@ -17,12 +18,12 @@ import ChannexBookings from "@/components/ChannexBookings";
 import ChannexHealth from "@/components/ChannexHealth";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
+import { hotelAccountId, sessionAuthHeaders } from "@/lib/current-account"; // AUDIT1222-20261221
 import { addDaysStr, isoDay } from "@/lib/channex-compute";
 import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { IconBuilding } from "@/components/icons";
 import { useToast } from "@/components/Toast";
 
-const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 // Ly do danh dau block do cong tac tat-ban tao ra (de bat lai chi xoa dung cac block nay).
 const OFF_REASON = "Tắt bán trên kênh";
 const OFF_DAYS = 365;
@@ -63,7 +64,7 @@ export default function ChannelsPage() {
     setChannexStatus("checking");
     setChannexMsg("");
     try {
-      const res = await fetch("/api/channex/test");
+      const res = await fetch(`/api/channex/test?hotelId=${encodeURIComponent(HOTEL_ID)}`, { headers: await sessionAuthHeaders() });
       const data = await res.json();
       if (data.env) setEnvironment(data.env);
       if (data.ok) {
@@ -132,9 +133,15 @@ export default function ChannelsPage() {
       const missing = roomTypeIds.filter(
         (tid) => !offBlocks.some((b) => b.channelCode === code && b.roomTypeId === tid)
       );
+      const accountId = missing.length > 0 ? await hotelAccountId(HOTEL_ID) : null;
+      if (missing.length > 0 && !accountId) {
+        showToast("Không đọc được tài khoản của khách sạn nên chưa tắt bán được. Đăng nhập lại rồi thử lại.", "error");
+        setBusyCode(null);
+        return;
+      }
       const rows = missing.map((tid) => ({
         id: `ib-off-${code}-${tid}`,
-        hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
+        hotel_id: HOTEL_ID, account_id: accountId,
         scope: "channel", channel_code: code, room_type_id: tid,
         from_date: today, to_date: to, reason: OFF_REASON,
       }));

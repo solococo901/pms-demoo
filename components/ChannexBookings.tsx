@@ -1,10 +1,12 @@
 "use client";
+// AUDIT1222-20261221 — gui token dang nhap + hotelId cho route test-booking.
 // MVP1A-20261218 — keo don chay phia may chu (bo xu ly chung webhook/keo bu); trinh duyet chi bam nut + hien ket qua.
 // EARLYOUT2 — revision sua/huy don dang o/da tra chi luu cho duyet, khong ghi de.
 
 import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
+import { sessionAuthHeaders } from "@/lib/current-account"; // AUDIT1222-20261221
 import { useParams } from "next/navigation";
 
 // CHANNEW1 — nghe su kien thiet lap xong de mo keo don ngay, khong can tai lai trang.
@@ -87,8 +89,9 @@ export default function ChannexBookings() {
       const code = "TEST" + String(Date.now()).slice(-6);
       const res = await fetch("/api/channex/test-booking", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...(await sessionAuthHeaders()) },
         body: JSON.stringify({
+          hotelId: HOTEL_ID,
           booking: {
             property_id: propertyId,
             ota_name: TEST_VARIANTS[variant].ota,

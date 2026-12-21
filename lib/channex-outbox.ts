@@ -1,3 +1,4 @@
+// AUDIT1222-20261221 — ma tai khoan lay tu toa (bo ma demo); gui hang doi kem token dang nhap + hotelId.
 // AUDIT1221-20261221 — khoang 500 ngay khong bi cat 370.
 // CHANCERT5-20261221 — bulk gom 1 dot xep hang, hoi phuc sending ket, dedupe tich luy.
 // CHANCERT4-20261221 — gop tung truong, chi xoa/gui dung ID da nhan, dedupe tung truong.
@@ -18,6 +19,7 @@
 
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
+import { hotelAccountId, sessionAuthHeaders } from "@/lib/current-account"; // AUDIT1222-20261221
 import {
   addDaysStr,
   computeChannexValues,
@@ -30,7 +32,6 @@ import {
   type ChannexScope,
 } from "@/lib/channex-compute";
 
-const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 const MAX_ATTEMPTS = 5;
 
 type OutboxRowIn = { hotel_id: string; account_id: string; kind: string; dedupe_key: string; payload: Record<string, unknown> };
@@ -75,14 +76,19 @@ async function enqueueValuesNow(
   restrictions: RestrictionValue[],
   hotelId: string
 ) {
+  if (availability.length === 0 && restrictions.length === 0) return;
+  // AUDIT1222: ma tai khoan that cua toa; doc khong duoc thi bao loi
+  // (chip canh bao + thu lai) thay vi ghi ma demo sai tai khoan.
+  const accountId = await hotelAccountId(hotelId);
+  if (!accountId) throw new Error("Không đọc được tài khoản của khách sạn nên chưa xếp hàng đợi Channex.");
   const incoming: OutboxRowIn[] = [
     ...availability.map((v) => ({
-      hotel_id: hotelId, account_id: ACCOUNT_ID, kind: "availability",
+      hotel_id: hotelId, account_id: accountId, kind: "availability",
       dedupe_key: `availability|${v.room_type_id}|${v.date}`,
       payload: v as unknown as Record<string, unknown>,
     })),
     ...restrictions.map((v) => ({
-      hotel_id: hotelId, account_id: ACCOUNT_ID, kind: "restrictions",
+      hotel_id: hotelId, account_id: accountId, kind: "restrictions",
       dedupe_key: `restrictions|${v.rate_plan_id}|${v.date}`,
       payload: v as unknown as Record<string, unknown>,
     })),
@@ -134,9 +140,12 @@ export async function recordChannexSentBaseline(
   availability: AvailabilityValue[],
   restrictions: RestrictionValue[]
 ) {
+  if (availability.length === 0 && restrictions.length === 0) return;
+  const accountId = await hotelAccountId(hotelId);
+  if (!accountId) throw new Error("Không đọc được tài khoản của khách sạn nên chưa ghi nền đã gửi Channex.");
   const rows: (OutboxRowIn & { status: string; sent_at: string })[] = [
-    ...availability.map((v) => ({ hotel_id: hotelId, account_id: ACCOUNT_ID, kind: "availability", dedupe_key: `availability|${v.room_type_id}|${v.date}`, payload: v as unknown as Record<string, unknown>, status: "sent", sent_at: new Date().toISOString() })),
-    ...restrictions.map((v) => ({ hotel_id: hotelId, account_id: ACCOUNT_ID, kind: "restrictions", dedupe_key: `restrictions|${v.rate_plan_id}|${v.date}`, payload: v as unknown as Record<string, unknown>, status: "sent", sent_at: new Date().toISOString() })),
+    ...availability.map((v) => ({ hotel_id: hotelId, account_id: accountId, kind: "availability", dedupe_key: `availability|${v.room_type_id}|${v.date}`, payload: v as unknown as Record<string, unknown>, status: "sent", sent_at: new Date().toISOString() })),
+    ...restrictions.map((v) => ({ hotel_id: hotelId, account_id: accountId, kind: "restrictions", dedupe_key: `restrictions|${v.rate_plan_id}|${v.date}`, payload: v as unknown as Record<string, unknown>, status: "sent", sent_at: new Date().toISOString() })),
   ];
   if (!rows.length) return;
   const run = async () => {
@@ -293,6 +302,20 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
     }
     return { sent: 0, pending: await countPendingOutbox(hotelId).catch(() => 0), failed: 0, channels: [] };
   }
+  // AUDIT1222: route sync nay bat dang nhap + quyen toa. Chua dang nhap
+  // thi dung truoc khi nhan viec (claim) — khong de dong hang doi bi cong
+  // attempts oan roi chet sau 5 lan chi vi phien dang nhap het han.
+  const authHeaders = await sessionAuthHeaders();
+  if (!authHeaders.Authorization) {
+    return { sent: 0, pending: await countPendingOutbox(hotelId).catch(() => 0), failed: 0, channels: [], error: "Bạn chưa đăng nhập nên chưa gửi được lên Channex." };
+  }
+  // Chip hang doi quet moi toa da ket noi, ke ca toa nguoi nay khong duoc
+  // phan quyen — toa do de nguoi duoc phan quyen (hoac may chu) gui, khong
+  // nhan viec o day roi bi route chan va cong attempts oan.
+  const { data: canAccess, error: accessErr } = await supabase.rpc("auth_can_access_hotel", { p_hotel_id: hotelId });
+  if (accessErr || canAccess !== true) {
+    return { sent: 0, pending: 0, failed: 0, channels: [] };
+  }
   lastDrainAt.set(hotelId, Date.now());
   // CHANCERT5: hoi phuc sending ket (locked_at null/qua 5 phut) truoc khi
   // xet luot tuoi; truoc day trinh duyet khong hoi phuc nen hang doi ket mai.
@@ -357,8 +380,8 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
 
   const res = await fetch("/api/channex/sync", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ propertyId, availability, restrictions }),
+    headers: { "Content-Type": "application/json", ...authHeaders },
+    body: JSON.stringify({ hotelId, propertyId, availability, restrictions }),
   });
   const data = await res.json().catch(() => null);
 
@@ -377,10 +400,11 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
     r.kind === "availability" ? avErr ?? errMsg : reErr ?? errMsg;
   // CHANCERT1: luu ma task tung luot gui de dien form chung nhan + bang chung gioi han toc do.
   try {
-    const runRows = (["availability", "restrictions"] as const)
+    const accountId = await hotelAccountId(hotelId);
+    const runRows = !accountId ? [] : (["availability", "restrictions"] as const)
       .filter((k) => rows.some((r) => r.kind === k))
       .map((k) => ({
-        hotel_id: hotelId, account_id: ACCOUNT_ID, kind: k,
+        hotel_id: hotelId, account_id: accountId, kind: k,
         task_ids: (k === "availability" ? data?.availabilityTaskIds : data?.restrictionsTaskIds) ?? [],
         values_count: (k === "availability" ? data?.availabilityValues : data?.restrictionsValues) ?? rows.filter((r) => r.kind === k).length,
         api_calls: (k === "availability" ? data?.availabilityCalls : data?.restrictionsCalls) ?? 0,

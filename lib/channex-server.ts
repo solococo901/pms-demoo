@@ -1,3 +1,4 @@
+// AUDIT1222-20261221 — ma tai khoan lay tu hotels (khong tin ma demo cu trong channel_connections); property_id ghi de gia tri hang doi.
 // AUDIT1221-20261221 — don doi ngay gui lai ca dem cu; hom nay gio VN.
 // CHANCERT5-20261221 — hoi phuc sending ket ke ca locked_at null, dedupe tich luy.
 // CHANCERT4-20261221 — may chu gop tung truong, chi xoa/gui dung ID da nhan, dedupe tung truong.
@@ -277,9 +278,16 @@ export async function loadConnectedHotels(svc: SupabaseClient): Promise<HotelCon
     .eq("status", "connected")
     .not("external_property_id", "is", null);
   if (error) throw new Error(error.message);
+  // AUDIT1222: dong ket noi cu co the mang ma tai khoan demo ghi thang —
+  // tai khoan chuan la hotels.account_id cua dung toa.
+  const hotelIds = [...new Set((data ?? []).map((r: any) => r.hotel_id as string))];
+  const { data: hotelRows } = hotelIds.length
+    ? await svc.from("hotels").select("id, account_id").in("id", hotelIds)
+    : { data: [] as { id: string; account_id: string }[] };
+  const accountByHotel = new Map((hotelRows ?? []).map((h: any) => [h.id as string, h.account_id as string]));
   return (data ?? []).map((r: any) => ({
     hotelId: r.hotel_id as string,
-    accountId: r.account_id as string,
+    accountId: accountByHotel.get(r.hotel_id as string) ?? (r.account_id as string),
     propertyId: r.external_property_id as string,
     settings: (r.settings ?? {}) as Record<string, unknown>,
   }));
@@ -966,7 +974,7 @@ export async function drainOutboxServer(svc: SupabaseClient) {
           const prev = mergedKind.get(key);
           mergedKind.set(key, prev ? mergeChannexPayloads(prev, pl) : { ...pl });
         }
-        const values = compressChannexValues([...mergedKind.values()].map((pl) => ({ property_id: conn.propertyId, ...pl })));
+        const values = compressChannexValues([...mergedKind.values()].map((pl) => ({ ...pl, property_id: conn.propertyId }))); // AUDIT1222
         let reply: ChannexReply | null = null;
         let networkError: string | null = null;
         try {
@@ -985,7 +993,7 @@ export async function drainOutboxServer(svc: SupabaseClient) {
         // CHANCERT1: ghi ma task/bang chung 429 tung luot (loi thi bo qua).
         try {
           await svc.from("channex_sync_runs").insert({
-            hotel_id: conn.hotelId, account_id: "11111111-1111-1111-1111-111111111111", kind,
+            hotel_id: conn.hotelId, account_id: conn.accountId, kind,
             task_ids: (reply?.json?.data ?? []).map((t: any) => String(t?.id ?? "")).filter(Boolean),
             values_count: kindRows.length, api_calls: 1,
             status: reply && reply.status >= 200 && reply.status < 300 ? "sent" : reply?.status === 429 ? "rate_limited" : "failed",

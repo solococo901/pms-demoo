@@ -1,5 +1,6 @@
 "use client";
 
+// AUDIT1222-20261221 — gui token dang nhap + hotelId cho route sync; ma tai khoan lay tu toa, bo ma demo.
 // CHANCERT4-20261221 — full sync ghi nen da gui de luu y het khong gui trung.
 // CHANCERT1-20261221 — hien + luu ma task full sync de dien form chung nhan.
 // CHANNEW1 — nghe su kien thiet lap xong de mo nut dong bo ngay, khong can tai lai trang.
@@ -9,6 +10,7 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
+import { hotelAccountId, sessionAuthHeaders } from "@/lib/current-account"; // AUDIT1222-20261221
 import { useParams } from "next/navigation";
 import { addDaysStr, computeChannexValues, isoDay } from "@/lib/channex-compute";
 import { connectedChannelCodes, stampSyncTimes, recordChannexSentBaseline } from "@/lib/channex-outbox";
@@ -51,8 +53,8 @@ export default function ChannexSync() {
       const { availability, restrictions } = await computeChannexValues(dates, HOTEL_ID);
       const res = await fetch("/api/channex/sync", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ propertyId, availability, restrictions }),
+        headers: { "Content-Type": "application/json", ...(await sessionAuthHeaders()) },
+        body: JSON.stringify({ hotelId: HOTEL_ID, propertyId, availability, restrictions }),
       });
       const data = await res.json();
       if (!data.ok) {
@@ -72,9 +74,10 @@ export default function ChannexSync() {
         // CHANCERT4: nen da gui cho dedupe tung truong o hang doi.
         try { await recordChannexSentBaseline(HOTEL_ID, availability, restrictions); } catch { /* khong chan dong bo */ }
         try {
-          await supabase.from("channex_sync_runs").insert([
-            { hotel_id: HOTEL_ID, account_id: "11111111-1111-1111-1111-111111111111", kind: "availability", task_ids: data.availabilityTaskIds ?? [], values_count: data.availabilityValues ?? 0, api_calls: data.availabilityCalls ?? 0, status: "sent" },
-            { hotel_id: HOTEL_ID, account_id: "11111111-1111-1111-1111-111111111111", kind: "restrictions", task_ids: data.restrictionsTaskIds ?? [], values_count: data.restrictionsValues ?? 0, api_calls: data.restrictionsCalls ?? 0, status: "sent" },
+          const accountId = await hotelAccountId(HOTEL_ID);
+          if (accountId) await supabase.from("channex_sync_runs").insert([
+            { hotel_id: HOTEL_ID, account_id: accountId, kind: "availability", task_ids: data.availabilityTaskIds ?? [], values_count: data.availabilityValues ?? 0, api_calls: data.availabilityCalls ?? 0, status: "sent" },
+            { hotel_id: HOTEL_ID, account_id: accountId, kind: "restrictions", task_ids: data.restrictionsTaskIds ?? [], values_count: data.restrictionsValues ?? 0, api_calls: data.restrictionsCalls ?? 0, status: "sent" },
           ]);
         } catch { /* chua chay SQL 63 */ }
         if (data.warningCount > 0) {
