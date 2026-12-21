@@ -1,5 +1,6 @@
 "use client";
 
+// CHANCERT1-20261221 — hien + luu ma task full sync de dien form chung nhan.
 // CHANNEW1 — nghe su kien thiet lap xong de mo nut dong bo ngay, khong can tai lai trang.
 // Tinh gia tri bang lib/channex-compute (dung chung voi hang doi tu dong) cho cua so 30 ngay tu hom nay, gui qua /api/channex/sync.
 // Doi sang token toi gian 2026-11-21.
@@ -46,7 +47,7 @@ export default function ChannexSync() {
     try {
       const start = isoDay(new Date());
       const dates = Array.from({ length: days }, (_, i) => addDaysStr(start, i));
-      const { availability, restrictions } = await computeChannexValues(dates);
+      const { availability, restrictions } = await computeChannexValues(dates, HOTEL_ID);
       const res = await fetch("/api/channex/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -65,8 +66,14 @@ export default function ChannexSync() {
         );
       } else {
         setMsg(
-          `Đã đồng bộ lên Channex (${data.env}): ${data.availabilitySent} giá trị tồn phòng + ${data.restrictionsSent} giá trị giá/restrictions, cho ${days} ngày từ ${start}.`
+          `Đã đồng bộ lên Channex (${data.env}): ${data.availabilityValues ?? data.availabilitySent} giá trị tồn phòng (${data.availabilityCalls ?? "?"} lệnh) + ${data.restrictionsValues ?? data.restrictionsSent} giá trị giá/restrictions (${data.restrictionsCalls ?? "?"} lệnh), cho ${days} ngày từ ${start}. Mã task tồn: ${(data.availabilityTaskIds ?? []).join(", ") || "—"}. Mã task giá/hạn chế: ${(data.restrictionsTaskIds ?? []).join(", ") || "—"}.`
         );
+        try {
+          await supabase.from("channex_sync_runs").insert([
+            { hotel_id: HOTEL_ID, account_id: "11111111-1111-1111-1111-111111111111", kind: "availability", task_ids: data.availabilityTaskIds ?? [], values_count: data.availabilityValues ?? 0, api_calls: data.availabilityCalls ?? 0, status: "sent" },
+            { hotel_id: HOTEL_ID, account_id: "11111111-1111-1111-1111-111111111111", kind: "restrictions", task_ids: data.restrictionsTaskIds ?? [], values_count: data.restrictionsValues ?? 0, api_calls: data.restrictionsCalls ?? 0, status: "sent" },
+          ]);
+        } catch { /* chua chay SQL 63 */ }
         if (data.warningCount > 0) {
           setWarnings(
             (data.warnings ?? []).map((w: unknown) =>

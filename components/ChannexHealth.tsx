@@ -1,4 +1,5 @@
 "use client";
+// CHANCERT1-20261221 — hien ma task Channex gan nhat de dien form chung nhan.
 // HEALTHPAGE2-20261221 — components/ChannexHealth.tsx
 // Suc khoe he thong theo toa dang chon tren trang Kenh ban: hang doi/lỗi
 // kenh, tu dong hoa may chu, kiem dem, email, sao luu. Trang thai doc tu
@@ -47,6 +48,7 @@ type Health = {
   lastEmailFailedAt: string | null;
   emailUnknown: boolean;
   lastActivityAt: string | null;
+  syncRuns: { kind: string; taskIds: string[]; values: number; calls: number; status: string; at: string }[];
 };
 
 type Tone = "green" | "yellow" | "red";
@@ -108,7 +110,7 @@ export default function ChannexHealth() {
     const since7d = new Date(Date.now() - 7 * 86400000).toISOString();
     const [
       hotel, outPending, outSending, outFailed, inboxPending, inboxAlert, inboxFailed,
-      lastInbox, alerts, conn, lastRun, emailFailed, emailWaiting, lastSent, lastFailed, lastActivity,
+      lastInbox, alerts, conn, lastRun, emailFailed, emailWaiting, lastSent, lastFailed, lastActivity, syncRuns,
     ] = await Promise.all([
       supabase.from("hotels").select("name, business_date, timezone").eq("id", HOTEL_ID).maybeSingle(),
       countOf("channex_outbox", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "pending")),
@@ -133,6 +135,8 @@ export default function ChannexHealth() {
         .order("updated_at", { ascending: false }).limit(1).maybeSingle(),
       supabase.from("audit_logs").select("created_at").eq("hotel_id", HOTEL_ID)
         .order("created_at", { ascending: false }).limit(1).maybeSingle(),
+      supabase.from("channex_sync_runs").select("kind, task_ids, values_count, api_calls, status, created_at")
+        .eq("hotel_id", HOTEL_ID).order("created_at", { ascending: false }).limit(10),
     ]);
     const settings = (conn.data?.settings ?? {}) as Record<string, unknown>;
     setHealth({
@@ -160,6 +164,10 @@ export default function ChannexHealth() {
       lastEmailFailedAt: (lastFailed.data?.updated_at as string | undefined) ?? null,
       emailUnknown: !!(emailFailed.error || emailWaiting.error || lastSent.error || lastFailed.error),
       lastActivityAt: (lastActivity.data?.created_at as string | undefined) ?? null,
+      syncRuns: ((syncRuns.data ?? []) as any[]).map((r) => ({
+        kind: r.kind, taskIds: r.task_ids ?? [], values: r.values_count ?? 0,
+        calls: r.api_calls ?? 0, status: r.status, at: r.created_at,
+      })),
     });
     setUpdatedAt(new Date());
   }, [HOTEL_ID]);
@@ -300,6 +308,9 @@ export default function ChannexHealth() {
                 `Hàng đợi gửi giá/tồn: ${health.outPending} chờ${health.outSending ? `, ${health.outSending} đang gửi` : ""}${health.outFailed ? `, ${health.outFailed} lỗi hẳn` : ""}.`,
                 `Hộp thư đơn kênh: ${health.inboxPending} chờ${health.inboxAlert ? `, ${health.inboxAlert} cần xử lý tay` : ""}${health.inboxFailed ? `, ${health.inboxFailed} đang thử lại` : ""}.`,
                 `Nhận đơn kênh gần nhất: ${relTime(health.lastReceivedAt)}. Gửi giá/tồn gần nhất: ${relTime(health.lastSyncAt)}.`,
+                health.syncRuns.length
+                  ? "Mã task gần nhất (điền form chứng nhận): " + health.syncRuns.slice(0, 4).map((r) => `${r.kind === "availability" ? "Tồn" : "Giá/hạn chế"} ${r.values} giá trị/${r.calls} lệnh ${r.status}: ${r.taskIds.join(", ") || "—"}`).join(" · ")
+                  : "Chưa có mã task nào được lưu (chạy SQL 63 rồi đồng bộ lại).",
               ]
             )}
             {section(
