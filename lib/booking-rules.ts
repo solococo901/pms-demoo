@@ -1,3 +1,5 @@
+// AUDIT1223-20261221 — ban booking-rules dong bo wizard: co stopSellError + arrival/departureError.
+// STOPSYN1-20261219 — dong ban theo goi (rate_prices.stop_sell) chan tao/sua/gia han/keo-tha; don cu giu nguyen dem cu khong bi chan nguoc.
 // CURR3-20261218 — thue/chia tien/thong bao tien theo tien te khach san (VND nguyen, USD 2 le nua len).
 // MVP1B-20261218 — tien kenh ghi du ca khi dieu chinh giam lam thua (so du am cho xu ly), phat sinh sau tra phong, lien ket don gia han.
 // FREEZE2-20261217 — Split Cloudbeds co ban: Quick Edit moi cua, Override, tra toan ky khong huy doan sau.
@@ -572,7 +574,7 @@ export function channelPreservedBreakdown(booking: Reservation, newCheckIn: stri
 // ---------- o toi thieu / toi da ----------
 
 /** Han che o toi thieu / toi da theo goi gia + ngay (tu rate_prices). Khoa: `${planId}|${date}`. */
-export type StayRestriction = { minStay?: number; maxStay?: number; cta?: boolean; ctd?: boolean };
+export type StayRestriction = { minStay?: number; maxStay?: number; cta?: boolean; ctd?: boolean; stopSell?: boolean }; // STOPSYN1-20261219
 export type StayRestrictions = Record<string, StayRestriction>;
 
 /** Kiem tra so dem theo han che cua ngay nhan phong. Tra ve loi neu vi pham. */
@@ -614,6 +616,26 @@ export function departureError(
   if (existingCheckOut === checkOut) return undefined;
   if (restrictions?.[`${planId}|${checkOut}`]?.ctd)
     return `Ngày ${fmtDateShort(checkOut)} đã đóng ngày đi (CTD) — khách không được trả phòng vào ngày này.`;
+  return undefined;
+}
+
+/** STOPSYN1-20261219: dem nao cua goi dang dong ban (rate_prices.stop_sell) thi khong dat duoc dem do.
+    Dem da nam trong don cu (existingCheckIn..existingCheckOut) khong chan nguoc — chi chan dem MOI,
+    giong CTA/CTD: han che dat sau khi don da co khong lam don cu sai. */
+export function stopSellError(
+  restrictions: StayRestrictions | undefined,
+  planId: string,
+  checkIn: string,
+  checkOut: string,
+  existingCheckIn?: string,
+  existingCheckOut?: string,
+): string | undefined {
+  if (!restrictions || !planId) return undefined;
+  for (const d of stayDates(checkIn, checkOut)) {
+    if (existingCheckIn && existingCheckOut && existingCheckIn <= d && d < existingCheckOut) continue;
+    if (restrictions[`${planId}|${d}`]?.stopSell)
+      return `Đêm ${fmtDateShort(d)} đang đóng bán theo gói giá này — mở bán lại ở Lịch giá / Chặn phòng & Đóng bán rồi đặt, hoặc chọn gói/kênh khác.`;
+  }
   return undefined;
 }
 
@@ -687,6 +709,8 @@ export function validateCreate(
   if (arrErr) return { ...fail(arrErr), breakdown };
   const depErr = departureError(input.restrictions, input.plan.id, input.checkOut, input.existingCheckOut);
   if (depErr) return { ...fail(depErr), breakdown };
+  const stopErr = stopSellError(input.restrictions, input.plan.id, input.checkIn, input.checkOut, input.existingCheckIn, input.existingCheckOut); // STOPSYN1-20261219
+  if (stopErr) return { ...fail(stopErr), breakdown };
   if (input.roomNumber) {
     const room = input.data.rooms.find((rm) => rm.number === input.roomNumber);
     if (!room) return { ...fail(`Không tìm thấy phòng ${input.roomNumber}.`), breakdown };
@@ -907,6 +931,8 @@ export function validateExtend(
   if (stayErr) return fail(stayErr);
   const depErr = departureError(restrictions, plan.id, newCheckOut);
   if (depErr) return fail(depErr);
+  const stopErr = stopSellError(restrictions, plan.id, booking.checkOut, newCheckOut); // STOPSYN1-20261219: chi dem them
+  if (stopErr) return fail(stopErr);
   if (breakdown.grandTotal <= 0)
     return fail(`Tiền các đêm thêm đang là ${formatMoneyExact(0, opts?.currency)} — kiểm tra lại giá ở Lịch giá rồi gia hạn.`);
   // CASE20FIX-20261213: dem them phai qua CA 2 lop — ton loai phong
@@ -1779,6 +1805,13 @@ export function validateDrop(
   if (!crossType && newCheckOut !== booking.checkOut) {
     const depErr = departureError(restrictions, booking.ratePlanId, newCheckOut);
     if (depErr) return fail(depErr);
+  }
+  // STOPSYN1-20261219: keo sang dem moi ma goi dang dong ban thi chan;
+  // doi phong giu nguyen ngay (dem cu) khong chan. Keo sang loai khac:
+  // goi dich chua biet o day nen khong kiem tra duoc (cho goi keo kiem tra lai).
+  if (!crossType) {
+    const stopErr = stopSellError(restrictions, booking.ratePlanId, newCheckIn, newCheckOut, booking.checkIn, booking.checkOut);
+    if (stopErr) return fail(stopErr);
   }
   // Kiem tra ton theo loai cua phong dich, khong theo loai cu cua don.
   const target = roomFits(data, room, room.roomTypeId, newCheckIn, newCheckOut, booking.id);

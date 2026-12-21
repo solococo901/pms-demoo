@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1222-20261221 — xoa gia (hoan tac) giu han che: price=NULL thay vi xoa ca dong rate_prices.
 // CHANCERT5-20261221 — nhap bulk giu qua kenh/tab/che do/khoang ngay, 1 nut luu ca dot + 1 lan xep hang Channex.
 // VERCELFIX2-20261221 — ban bulk moi nhat (STOPSYN1+BULKFIX2+CHANPART2+CURR3): pending Promise<boolean>, het loi TS2345 boolean/void khi build Vercel.
 // STOPSYN1-20261219 — mo ban go CA dong theo kenh + dong theo goi trong 1 lan; dong ban ngay chi dong theo goi van tao ban ghi dong theo kenh; mo 1 kenh OTA khi dang dong ca loai phong thi tach giu cac kenh con lai.
@@ -438,39 +439,48 @@ export default function BulkRatesPage() {
   }
 
   function clearPrice(planId: string, date: string) {
-    const plan = plans.find((p) => p.id === planId);
+    const plan = (plansRef.current.length ? plansRef.current : plans).find((p) => p.id === planId);
     if (!plan) return;
     // Goi suy ra: xoa gia sua tay de o ve lai gia suy ra; goi goc: xoa gia luon.
+    // AUDIT1222: dong bo ca ref (CHANCERT5) — chi doi state thi priceForCell
+    // doc ref cu, gia vua xoa van hien lai trong cung phien.
     if (plan.derivedFromId) {
-      setOverrides((prev) => {
-        const next = { ...prev };
-        delete next[keyOf(planId, date)];
-        return next;
-      });
+      const next = { ...overridesRef.current };
+      delete next[keyOf(planId, date)];
+      overridesRef.current = next;
+      setOverrides(next);
     } else {
-      setPlans((prev) => prev.map((p) => {
+      plansRef.current = (plansRef.current.length ? plansRef.current : plans).map((p) => {
         if (p.id !== planId) return p;
         const next = { ...p.prices };
         delete next[date];
         return { ...p, prices: next };
-      }));
-    }
-    supabase
-      .from("rate_prices")
-      .delete()
-      .eq("rate_plan_id", planId)
-      .eq("date", date)
-      .then(({ error }) => {
-        if (error) setDbError("Xoá giá không thành công: " + error.message);
-        else {
-          setStoredPrices((prev) => {
-            const next = { ...prev };
-            delete next[keyOf(planId, date)];
-            return next;
-          });
-          queueChannexDates([date], HOTEL_ID, { ratePlanIds: [planId] });
-        }
       });
+      setPlans(plansRef.current);
+    }
+    // AUDIT1222: o con han che (dong ban/min/max/CTA/CTD) thi chi xoa gia
+    // (price = NULL, giu nguyen han che) — xoa ca dong se mat luon han che.
+    // Khong han che moi xoa dong nhu cu.
+    const r = restrictionsRef.current[keyOf(planId, date)] ?? {};
+    const hasRestriction = !!r.stopSell || r.minStay != null || r.maxStay != null || !!r.cta || !!r.ctd;
+    const write = hasRestriction
+      ? supabase.from("rate_prices").upsert({
+          rate_plan_id: planId, date, price: null,
+          min_stay: r.minStay ?? null, max_stay: r.maxStay ?? null,
+          stop_sell: !!r.stopSell, cta: !!r.cta, ctd: !!r.ctd,
+        })
+      : supabase.from("rate_prices").delete().eq("rate_plan_id", planId).eq("date", date);
+    write.then(({ error }) => {
+      if (error) setDbError("Xoá giá không thành công: " + error.message);
+      else {
+        const next = { ...storedPricesRef.current };
+        if (hasRestriction) next[keyOf(planId, date)] = null;
+        else delete next[keyOf(planId, date)];
+        storedPricesRef.current = next;
+        setStoredPrices(next);
+        queueChannexDates([date], HOTEL_ID, { ratePlanIds: [planId] });
+      }
+    });
   }
 
   // ---------- goi chuan cua kenh ----------

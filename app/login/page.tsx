@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1222-20261221 — dang nhap xong quay lai trang trong ?next= (vd trang in folio) neu la duong dan noi bo an toan.
 
 // NATEUI27 — app/login/page.tsx (trang dang nhap, theo mau CityHouse cua Vos)
 // Mau thuong hieu GIU NGUYEN (nen be #f7f3ed, nut navy #1b2a4a, vien am #e5ddd3) — chi mau chu ve token (nhin y het).
@@ -30,7 +31,14 @@ export default function LoginPage() {
       setBusy(false);
       return;
     }
-    router.replace("/");
+    // AUDIT1222-20261221: quay lai trang da yeu cau (?next=/print/folio/...)
+    // chi khi la duong dan noi bo — chan //ten-mien-ngoai va vong lap /login.
+    const next = new URLSearchParams(window.location.search).get("next");
+    const safeNext =
+      next && (next === "/" || /^\/[^/\\]/.test(next)) && !next.startsWith("/login")
+        ? next
+        : "/";
+    router.replace(safeNext);
   }
 
   return (

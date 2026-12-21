@@ -1,5 +1,7 @@
 "use client";
-// CHANPART1-20261219 — max-stay 0/trong = bo gioi han.
+// AUDIT1222-20261221 — xoa gia 1 o giu han che (price=NULL), khong xoa ca dong rate_prices.
+// STOPSYN1-20261219 — dong theo goi (rate_prices.stop_sell) va dong theo kenh (inventory_blocks) hien/mo dong bo: tab theo kenh + Cap nhat nhanh + popover deu tinh ca 2, mo ban go ca 2 (dong ca loai phong thi tach giu cac kenh con lai).
+// CHANPART2-20261219 — max-stay 0/trong = bo gioi han, delta dung goi da sua.
 // NOMINUS2-20261217 — thu nhap dau tru o gia/so dem thi o do + khoa luu toi khi xoa trong o.
 // REG40FIX-20261216 — % kenh <=-100 bi chan, nhan am dung, ton thua ro rang.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh + map split fields.
@@ -419,7 +421,7 @@ export default function RatesCalendar() {
       return false;
     }
     setStoredPrices((prev) => ({ ...prev, [keyOf(planId, date)]: price }));
-    queueChannexDates([date]);
+    queueChannexDates([date], HOTEL_ID, { ratePlanIds: [planId] });
     return true;
   }
 
@@ -471,34 +473,42 @@ export default function RatesCalendar() {
       }));
     }
     markDirty(plan.channelCode);
-    supabase
-      .from("rate_prices")
-      .delete()
-      .eq("rate_plan_id", planId)
-      .eq("date", date)
-      .then(({ error }) => {
-        if (error) setDbError("Xoá giá không thành công: " + error.message);
-        else {
-          queueChannexDates([date]);
-          setStoredPrices((prev) => {
-            const next = { ...prev };
-            delete next[keyOf(planId, date)];
-            return next;
+    // AUDIT1222: o con han che (dong ban/min/max/CTA/CTD) thi chi xoa gia
+    // (price = NULL, giu nguyen han che) — xoa ca dong se mat luon han che.
+    // Khong han che moi xoa dong nhu cu.
+    const r = restrictions[keyOf(planId, date)] ?? {};
+    const hasRestriction = !!r.stopSell || r.minStay != null || r.maxStay != null || !!r.cta || !!r.ctd;
+    const write = hasRestriction
+      ? supabase.from("rate_prices").upsert({
+          rate_plan_id: planId, date, price: null,
+          min_stay: r.minStay ?? null, max_stay: r.maxStay ?? null,
+          stop_sell: !!r.stopSell, cta: !!r.cta, ctd: !!r.ctd,
+        })
+      : supabase.from("rate_prices").delete().eq("rate_plan_id", planId).eq("date", date);
+    write.then(({ error }) => {
+      if (error) setDbError("Xoá giá không thành công: " + error.message);
+      else {
+        queueChannexDates([date], HOTEL_ID, { ratePlanIds: [planId] });
+        setStoredPrices((prev) => {
+          const next = { ...prev };
+          if (hasRestriction) next[keyOf(planId, date)] = null;
+          else delete next[keyOf(planId, date)];
+          return next;
+        });
+        if (oldPrice !== undefined) {
+          const { chName, typeName, dateShort } = priceLogLabel(plan, date);
+          writeAuditLog({
+            hotelId: HOTEL_ID,
+            accountId: ACCOUNT_ID,
+            action: "price_updated",
+            entityType: "rate_price",
+            entityId: planId,
+            summary: `Xoá giá ${typeName} · ${chName} · ${dateShort} (giá cũ ${fmt(oldPrice)})`,
+            details: { planId, date, oldPrice, newPrice: null, channelCode: plan.channelCode, roomTypeId: plan.roomTypeId },
           });
-          if (oldPrice !== undefined) {
-            const { chName, typeName, dateShort } = priceLogLabel(plan, date);
-            writeAuditLog({
-              hotelId: HOTEL_ID,
-              accountId: ACCOUNT_ID,
-              action: "price_updated",
-              entityType: "rate_price",
-              entityId: planId,
-              summary: `Xoá giá ${typeName} · ${chName} · ${dateShort} (giá cũ ${fmt(oldPrice)})`,
-              details: { planId, date, oldPrice, newPrice: null, channelCode: plan.channelCode, roomTypeId: plan.roomTypeId },
-            });
-          }
         }
-      });
+      }
+    });
   }
 
   function setRestriction(planId: string, date: string, patch: Restriction) {
@@ -521,7 +531,7 @@ export default function RatesCalendar() {
 
   function pushToChannex(code: string) {
     // Day thay doi vao hang doi Channex ngay de gui di trong vai giay.
-    queueChannexDates(days, HOTEL_ID);
+    queueChannexDates(days, HOTEL_ID, { ratePlanIds: plans.filter((p) => p.channelCode === code).map((p) => p.id) });
     setDirtyChannels((prev) => {
       const next = new Set(prev);
       next.delete(code);
@@ -533,6 +543,72 @@ export default function RatesCalendar() {
     queueChannexDates(days, HOTEL_ID);
     setDirtyChannels(new Set());
     showToast("Đã đẩy thay đổi lên Channex — đang đồng bộ.");
+  }
+
+  // STOPSYN1-20261219: 2 cap dong ban tach bach nhu Cloudbeds — theo GOI
+  // (rate_prices.stop_sell cua goi chuan kenh x loai) va theo KENH
+  // (inventory_blocks). Moi cho hien/mo ban phai tinh CA HAI.
+  function planStopSellOn(channelCode: string, roomTypeId: string, date: string): boolean {
+    const plan = standardPlanFor(channelCode, roomTypeId);
+    return !!plan && !!restrictions[keyOf(plan.id, date)]?.stopSell;
+  }
+  function closedOn(channelCode: string, roomTypeId: string, date: string) {
+    return {
+      ib: inventoryBlockOn(invBlocks, channelCode, roomTypeId, date),
+      plan: planStopSellOn(channelCode, roomTypeId, date),
+    };
+  }
+  // Go dong theo kenh cho dung kenh+loai trong cac ngay da chon (tach block dai).
+  // Block "ca loai phong" (moi kenh): phan ngay duoc mo chi mo cho kenh nay,
+  // cac kenh con lai van dong bang block theo kenh rieng — khong mo nham kenh khac.
+  async function clearInvBlocksFor(channelCode: string, roomTypeId: string, dates: string[]): Promise<boolean> {
+    const dateSet = new Set(dates);
+    const affected = invBlocks.filter(
+      (b) => b.roomTypeId === roomTypeId && dates.some((d) => b.from <= d && d <= b.to) && (b.scope === "room_type" || b.channelCode === channelCode),
+    );
+    if (affected.length === 0) return true;
+    let counter = 0;
+    const segmentsOf = (list: string[]) => {
+      const segs: { from: string; to: string }[] = [];
+      for (const d of list) {
+        const last = segs[segs.length - 1];
+        if (last && addDays(last.to, 1) === d) last.to = d;
+        else segs.push({ from: d, to: d });
+      }
+      return segs;
+    };
+    const inserts: InventoryBlock[] = [];
+    for (const b of affected) {
+      const all = rangeDates(b.from, b.to);
+      const kept = all.filter((d) => !dateSet.has(d));
+      const cleared = all.filter((d) => dateSet.has(d));
+      for (const seg of segmentsOf(kept)) {
+        inserts.push({ ...b, id: `ib-${Date.now()}-${counter++}`, from: seg.from, to: seg.to });
+      }
+      if (b.scope === "room_type") {
+        for (const seg of segmentsOf(cleared)) {
+          for (const c of CHANNELS) {
+            if (c.code === channelCode) continue;
+            inserts.push({ id: `ib-${Date.now()}-${counter++}`, scope: "channel", channelCode: c.code, roomTypeId, from: seg.from, to: seg.to, reason: b.reason });
+          }
+        }
+      }
+    }
+    for (const b of affected) {
+      const { error } = await supabase.from("inventory_blocks").delete().eq("id", b.id);
+      if (error) { setDbError("Mở bán lại (đóng theo kênh) không thành công: " + error.message); return false; }
+    }
+    for (const b of inserts) {
+      const { error } = await supabase.from("inventory_blocks").insert({
+        id: b.id, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
+        scope: b.scope, channel_code: b.channelCode ?? null, room_type_id: b.roomTypeId,
+        from_date: b.from, to_date: b.to, reason: b.reason ?? null,
+      });
+      if (error) { setDbError("Mở bán lại (tách đóng bán) không thành công: " + error.message); return false; }
+    }
+    setInvBlocks((prev) => [...prev.filter((b) => !affected.some((a) => a.id === b.id)), ...inserts]);
+    queueChannexDates(dates, HOTEL_ID, { roomTypeIds: [roomTypeId] });
+    return true;
   }
 
   async function addInvBlock() {
@@ -553,9 +629,10 @@ export default function RatesCalendar() {
     });
     if (error) { setDbError("Lưu đóng bán không thành công: " + error.message); return; }
     setInvBlocks((prev) => [...prev, nb]);
-    queueChannexDates(rangeDates(nb.from, nb.to));
+    queueChannexDates(rangeDates(nb.from, nb.to), HOTEL_ID, { roomTypeIds: [nb.roomTypeId] });
     if (nb.scope === "channel" && nb.channelCode) markDirty(nb.channelCode);
     else CHANNELS.filter((c) => c.type === "ota").forEach((c) => markDirty(c.code));
+    writeAuditLog({ hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "stop_sell_set", entityType: "inventory_block", entityId: nb.id, summary: `Đóng bán theo kênh ${nb.scope === "channel" ? (CHANNELS.find((c) => c.code === nb.channelCode)?.name ?? nb.channelCode) : "Tất cả kênh"} × ${roomTypesDb.find((t) => t.id === nb.roomTypeId)?.name ?? nb.roomTypeId} · ${nb.from} → ${nb.to}`, details: { scope: nb.scope, channelCode: nb.channelCode ?? null, roomTypeId: nb.roomTypeId, from: nb.from, to: nb.to } }); // STOPSYN1-20261219
     setIbReason("");
   }
 
@@ -564,7 +641,10 @@ export default function RatesCalendar() {
     const { error } = await supabase.from("inventory_blocks").delete().eq("id", id);
     if (error) { setDbError("Xoá đóng bán không thành công: " + error.message); return; }
     setInvBlocks((prev) => prev.filter((b) => b.id !== id));
-    if (blk) queueChannexDates(rangeDates(blk.from, blk.to));
+    if (blk) {
+      queueChannexDates(rangeDates(blk.from, blk.to), HOTEL_ID, { roomTypeIds: [blk.roomTypeId] });
+      writeAuditLog({ hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "stop_sell_removed", entityType: "inventory_block", entityId: id, summary: `Mở bán (xoá đóng theo kênh) ${blk.scope === "channel" ? (CHANNELS.find((c) => c.code === blk.channelCode)?.name ?? blk.channelCode) : "Tất cả kênh"} × ${roomTypesDb.find((t) => t.id === blk.roomTypeId)?.name ?? blk.roomTypeId} · ${blk.from} → ${blk.to}`, details: { scope: blk.scope, channelCode: blk.channelCode ?? null, roomTypeId: blk.roomTypeId, from: blk.from, to: blk.to } }); // STOPSYN1-20261219
+    }
   }
 
   // ---------- goi chuan cua kenh ----------
@@ -769,7 +849,7 @@ export default function RatesCalendar() {
     // Dong bo storedPrices ngay (o goi goc doc gia tu day truoc tien — khong xoa thi o van hien gia cu den khi tai lai trang).
     setStoredPrices((prev) => {
       const next = { ...prev };
-      dates.forEach((d) => { delete next[keyOf(plan.id, d)]; });
+      dates.forEach((d) => { const rr = restrictions[keyOf(plan.id, d)] ?? {}; if (rr.stopSell || rr.minStay != null || rr.maxStay != null || rr.cta || rr.ctd) next[keyOf(plan.id, d)] = null; else delete next[keyOf(plan.id, d)]; }); // AUDIT1222
       return next;
     });
     // Xoa gia nhung GIU han che: ngay nao co han che thi ghi price = NULL thay vi xoa dong (xoa dong se mat luon han che).
@@ -794,7 +874,7 @@ export default function RatesCalendar() {
     setQuSaving(false);
     if (dbErr) { setDbError("Xoá giá riêng không thành công: " + dbErr.message); return; }
     markDirty(plan.channelCode);
-    queueChannexDates(dates);
+    queueChannexDates(dates, HOTEL_ID, { ratePlanIds: [plan.id] });
     flashSaved(dates.map((d) => keyOf(plan.id, d)));
     writeAuditLog({
       hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: plan.id,
@@ -954,11 +1034,11 @@ export default function RatesCalendar() {
         if (delErr) { setDbError("Xoá giá không thành công: " + delErr.message); return; }
         setStoredPrices((prev) => {
           const next = { ...prev };
-          dates.forEach((d) => { delete next[keyOf(plan.id, d)]; });
+          dates.forEach((d) => { const rr = restrictions[keyOf(plan.id, d)] ?? {}; if (rr.stopSell || rr.minStay != null || rr.maxStay != null || rr.cta || rr.ctd) next[keyOf(plan.id, d)] = null; else delete next[keyOf(plan.id, d)]; }); // AUDIT1222
           return next;
         });
         markDirty(plan.channelCode);
-        queueChannexDates(dates);
+        queueChannexDates(dates, HOTEL_ID, { ratePlanIds: [plan.id] });
         flashSaved(dates.map((d) => keyOf(plan.id, d)));
         writeAuditLog({
           hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: plan.id,
@@ -999,7 +1079,7 @@ export default function RatesCalendar() {
         return next;
       });
       markDirty(plan.channelCode);
-      queueChannexDates(dates);
+      queueChannexDates(dates, HOTEL_ID, { ratePlanIds: [plan.id] });
       flashSaved(dates.map((d) => keyOf(plan.id, d)));
       writeAuditLog({
         hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: plan.id,
@@ -1017,12 +1097,20 @@ export default function RatesCalendar() {
       if (quKind === "min_stay" && (!/^\d+$/.test(quMinStay.trim()) || Number(quMinStay) < 1)) { setQuError("Số đêm tối thiểu phải là số nguyên từ 1 trở lên."); setQuSaving(false); return; }
       const patch: Restriction = quKind === "stop_sell" ? { stopSell: quStopSell === "on" } : { minStay: Number(quMinStay) }; // NOMINUS2-20261217: da chan <1 o tren, khong kep ve 1
       for (const d of dates) setRestriction(plan.id, d, patch);
+      // STOPSYN1-20261219: mo ban lai phai go CA dong theo kenh (inventory_blocks)
+      // trong khoang nay, khong thi o van dong du goi da mo.
+      if (quKind === "stop_sell" && quStopSell === "off") {
+        const ok = await clearInvBlocksFor(plan.channelCode, plan.roomTypeId, dates);
+        if (!ok) { setQuError("Đã mở đóng theo gói nhưng gỡ đóng theo kênh chưa xong — xem lỗi ở trên rồi thử lại."); setQuSaving(false); return; }
+      }
       flashSaved(dates.map((d) => keyOf(plan.id, d)));
       const label = quKind === "stop_sell"
-        ? (quStopSell === "on" ? `Ngừng bán ${typeName} · ${chName} · ${rangeLabel}` : `Mở bán lại ${typeName} · ${chName} · ${rangeLabel}`)
+        ? (quStopSell === "on" ? `Ngừng bán theo gói ${typeName} · ${chName} · ${rangeLabel}` : `Mở bán lại ${typeName} · ${chName} · ${rangeLabel} (gỡ cả đóng theo gói và theo kênh)`)
         : `Đổi số đêm tối thiểu ${typeName} · ${chName} · ${rangeLabel}: ${patch.minStay} đêm`;
       writeAuditLog({
-        hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: plan.id,
+        hotelId: HOTEL_ID, accountId: ACCOUNT_ID,
+        action: quKind === "stop_sell" ? (quStopSell === "on" ? "stop_sell_set" : "stop_sell_removed") : "price_updated", // STOPSYN1-20261219
+        entityType: "rate_price", entityId: plan.id,
         summary: label,
         details: { planId: plan.id, from, to, days: dates.length, kind: quKind, ...(quKind === "stop_sell" ? { stopSell: quStopSell === "on" } : { minStay: patch.minStay }), channelCode: plan.channelCode, roomTypeId: plan.roomTypeId },
       });
@@ -1037,8 +1125,11 @@ export default function RatesCalendar() {
   async function toggleStopSell(channelCode: string, roomTypeId: string, date: string) {
     const plan = await ensureStandardPlan(channelCode, roomTypeId);
     if (!plan) return;
-    const stopped = !!restrictions[keyOf(plan.id, date)]?.stopSell;
-    setRestriction(plan.id, date, { stopSell: !stopped });
+    const c = closedOn(channelCode, roomTypeId, date); // STOPSYN1-20261219
+    if (c.ib || c.plan) {
+      setRestriction(plan.id, date, { stopSell: false });
+      await clearInvBlocksFor(channelCode, roomTypeId, [date]);
+    } else setRestriction(plan.id, date, { stopSell: true });
     flashSaved([keyOf(plan.id, date)]);
   }
 
@@ -1420,12 +1511,16 @@ export default function RatesCalendar() {
             <button onClick={() => setPopCell(null)} className="rounded-lg px-2 py-1 text-base font-bold text-muted hover:bg-primary-soft">✕</button>
           </div>
           <div className="mt-3 space-y-3 text-sm text-ink">
+            {(() => { const c = closedOn(plan.channelCode, plan.roomTypeId, popCell.date); const closed = !!c.ib || c.plan; const src = c.ib && c.plan ? "đóng theo gói + theo kênh" : c.ib ? "đóng theo kênh" : "đóng theo gói"; return (
             <button
-              onClick={() => setRestriction(plan.id, popCell.date, { stopSell: !r.stopSell })}
-              className={`w-full rounded-lg px-3 py-2 text-left font-semibold ${r.stopSell ? "bg-success text-white" : "bg-danger text-white"}`}
+              onClick={async () => { // STOPSYN1-20261219: mo la go ca 2 cap, dong la dong theo goi
+                if (closed) { setRestriction(plan.id, popCell.date, { stopSell: false }); await clearInvBlocksFor(plan.channelCode, plan.roomTypeId, [popCell.date]); }
+                else setRestriction(plan.id, popCell.date, { stopSell: true });
+              }}
+              className={`w-full rounded-lg px-3 py-2 text-left font-semibold ${closed ? "bg-success text-white" : "bg-danger text-white"}`}
             >
-              {r.stopSell ? "✓ Đang ngừng bán — bấm để mở bán lại" : "Đang bán — bấm để ngừng bán ngày này"}
-            </button>
+              {closed ? `✓ Đang ngừng bán (${src}) — bấm để mở bán lại` : "Đang bán — bấm để ngừng bán theo gói ngày này"}
+            </button> ); })()}
             {([
               { field: "minStay" as const, label: "Ở tối thiểu", cur: r.minStay },
               { field: "maxStay" as const, label: "Ở tối đa", cur: r.maxStay },
@@ -1433,7 +1528,7 @@ export default function RatesCalendar() {
               <label key={field} className="flex items-center gap-2">
                 {label}
                 <input onPaste={popMinus.paste} onBeforeInput={popMinus.beforeInput} onDrop={popMinus.drop} onInput={popMinus.input}
-                  type="number" min={1} placeholder="—" defaultValue={cur ?? ""}
+                  type="text" inputMode="numeric" placeholder={field === "maxStay" ? "0 = bỏ giới hạn" : "—"} defaultValue={cur ?? ""}
                   aria-invalid={popMinus.minusAttempt || popInvalidField === field}
                   onBlur={(e) => {
                     // NOMINUS2-20261217: am/0 hoac toi da < toi thieu thi bao loi, khong luu; de trong = xoa han che.
@@ -1491,7 +1586,10 @@ export default function RatesCalendar() {
         if (quPrice === "") hasChange = quDates.some((d) => priceForCell(plan, d) !== undefined);
         else hasChange = quDates.some((d) => priceForCell(plan, d) !== Number(parsePriceInput(quPrice, currency)));
       } else if (quKind === "stop_sell") {
-        hasChange = quStopSell !== "keep" && quDates.some((d) => !!(restrictions[keyOf(plan.id, d)]?.stopSell) !== (quStopSell === "on"));
+        // STOPSYN1-20261219: dong theo goi tinh rieng; mo ban tinh ca dong theo kenh.
+        hasChange = quStopSell === "on"
+          ? quDates.some((d) => !restrictions[keyOf(plan.id, d)]?.stopSell)
+          : quStopSell === "off" && quDates.some((d) => { const c = closedOn(plan.channelCode, plan.roomTypeId, d); return !!c.ib || c.plan; });
       } else {
         const ms = Number(quMinStay);
         hasChange = /^\d+$/.test(quMinStay.trim()) && ms >= 1 && quDates.some((d) => (restrictions[keyOf(plan.id, d)]?.minStay ?? 1) !== ms);
@@ -1501,7 +1599,9 @@ export default function RatesCalendar() {
     const quInvalid = (quKind === "price" ? isNegativeMoneyText(quPrice) : quKind === "min_stay" ? !(/^\d+$/.test(quMinStay.trim()) && Number(quMinStay) >= 1) : false) || quickMinus.minusAttempt; // NOMINUS2-20261217
     const quDisabled = quSaving || quToEff < quFromEff || !hasChange || quInvalid;
     // So ngay dang ngung ban trong khoang — de hien goi y o tab Ngung ban.
-    const stoppedCount = quDates.filter((d) => restrictions[keyOf(plan.id, d)]?.stopSell).length;
+    const stoppedCount = quDates.filter((d) => { const c = closedOn(plan.channelCode, plan.roomTypeId, d); return !!c.ib || c.plan; }).length; // STOPSYN1-20261219
+    const stoppedPlanCount = quDates.filter((d) => restrictions[keyOf(plan.id, d)]?.stopSell).length;
+    const stoppedChannelCount = quDates.filter((d) => !!inventoryBlockOn(invBlocks, plan.channelCode, plan.roomTypeId, d)).length;
     // Gia tu tinh (khong sua tay) cua o vua bam — de nguoi dung biet gia hien tai la gia tu tinh hay gia sua tay.
     const isDerivedPlan = !!plan.derivedFromId;
     const formulaPrice = isDerivedPlan ? resolvePlanPrice(plan, quick.date, plans, {}, basePeriods, currency) : undefined;
@@ -1597,6 +1697,7 @@ export default function RatesCalendar() {
                     : stoppedCount === quDates.length
                       ? "Hiện tại: đang ngừng bán cả khoảng ngày này."
                       : `Hiện tại: ${stoppedCount}/${quDates.length} ngày đang ngừng bán.`}
+                  {stoppedCount > 0 && ` (đóng theo gói: ${stoppedPlanCount} ngày · đóng theo kênh: ${stoppedChannelCount} ngày — Mở bán lại gỡ cả hai.)`}
                 </p>
               </div>
             )}
@@ -1906,10 +2007,10 @@ export default function RatesCalendar() {
         {ib ? (
           <div className="text-[11px] font-semibold text-muted">
             ĐÓNG BÁN
-            <div className="text-[10px] font-medium">{ib.scope === "channel" ? "(đóng theo kênh)" : "(đóng cả loại phòng)"}</div>
+            <div className="text-[10px] font-medium">{ib.scope === "channel" ? "(đóng theo kênh)" : "(đóng cả loại phòng)"}{r?.stopSell ? " + theo gói" : ""}</div>
           </div>
         ) : r?.stopSell ? (
-          <div className="text-[11px] font-semibold text-danger">ĐÓNG BÁN</div>
+          <div className="text-[11px] font-semibold text-danger">ĐÓNG BÁN<div className="text-[10px] font-medium">(đóng theo gói)</div></div>
         ) : (
           <>
             <div className={`text-[12px] tabular-nums ${priceWeightCls} ${priceTextCls}`}>
@@ -1953,7 +2054,7 @@ export default function RatesCalendar() {
     }
     setPlans((prev) => prev.map((p) => (ids.includes(p.id) ? { ...p, formulaId } : p)));
     markDirty(channelCode);
-    queueChannexDates(days);
+    queueChannexDates(days, HOTEL_ID, { ratePlanIds: ids });
     const chName = CHANNELS.find((c) => c.code === channelCode)?.name ?? channelCode;
     await writeAuditLog({
       hotelId: HOTEL_ID,
@@ -2183,15 +2284,17 @@ export default function RatesCalendar() {
                 </div>
                 {days.map((date, i) => {
                   const n = left[i] ?? 0;
-                  const ib = inventoryBlockOn(invBlocks, chCode, t.id, date);
+                  const c = closedOn(chCode, t.id, date); // STOPSYN1-20261219: ca dong theo goi lan theo kenh
+                  const closed = !!c.ib || c.plan;
+                  const src = c.ib && c.plan ? "(gói + kênh)" : c.ib ? "(theo kênh)" : "(theo gói)";
                   return (
                     <div
                       key={date}
                       onClick={() => openInvForCell(chCode, t.id, date)}
-                      className={`cursor-pointer border-b border-l border-[var(--nui-bg)] px-2 py-2 text-center text-[12px] font-semibold tabular-nums hover:bg-primary-soft/70 ${ib ? "bg-danger-soft text-danger" : n <= 0 ? "bg-warning-soft text-danger" : "text-ink"}`}
-                      title={ib ? "Kênh này đang đóng bán ngày này — bấm để xem/xoá đóng bán" : n < 0 ? availabilityTitle(availabilityByType[t.id]?.[i]) : n === 0 ? "Hết phòng — bấm để đóng/mở bán kênh này ngày này" : `Còn ${n} phòng — bấm để đóng bán kênh này ngày này`}
+                      className={`cursor-pointer border-b border-l border-[var(--nui-bg)] px-2 py-2 text-center text-[12px] font-semibold tabular-nums hover:bg-primary-soft/70 ${closed ? "bg-danger-soft text-danger" : n <= 0 ? "bg-warning-soft text-danger" : "text-ink"}`}
+                      title={closed ? `Kênh này đang đóng bán ngày này ${src} — bấm để xem/xoá đóng bán` : n < 0 ? availabilityTitle(availabilityByType[t.id]?.[i]) : n === 0 ? "Hết phòng — bấm để đóng/mở bán kênh này ngày này" : `Còn ${n} phòng — bấm để đóng bán kênh này ngày này`}
                     >
-                      {ib ? <span className="text-[11px]">ĐÓNG BÁN</span> : n < 0 ? `Thừa ${-n}` : n}
+                      {closed ? <span className="text-[11px]">ĐÓNG BÁN<div className="text-[10px] font-medium">{src}</div></span> : n < 0 ? `Thừa ${-n}` : n}
                     </div>
                   );
                 })}

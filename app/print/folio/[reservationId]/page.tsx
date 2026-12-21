@@ -1,4 +1,6 @@
+// AUDIT1222-20261221 — chua dang nhap thi ve /login?next=<trang in nay> (dang nhap xong quay lai dung folio, giu ca tham so loc); staff da dang nhap in binh thuong.
 // POSTFIX1-20261218 — so du am in theo nguon tien thua (kenh khong hoan khach tai quay).
+// STOPLOAD1-20261219 — in Folio nhan tien kenh du khong hoan khach tai quay.
 // FOLIOFIX5-20261216 — in dung Folio/bo loc da chon, tong dong loc + tong Folio chinh xac.
 // FOLIOFIX4-20261216 — in dung Folio/bo loc da chon, AR theo Folio, tien chinh xac, Debit gom VAT.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -10,7 +12,7 @@
 // Tien phong hien 1 dong tong (N dem) — chi tiet tung dem xem o tab Folio.
 "use client";
 import { useEffect, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 import { fetchAllPages } from "@/lib/paged-query"; // FOLIOFIX4-20261216
@@ -58,6 +60,7 @@ const splitNights = (total: number, n: number, checkIn: string, currency = "VND"
 };
 
 export default function FolioPrintPage() {
+  const router = useRouter(); // AUDIT1222-20261221
   const params = useParams();
   const resId = String(params.reservationId ?? "");
   const [hotel, setHotel] = useState<HotelInfo | null>(null);
@@ -77,6 +80,15 @@ export default function FolioPrintPage() {
   useEffect(() => {
     if (!resId) return;
     (async () => {
+      // AUDIT1222-20261221: trang in khong qua khung app/AuthGate nen tu
+      // kiem dang nhap truoc khi tai — chua dang nhap thi ve login va
+      // nho duong quay lai (ke ca ?folio=... cua bo loc in).
+      const { data: sessionData } = await supabase.auth.getSession();
+      if (!sessionData.session) {
+        const next = window.location.pathname + window.location.search;
+        router.replace(`/login?next=${encodeURIComponent(next)}`);
+        return;
+      }
       const { data, error } = await supabase.from("reservations").select("hotel_id, guest_name, check_in, check_out, channel_code, total_amount, paid_amount, status, rate_plan_id, nightly_rates, tax_snapshot, adults, children, channex_booking_id, payment_collector, group_id").eq("id", resId).single();
       if (error || !data) { setError("Không tìm thấy đơn này."); return; }
       setRes(data as ResInfo);
@@ -150,7 +162,7 @@ export default function FolioPrintPage() {
       setFolios(((fo.data ?? []) as { id: string; name: string; created_at?: string }[]).map((f) => ({ id: f.id, name: f.name, createdAt: f.created_at }))); // FREEZE1-20261217
       setArEntries((ar.data ?? []) as any); setTransferred((ar.data ?? []).reduce((a, x: any) => a + Number(x.amount), 0)); setTransferredChannel((ar.data ?? []).filter((a: any) => a.debtor_type === "channel").reduce((a, x: any) => a + Number(x.amount), 0));
     })();
-  }, [resId]);
+  }, [resId, router]);
   if (error) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-danger">{error}</main>;
   if (!res) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-muted">Đang tải folio…</main>;
   const fmt = (n: number) => formatMoneyExact(n, hotel?.currency ?? "VND"); // FOLIOFIX4-20261216

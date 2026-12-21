@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1222-20261221 — khoan thu giong het trong 10 giay phai xac nhan lai moi ghi tiep.
+// STOPLOAD2-20261219 — phat sinh sau tra phong mac dinh ngay lam viec hom nay.
 // POSTFIX1-20261218 — chip thua tien theo nguon (kenh khong hoan khach), phat sinh sau tra phong khong dang phi ngay tuong lai.
 // MVP1B-20261218 — tien kenh ghi du khi dieu chinh giam (thua cho xu ly), phat sinh sau tra phong, lien ket don gia han + tong gop.
 // NOMINUS2-20261217 — thu nhap dau tru thi o do + khoa luu toi khi xoa trong o (khong thanh so duong luu duoc).
@@ -326,6 +328,9 @@ export default function ReservationDetailPage() {
   // FOLIOFIX B6: khoa dong bo chong bam luu 2 lan — state drawerBusy chi
   // doi sau render nen lan bam thu 2 trong cung 1 nhip van thay false.
   const busyRef = useRef(false);
+  // AUDIT1222: khoan thu vua ghi thanh cong trong phien nay (du createdAt
+  // cua dong tra ve co thieu) de chan ghi trung giong het trong 10 giay.
+  const lastPaymentRef = useRef<{ signature: string; at: number } | null>(null);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [invSel, setInvSel] = useState<string[]>([]);
   const [invFolioId, setInvFolioId] = useState<string>("default"); // CASE36FIX-20261215
@@ -904,12 +909,12 @@ export default function ReservationDetailPage() {
         formulaId: row.formula_id ?? undefined,
       }));
       const planIds = new Set(dbPlans.map((p) => p.id));
-      let priceRows: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[] = [];
+      let priceRows: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null; stop_sell: boolean | null }[] = [];
       if (planIds.size > 0) {
         const priceRes = await pagedRows((from, to) =>
           supabase
             .from("rate_prices")
-            .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
+            .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd, stop_sell") // STOPLOAD1-20261219
             .in("rate_plan_id", [...planIds])
             .order("rate_plan_id", { ascending: true })
             .order("date", { ascending: true })
@@ -937,12 +942,13 @@ export default function ReservationDetailPage() {
       setBaseRatePeriods(basePeriods);
       const restr: StayRestrictions = {};
       for (const row of priceRows) {
-        if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd) {
+        if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd || row.stop_sell) { // STOPLOAD1-20261219
           restr[`${row.rate_plan_id}|${row.date}`] = {
             minStay: row.min_stay ?? undefined,
             maxStay: row.max_stay ?? undefined,
             cta: row.cta ?? undefined,
             ctd: row.ctd ?? undefined,
+            stopSell: row.stop_sell ?? undefined, // STOPLOAD1-20261219
           };
         }
       }
@@ -1994,12 +2000,12 @@ export default function ReservationDetailPage() {
     // lai) thi ngay dang phi mac dinh khong duoc vuot ngay lam viec/hom
     // nay — ngay tuong lai se thanh dong "Cho ghi" du da tinh vao no.
     const bizToday = businessDate ?? (todayStr || localToday());
-    const serviceStart = detail.status === "checked_out" ? [[addDays(detail.checkOut, -1), bizToday].sort()[0], detail.checkIn].sort()[1] ?? detail.checkIn : [bizToday, detail.checkIn].sort()[1] ?? detail.checkIn;
+    const serviceStart = detail.status === "checked_out" ? bizToday : [bizToday, detail.checkIn].sort()[1] ?? detail.checkIn; // STOPLOAD2
     setDServiceCategory("room");
     setDService("extra_bed|Giường phụ");
     setDServiceGuest("booker");
     setDDamageConfirmed(false);
-    const start0 = serviceStart < detail.checkOut ? serviceStart : detail.checkIn;
+    const start0 = detail.status === "checked_out" ? serviceStart : serviceStart < detail.checkOut ? serviceStart : detail.checkIn; // STOPLOAD2
     setDServiceStart(start0);
     // POSTFIX1-20261218: phat sinh sau tra phong mac dinh 1 dem dang phi.
     setDServiceEnd(detail.status === "checked_out" ? addDays(start0, 1) : detail.checkOut);
@@ -2035,6 +2041,29 @@ export default function ReservationDetailPage() {
     busyRef.current = true;
     setDrawerBusy(true);
     try {
+      // AUDIT1222: khoan thu giong het (cung folio/so tien/hinh thuc/nguon/
+      // ngay/ghi chu) vua ghi trong 10 giay — hoi lai truoc khi ghi tiep,
+      // tranh bam dup/mo lai ngan ghi trung. Thu 2 khoan giong nhau that
+      // thi xac nhan ro rang moi ghi duoc khoan thu hai.
+      const payDate = dDate || localToday();
+      const paySource = payIsChannel ? "channel" : "counter";
+      const signature = [detail.id, folioId, dAmount, dMethod, paySource, payDate, dNote.trim()].join("|");
+      const nowMs = Date.now();
+      const recentSame = detailExtras.find((f) => {
+        if (f.voided || f.transferId || f.amount <= 0) return false;
+        if (!(f.kind === "payment" || (!f.kind && f.method))) return false;
+        if ((f.folioId ?? roomFolioId) !== folioId) return false;
+        if (Math.abs(f.amount - dAmount) >= 0.01 || f.method !== dMethod || f.date !== payDate) return false;
+        const fSource = f.paymentSource ?? (f.label.startsWith("Kênh trả tiền") ? "channel" : "counter");
+        if (fSource !== paySource || (f.note ?? "").trim() !== dNote.trim()) return false;
+        const createdMs = f.createdAt ? new Date(f.createdAt).getTime() : Number.NaN;
+        return Number.isFinite(createdMs) && nowMs - createdMs >= -1000 && nowMs - createdMs < 10_000;
+      });
+      const lastSame = lastPaymentRef.current?.signature === signature && nowMs - lastPaymentRef.current.at < 10_000;
+      if ((recentSame || lastSame) && !(await askConfirm(
+        `Vừa ghi một khoản thu giống hệt ${fmtM(dAmount)} (${methodName(dMethod)}) vào ${folioName(folioId)} cách đây chưa đầy 10 giây. Ghi thêm một khoản nữa sẽ thành 2 khoản thu giống nhau — đúng là khách/kênh trả thêm một khoản riêng thì xác nhận, nếu bấm nhầm thì huỷ.`,
+        "Đúng, ghi thêm khoản nữa",
+      ))) return;
       const { result, error } = await callFolioRpc("folio_post_payment_atomic", {
         idempotencyKey: drawerIntentKey.current,
         reservationId: detail.id,
@@ -2048,6 +2077,7 @@ export default function ReservationDetailPage() {
       });
       if (error || !result) { showToast("Ghi nhận thanh toán không thành công: " + (error ?? "không có kết quả"), "error"); return; }
       mergeRpcResult(result);
+      lastPaymentRef.current = { signature, at: Date.now() }; // AUDIT1222
       setDrawer("");
       showToast(payIsChannel ? `Đã ghi nhận tiền kênh trả ${fmtM(dAmount)} (${methodName(dMethod)}).` : `Đã ghi nhận thanh toán ${fmtM(dAmount)} (${methodName(dMethod)}).`);
       await loadActivityLogs();
@@ -2170,9 +2200,9 @@ export default function ReservationDetailPage() {
     if (!(dAmount > 0)) { showToast("Giá sản phẩm/dịch vụ phải lớn hơn 0.", "error"); return; }
     if (!Number.isInteger(dServiceQty) || dServiceQty < 1 || dServiceQty > 20) { showToast("Số lượng phải là số nguyên từ 1 đến 20.", "error"); return; }
     if (!dServiceStart || !dServiceEnd) { showToast("Hãy chọn ngày đăng phí và ngày trả.", "error"); return; }
-    if (dServiceStart < minStart) { showToast(postCheckout ? `Ngày đăng phí phải nằm trong kỳ ở ${fmtDate(detail.checkIn)} → ${fmtDate(detail.checkOut)}.` : `Ngày bắt đầu không được trước ${fmtDate(minStart)} (hôm nay/ngày làm việc và ngày đến).`, "error"); return; }
+    if (dServiceStart < minStart) { showToast(postCheckout ? `Ngày đăng phí không được trước ngày đến ${fmtDate(detail.checkIn)}.` : `Ngày bắt đầu không được trước ${fmtDate(minStart)} (hôm nay/ngày làm việc và ngày đến).`, "error"); return; }
     if (dServiceEnd <= dServiceStart) { showToast("Ngày kết thúc phải sau ngày bắt đầu ít nhất 1 đêm.", "error"); return; }
-    if (dServiceEnd > detail.checkOut) { showToast(`Ngày kết thúc không được sau ngày trả phòng ${fmtDate(detail.checkOut)}.`, "error"); return; }
+    if (!postCheckout && dServiceEnd > detail.checkOut) { showToast(`Ngày kết thúc không được sau ngày trả phòng ${fmtDate(detail.checkOut)}.`, "error"); return; } // STOPLOAD2
     // POSTFIX1-20261218: phat sinh da xay ra roi — khong dang phi ngay
     // tuong lai (se thanh "Cho ghi" du da cong vao so no).
     if (postCheckout && addDays(dServiceEnd, -1) > (businessDate ?? (todayStr || localToday()))) { showToast(`Phát sinh sau trả phòng không đăng phí ngày tương lai — chọn ngày đăng phí không sau ngày làm việc hiện tại ${fmtDate(businessDate ?? (todayStr || localToday()))}.`, "error"); return; }
@@ -4589,13 +4619,13 @@ export default function ReservationDetailPage() {
                     </select>
                   </label>
                   <div className="grid grid-cols-2 gap-3">
-                    <label className="block"><span className="font-medium text-ink">Ngày đăng phí từ *</span><div className="mt-1"><DatePicker value={dServiceStart} onChange={setDServiceStart} min={detail.status === "checked_out" ? detail.checkIn : [businessDate ?? (todayStr || localToday()), detail.checkIn].sort()[1]} max={detail.status === "checked_out" ? [addDays(detail.checkOut, -1), businessDate ?? (todayStr || localToday())].sort()[0] : detail.checkOut} fullWidth /></div></label>
-                    <label className="block"><span className="font-medium text-ink">Đến ngày trả *</span><div className="mt-1"><DatePicker value={dServiceEnd} onChange={setDServiceEnd} min={dServiceStart || detail.checkIn} max={detail.status === "checked_out" ? [detail.checkOut, addDays(businessDate ?? (todayStr || localToday()), 1)].sort()[0] : detail.checkOut} fullWidth /></div></label>
+                    <label className="block"><span className="font-medium text-ink">Ngày đăng phí từ *</span><div className="mt-1"><DatePicker value={dServiceStart} onChange={setDServiceStart} min={detail.status === "checked_out" ? detail.checkIn : [businessDate ?? (todayStr || localToday()), detail.checkIn].sort()[1]} max={detail.status === "checked_out" ? businessDate ?? (todayStr || localToday()) : detail.checkOut} fullWidth /></div></label>
+                    <label className="block"><span className="font-medium text-ink">Đến ngày trả *</span><div className="mt-1"><DatePicker value={dServiceEnd} onChange={setDServiceEnd} min={dServiceStart || detail.checkIn} max={detail.status === "checked_out" ? addDays(businessDate ?? (todayStr || localToday()), 1) : detail.checkOut} fullWidth /></div></label>
                   </div>
                   <p className="text-xs text-muted">Mỗi đêm trong khoảng này đăng 1 dòng Folio riêng theo ngày{servicePostingDates.length > 0 ? `: ${servicePostingDates.map((d) => fmtDate(d)).join(", ")}` : ""}.</p>
                   <label className="block"><span className="font-medium text-ink">Số lượng mỗi ngày *</span><input onKeyDown={drawerMinus.keyDown} onPaste={drawerMinus.paste} onBeforeInput={drawerMinus.beforeInput} onDrop={drawerMinus.drop} onInput={drawerMinus.input} type="text" inputMode="numeric" value={dServiceQtyText} aria-invalid={isNegativeMoneyText(dServiceQtyText)} onChange={(e) => { const t = unsignedIntegerText(e.target.value); setDServiceQtyText(t); setDServiceQty(Math.min(20, parseUnsignedMoney(t))); }} className={`mt-1 w-full rounded-lg border px-3 py-2 text-sm outline-none ${isNegativeMoneyText(dServiceQtyText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />{isNegativeMoneyText(dServiceQtyText) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</label>
                   {isTrueChannelBooking(detail) && <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Đơn kênh: phí sản phẩm/dịch vụ thu tại quầy, chỉ ghi trong PMS, không đồng bộ OTA và không đổi tiền kênh.</p>}
-                  {detail.status === "checked_out" && (<div className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Khách đã trả phòng — chỉ admin ghi phát sinh, bắt buộc ghi lý do/căn cứ ở ô Ghi chú, ngày đăng phí nằm trong kỳ ở và không ở tương lai. Ghi xong đơn còn nợ tại quầy: thu thêm hoặc chuyển nợ khách sang Sổ phải thu.</div>)}
+                  {detail.status === "checked_out" && (<div className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Khách đã trả phòng — chỉ admin ghi phát sinh, bắt buộc ghi lý do/căn cứ ở ô Ghi chú, ngày đăng phí mặc định ngày làm việc hôm nay, không ở tương lai. Ghi xong đơn còn nợ tại quầy: thu thêm hoặc chuyển nợ khách sang Sổ phải thu.</div>)}
                   {dService === "manual_service|Bồi thường / hỏng đồ" && (<div className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning"><p>Bắt buộc ghi rõ đồ bị hỏng/mất ở ô Ghi chú bên dưới.{detail.status === "checked_out" ? " Khách đã đi: ghi căn cứ kiểm phòng/ảnh chụp thay cho chữ ký khách." : " In Folio để khách ký xác nhận cùng lễ tân."}</p>{detail.status !== "checked_out" && (<label className="mt-2 flex items-center gap-2 font-medium text-ink"><input type="checkbox" checked={dDamageConfirmed} onChange={(e) => setDDamageConfirmed(e.target.checked)} /> Khách đã xác nhận khoản bồi thường này *</label>)}</div>)}
                   <div className="rounded-lg bg-[var(--nui-bg)] px-3 py-3 text-sm">
                     <div className="flex justify-between"><span>{serviceNights > 0 ? `${serviceNights} đêm × ${dServiceQty || 0} × ${fmtM(dAmount)}` : "Chưa đủ ngày/giá"}</span><span>{fmtM(serviceSubtotal)}</span></div>

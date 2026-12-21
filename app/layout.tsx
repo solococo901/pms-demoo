@@ -1,3 +1,4 @@
+// AUDIT1222-20261221 — staff go thang trang admin (audit/property/settings...) thi toast + chuyen ve Lich phong, khong ve trang do ke ca luc dang kiem quyen; /print khong phai ma toa nen staff in folio khong bi day ve danh sach.
 // EMAIL2-20261216 — bo tra phong nhanh khoi khung app.
 "use client";
 // EMAIL1-20261216 — trang tra phong nhanh cong khai, khong khung app/dang nhap.
@@ -143,7 +144,9 @@ function MenuIcon({ name }: { name: string }) {
 // Cac duong dan chi admin duoc vao (staff go thang cung bi chan).
 // "/hotels/" (co dau / cuoi) chi chan trang con /hotels/[id] — trang
 // danh sach /hotels mo cho ca nhan vien de chon khach san lam viec.
-const ADMIN_ROUTES = ["/hotels/", "/rates", "/channels", "/reports", "/settings", "/audit"];
+const ADMIN_ROUTES = ["/hotels/", "/rates", "/channels", "/reports", "/settings", "/audit", "/property", "/finance", "/inventory", "/hotel-config", "/room-types", "/hotel-info", "/hotel-photos"]; // AUDIT1222-20261221
+// Muc thu 2 cua duong dan khu lam viec /<toa>/<muc> chi admin duoc vao (AUDIT1222-20261221: bo sung audit + hotel-info/hotel-photos con thieu).
+const ADMIN_WS_SUBS = ["rates", "channels", "reports", "settings", "audit", "property", "hotel-config", "hotel-info", "hotel-photos", "room-types", "rate-plans", "inventory", "finance"];
 
 // Bell helpers: ngày "hôm nay" theo giờ máy lễ tân. Chỉ tính sau khi
 // mount (xem Shell) để server/client không lệch nhau vì múi giờ.
@@ -162,7 +165,7 @@ function HotelSwitcher() {
   // thong — de nut chon luon hien dung khach san cua URL hien tai.
   // Trang cu /hotels/[id]... thi ma la doan thu hai.
   const seg = (pathname ?? "").split("/");
-  const urlHotel = seg[1] && !["hotels", "login", "booking"].includes(seg[1]) ? seg[1] : undefined;
+  const urlHotel = seg[1] && !["hotels", "login", "booking", "print"].includes(seg[1]) ? seg[1] : undefined; // AUDIT1222-20261221
   const detailHotel = seg[1] === "hotels" && seg[2] ? seg[2] : undefined;
   const pageHotel = urlHotel ?? detailHotel;
   // Khoi tao bang gia tri mac dinh (giong phia server), roi moi doc
@@ -246,7 +249,7 @@ function Shell({ children }: { children: ReactNode }) {
   // /hotels/[id] thi ma la doan thu hai; o noi khac thi dung gia tri
   // da luu theo tab.
   const seg = (pathname ?? "").split("/");
-  const urlHotel = seg[1] && !["hotels", "login", "booking"].includes(seg[1]) ? seg[1] : undefined;
+  const urlHotel = seg[1] && !["hotels", "login", "booking", "print"].includes(seg[1]) ? seg[1] : undefined; // AUDIT1222-20261221: /print/folio/... khong phai toa "print"
   const detailHotel = seg[1] === "hotels" && seg[2] ? seg[2] : undefined;
   const pageHotel = urlHotel ?? detailHotel;
   const [storedHotel, setStoredHotel] = useState(DEFAULT_HOTEL_ID);
@@ -498,11 +501,26 @@ function Shell({ children }: { children: ReactNode }) {
   // Chan staff o ca 2 dang duong dan: khu lam viec /<ten-khach-san>/<muc>
   // (xet muc thu 2 cua duong dan) va dang cu /hotels/[id] (xet tien to).
   const wsSub = urlHotel ? (pathname ?? "").split("/")[2] : undefined;
-  const blockedForStaff =
-    (pageHotel ? hotelRole === "staff" : role === "staff") &&
-    (wsSub
-      ? ["rates", "channels", "reports", "settings", "property", "hotel-config", "room-types", "rate-plans", "inventory", "finance"].includes(wsSub)
-      : ADMIN_ROUTES.some((r) => (pathname ?? "").startsWith(r)));
+  // AUDIT1222-20261221: trang admin + staff go thang URL -> toast + chuyen
+  // ve Lich phong cua toa do; luc chua biet vai tro thi chua ve trang con
+  // (tranh trang audit/property/settings kip tai du lieu roi moi bi chan).
+  const effectiveRole = pageHotel ? hotelRole : role;
+  const isAdminRoute = wsSub
+    ? ADMIN_WS_SUBS.includes(wsSub)
+    : ADMIN_ROUTES.some((r) => (pathname ?? "").startsWith(r));
+  const blockedForStaff = effectiveRole === "staff" && isAdminRoute;
+  const adminRoutePending = isAdminRoute && effectiveRole === null;
+  const staffRedirectRef = useRef("");
+  useEffect(() => {
+    if (!blockedForStaff || !pathname) {
+      staffRedirectRef.current = "";
+      return;
+    }
+    if (staffRedirectRef.current === pathname) return;
+    staffRedirectRef.current = pathname;
+    showToast("Trang này dành cho quản trị viên. Bạn đã được chuyển về Lịch phòng.", "error");
+    router.replace(pageHotel ? `/${pageHotel}/calendar` : "/hotels");
+  }, [blockedForStaff, pathname, pageHotel, router, showToast]);
 
   // Dropdown menu: moi nhom tu dong/mo doc lap — an tieu de thi mo,
   // an them lan nua thi dong, khong tu dong dong nhom khac, khong
@@ -877,17 +895,19 @@ function Shell({ children }: { children: ReactNode }) {
 
           <main className="flex-1 px-6 pb-2.5 pt-6">
             <div className="mx-auto w-[90%]">
-              {blockedForStaff ? (
+              {blockedForStaff || adminRoutePending ? (
                 <div className="cb-card mx-auto mt-10 max-w-md p-6 text-center">
                   <div className="text-base font-bold text-ink">Trang dành cho quản trị viên</div>
                   <p className="mt-2 text-sm text-muted">
-                    Tài khoản nhân viên chỉ dùng được Tổng quan, Lịch phòng, Đặt phòng, Buồng phòng, Khách hàng
-                    và danh sách Khách sạn.
-                    Nếu bạn cần quyền quản trị, hãy nhờ quản trị viên cấp lại vai trò.
+                    {blockedForStaff
+                      ? "Tài khoản nhân viên không vào được trang này — đang chuyển về Lịch phòng. Nếu bạn cần quyền quản trị, hãy nhờ quản trị viên cấp lại vai trò."
+                      : "Đang kiểm tra quyền truy cập..."}
                   </p>
-                  <Link href={`/${menuHotel}/calendar`} className="cb-btn-primary mt-4 inline-block px-4 py-2 text-sm">
-                    Về Lịch phòng
-                  </Link>
+                  {blockedForStaff && (
+                    <Link href={`/${menuHotel}/calendar`} className="cb-btn-primary mt-4 inline-block px-4 py-2 text-sm">
+                      Về Lịch phòng
+                    </Link>
+                  )}
                 </div>
               ) : (
                 <PageTransition>{children}</PageTransition>

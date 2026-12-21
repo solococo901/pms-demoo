@@ -1,3 +1,5 @@
+// AUDIT1222-20261221 — chua dang nhap thi ve /login?next=<trang in nay>, dang nhap xong quay lai dung hoa don (dong bo trang in folio).
+// FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // FOLIOFIX4-20261216 — tien chinh xac theo tien te, thue cong them/ VAT am, footer da loc HTML.
 // CASE38FIX4-20261215 — con thieu hoa don tach kenh/quay unpaid/partial/paid.
 // CASE38FIX3-20261215 — helper theo han muc ben tra; sentinel chi trong comment.
@@ -6,7 +8,7 @@
 // In bang lenh in cua trinh duyet (Ctrl+P / nut In) roi chon "Save as PDF".
 "use client";
 import { useEffect, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import type { FolioItem, Invoice, InvoiceSettings, Reservation } from "@/lib/mock-data";
 import { bookingSourceLabel, DEFAULT_INVOICE_SETTINGS, getChannelName, mergeInvoiceSettings } from "@/lib/mock-data"; // CASE38FIX2-20261215
@@ -14,6 +16,7 @@ import { bookingSourceLabel, DEFAULT_INVOICE_SETTINGS, getChannelName, mergeInvo
 import { INVOICE_PAYMENT_SYNC_MARKER, invoiceChannelDeskSplit, invoicePaymentLabel } from "@/lib/invoice-payment-sync"; // CASE38FIX4-20261215
 import { formatMoneyExact } from "@/lib/money"; // FOLIOFIX4-20261216
 import { fetchAllPages } from "@/lib/paged-query"; // FOLIOFIX4-20261216
+import { firstFolioOf } from "@/lib/room-charge-folio"; // FREEZE1-20261217
 import { sanitizeEmailHtml } from "@/lib/email-layout"; // FOLIOFIX4-20261216
 
 
@@ -35,6 +38,7 @@ type HotelInfo = { name: string; address: string; phone: string; email: string; 
 type ResInfo = { guest_name: string; guest_tax_id?: string | null; check_in: string; check_out: string; channel_code?: string | null; source_id?: string | null; channex_booking_id?: string | null; payment_collector?: string | null; status?: string | null; total_amount?: number | null; paid_amount?: number | null }; // CASE38FIX2-20261215
 
 export default function InvoicePrintPage() {
+  const router = useRouter(); // AUDIT1222-20261221
   const params = useParams();
   const invoiceId = String(params.invoiceId ?? "");
   const [inv, setInv] = useState<Invoice | null>(null);
@@ -53,6 +57,13 @@ export default function InvoicePrintPage() {
   useEffect(() => {
     if (!invoiceId) return;
     (async () => {
+      // AUDIT1222-20261221: kiem dang nhap truoc khi tai (nhu in folio).
+      const { data: sessionData } = await supabase.auth.getSession();
+      if (!sessionData.session) {
+        const next = window.location.pathname + window.location.search;
+        router.replace(`/login?next=${encodeURIComponent(next)}`);
+        return;
+      }
       const { data, error } = await supabase.from("invoices").select("*").eq("id", invoiceId).single();
       if (error || !data) { setError("Không tìm thấy hoá đơn."); return; }
       const row = data;
@@ -78,12 +89,12 @@ export default function InvoicePrintPage() {
           r.data.source_id ? supabase.from("reservation_sources").select("name").eq("id", r.data.source_id).maybeSingle() : Promise.resolve({ data: null }),
           fetchAllPages((from, to) => supabase.from("folio_items").select("id, date, label, amount, method, voided, kind, note, quantity, tax_amount, tax_code, posted_at, folio_id, payment_source, original_item_id, adjustment_target").eq("reservation_id", row.reservation_id).order("date", { ascending: true }).order("id", { ascending: true }).range(from, to)),
           fetchAllPages((from, to) => supabase.from("invoices").select("*").eq("reservation_id", row.reservation_id).order("created_at", { ascending: true }).order("id", { ascending: true }).range(from, to)),
-          fetchAllPages((from, to) => supabase.from("folios").select("id, created_at").eq("reservation_id", row.reservation_id).order("created_at", { ascending: true }).order("id", { ascending: true }).range(from, to)), // FOLIOFIX4-20261216
+          fetchAllPages((from, to) => supabase.from("folios").select("id, name, created_at").eq("reservation_id", row.reservation_id).order("created_at", { ascending: true }).order("id", { ascending: true }).range(from, to)), // FOLIOFIX4-20261216
         ]);
         setSourceName((src.data as { name?: string } | null)?.name ?? null);
         setFolioItems(((fi.data ?? []) as Record<string, unknown>[]).map((f) => ({ id: String(f.id), reservationId: row.reservation_id, date: String(f.date), label: String(f.label), amount: Number(f.amount ?? 0), method: (f.method as string | null) ?? undefined, voided: f.voided === true, kind: (f.kind as FolioItem["kind"]) ?? undefined, note: (f.note as string | null) ?? undefined, quantity: Number(f.quantity ?? 1), taxAmount: f.tax_amount == null ? undefined : Number(f.tax_amount), taxCode: (f.tax_code as string | null) ?? undefined, postedAt: (f.posted_at as string | null) ?? undefined, folioId: (f.folio_id as string | null) ?? undefined, paymentSource: (f.payment_source as FolioItem["paymentSource"]) ?? undefined, originalItemId: (f.original_item_id as string | null) ?? undefined, adjustmentTarget: (f.adjustment_target as FolioItem["adjustmentTarget"]) ?? undefined })));
         setSiblingInvoices(((sib.data ?? []) as Record<string, unknown>[]).map((x) => ({ id: String(x.id), reservationId: String(x.reservation_id), number: String(x.number), kind: (x.kind ?? "invoice") as Invoice["kind"], status: (x.status ?? "open") as Invoice["status"], totalAmount: Number(x.total_amount ?? 0), paidAmount: Number(x.paid_amount ?? 0), lines: (x.lines ?? []) as Invoice["lines"], createdAt: String(x.created_at ?? "") }))); // CASE38FIX4-20261215
-        setFirstFolioId(String(((fol.data ?? []) as Record<string, unknown>[])[0]?.id ?? "default")); // CASE38FIX4-20261215
+        setFirstFolioId(firstFolioOf(((fol.data ?? []) as Record<string, unknown>[]).map((r) => ({ id: String(r.id), name: String(r.name ?? ""), createdAt: r.created_at ? String(r.created_at) : undefined })))?.id ?? "default"); // FREEZE1-20261217
       }
       setRooms((rr.data ?? []).map((x) => x.room_number));
       if (invoice.voidedInvoiceId) {
@@ -91,7 +102,7 @@ export default function InvoicePrintPage() {
         if (v.data) setVoidedNumber(v.data.number);
       }
     })();
-  }, [invoiceId]);
+  }, [invoiceId, router]);
   if (error) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-danger">{error}</main>;
   if (!inv) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-muted">Đang tải hoá đơn…</main>;
   const fmt = (n: number) => formatMoneyExact(n, hotel?.currency ?? "VND"); // FOLIOFIX4-20261216

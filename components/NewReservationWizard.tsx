@@ -1,4 +1,7 @@
 "use client";
+// AUDIT1223-20261221 — wizard dong bo booking-rules moi nhat, het gach do stopSellError.
+// AUDIT1222-20261221 — gio nhieu phong kiem ton cong don + gop dich vu trung, khoa tao don 2 lan.
+// STOPLOAD1-20261219 — wizard hien chan dong ban theo goi ngay o buoc chon phong.
 // NOMINUS2-20261217 — thu go dau tru: o do, khoa luu toi khi xoa trong o.
 // EMAIL1-20261216 — tao don truc tiep xong gui xac nhan email, loi khong lam hong don.
 // CASE38FIX3-20261215 — helper theo han muc ben tra; sentinel chi trong comment.
@@ -10,7 +13,7 @@
 // Buoc 1 them tung phong vao gio (moi phong = 1 don rieng); buoc 2-4 xac nhan, khach, dich vu them; buoc 5 Payment chua lam.
 // Doi sang token toi gian 2026-11-21; moi buoc kiem tra qua lib/booking-rules.ts truoc khi luu.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, moneyInputText, parseMoneyInput, parseUnsignedMoney, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
@@ -50,6 +53,7 @@ import {
   applyNightlyRates,
   LONG_STAY_NIGHTS,
   arrivalError,
+  stopSellError, // STOPLOAD1-20261219
   departureError,
   dobError,
   phoneError,
@@ -193,6 +197,7 @@ export default function NewReservationWizard({
   const [addOns, setAddOns] = useState<AddOn[]>([]);
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
+  const creatingRef = useRef(false); // AUDIT1222: khoa dong bo, bam dup luc hop xac nhan chua tao trung don/dich vu
   const [createdCodes, setCreatedCodes] = useState<string[]>([]);
   const [localCreated, setLocalCreated] = useState<Reservation[]>([]);
   // Giu phong dang chuyen thanh don (mo tu Lich phong): loai no ra khoi
@@ -387,7 +392,7 @@ export default function NewReservationWizard({
           ? priceBreakdown(plan, ratePlans, checkIn, checkOut, g.adults, g.children, priceOverrides, baseRatePeriods, currency)
           : null;
         const stayErr = plan ? stayLengthError(restrictions, plan.id, checkIn, nights) : undefined;
-        const blockErr = stayErr ?? (plan ? arrivalError(restrictions, plan.id, checkIn) : undefined) ?? (plan ? departureError(restrictions, plan.id, checkOut) : undefined);
+        const blockErr = (plan ? stopSellError(restrictions, plan.id, checkIn, checkOut) : undefined) ?? stayErr ?? (plan ? arrivalError(restrictions, plan.id, checkIn) : undefined) ?? (plan ? departureError(restrictions, plan.id, checkOut) : undefined);
         return { type: t, plan, left: left.minLeft, worstDate: left.worstDate, bd, guests: g, blockErr };
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -404,10 +409,23 @@ export default function NewReservationWizard({
   const addonAmount = (a: AddOn) => a.unitPrice * a.qty * (a.basis === "night" ? Math.max(nights, 0) : 1);
   const addonLabel = (a: AddOn) =>
     `${a.name} — ${a.qty} × ${a.basis === "night" ? `${Math.max(nights, 0)} đêm` : "lượt"}`;
-  const addOnsTotal = addOns.reduce((s, a) => s + addonAmount(a), 0);
+  // AUDIT1222: dong dich vu giong het (ten + cach tinh + don gia) gop so
+  // luong thanh 1 dong khi tinh tien/ghi Folio — bam "+ Them dich vu" 2 lan
+  // khong con sinh 2 dong trung nhau tren moi don. Khac gia/cach tinh van rieng.
+  const mergedAddOns = useMemo(() => {
+    const byKey = new Map<string, AddOn>();
+    for (const a of addOns) {
+      const key = `${a.name}|${a.basis}|${a.unitPrice}`;
+      const prev = byKey.get(key);
+      if (prev) byKey.set(key, { ...prev, qty: prev.qty + a.qty, qtyText: undefined });
+      else byKey.set(key, { ...a });
+    }
+    return [...byKey.values()];
+  }, [addOns]);
+  const addOnsTotal = mergedAddOns.reduce((s, a) => s + addonAmount(a), 0);
   // VAT10 tung mon them (tinh theo thue san pham dang bat luc tao don).
   const addonVat = (a: AddOn) => serviceVatForNewLine(addonAmount(a), addonProductCode(a.name), taxes, productAssigns, currency).taxAmount;
-  const addOnsVat = addOns.reduce((s, a) => s + addonVat(a), 0);
+  const addOnsVat = mergedAddOns.reduce((s, a) => s + addonVat(a), 0);
   const cartRoomSum = cart.reduce((s, item) => {
     const bd = breakdownFor(item);
     return s + (bd ? bd.roomTotal + bd.feesTotal : 0);
@@ -530,11 +548,11 @@ export default function NewReservationWizard({
     setMaxStep((m) => Math.max(m, 2));
   }
 
-  function createInputFor(item: CartItem) {
+  function createInputFor(item: CartItem, data: AvailabilityData = avail) {
     const t = roomTypes.find((x) => x.id === item.roomTypeId);
     const plan = ratePlans.find((p) => p.id === item.planId);
     return {
-      data: avail,
+      data,
       checkIn,
       checkOut,
       adults: item.adults,
@@ -556,17 +574,76 @@ export default function NewReservationWizard({
     };
   }
 
+  // AUDIT1222: kiem ca gio cong don, khong kiem tung phong rieng le tren
+  // cung 1 ton goc (2 phong cung loai moi phong deu "con 1" la vuot ton).
+  // 1) Cung 1 phong vat ly khong gan cho 2 dong gio.
+  // 2) Tong so phong moi loai trong gio <= ton con lai kem nhat trong ky
+  //    (ke ca dong da gan phong — gan phong khong mien tru ton loai;
+  //    dai han tinh ca dem truoc ngay nhan).
+  // 3) Tung dong kiem qua validateCreate voi cac dong truoc da cong vao
+  //    ton nhu don da tao (phong da gan cua dong truoc chan dong sau).
+  async function validateCart(confirmLabel: string): Promise<boolean> {
+    const seenRoom = new Set<string>();
+    for (const item of cart) {
+      if (!item.roomNumber) continue;
+      if (seenRoom.has(item.roomNumber)) {
+        setError(`Phòng ${item.roomNumber} đang được gán cho 2 phòng trong giỏ — chọn phòng khác cho một trong hai.`);
+        return false;
+      }
+      seenRoom.add(item.roomNumber);
+    }
+    const rangeFrom = isLongStayTab ? addDays(checkIn, -1) : checkIn;
+    const countByType = new Map<string, number>();
+    for (const item of cart) countByType.set(item.roomTypeId, (countByType.get(item.roomTypeId) ?? 0) + 1);
+    for (const [roomTypeId, count] of countByType) {
+      const { minLeft, worstDate } = roomsLeftRange(avail, roomTypeId, rangeFrom, checkOut, source);
+      if (count > minLeft) {
+        const t = roomTypes.find((x) => x.id === roomTypeId);
+        setError(
+          `Loại phòng ${t?.name ?? roomTypeId}: giỏ đang có ${count} phòng nhưng chỉ còn ${Math.max(minLeft, 0)} phòng trống` +
+            `${worstDate ? ` đêm ${fmtDate(worstDate)}` : ""} — bỏ bớt phòng khỏi giỏ hoặc đổi ngày/loại phòng.`,
+        );
+        return false;
+      }
+    }
+    const prior: Reservation[] = [];
+    for (const item of cart) {
+      const t = roomTypes.find((x) => x.id === item.roomTypeId);
+      const check = validateCreate(createInputFor(item, { ...avail, reservations: [...avail.reservations, ...prior] }));
+      if (!check.ok) {
+        setError(`Phòng ${t?.name ?? item.roomTypeId}: ${check.error ?? "Không tiếp tục được."}`);
+        return false;
+      }
+      if (check.warnings.length > 0) {
+        if (!(await askConfirm(`Phòng ${t?.name ?? ""}: ${check.warnings.join(" · ")} — Vẫn ${confirmLabel === "Tạo đơn" ? "tạo đơn" : "tiếp tục"}?`, confirmLabel))) return false;
+      }
+      prior.push({
+        id: `cart-${item.key}`,
+        guestName: guestName.trim() || "Giỏ tạo đơn",
+        guestPhone: guestPhone.trim(),
+        channelCode: source,
+        paymentCollector: CHANNELS.find((c) => c.code === source)?.type === "ota" ? "channel_collect" : "hotel_collect",
+        roomNumbers: item.roomNumber ? [item.roomNumber] : [],
+        roomTypeId: item.roomTypeId,
+        ratePlanId: item.planId,
+        checkIn,
+        checkOut,
+        guests: item.adults + item.children,
+        adults: item.adults,
+        children: item.children,
+        totalAmount: 0,
+        paidAmount: 0,
+        status: item.status,
+        createdAt: todayStr || localToday(),
+      });
+    }
+    return true;
+  }
+
   async function goStep3() {
     if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     if (cart.length === 0) return setError("Chưa thêm phòng nào — bấm ADD ở bước 1.");
-    for (const item of cart) {
-      const t = roomTypes.find((x) => x.id === item.roomTypeId);
-      const check = validateCreate(createInputFor(item));
-      if (!check.ok) return setError(`Phòng ${t?.name ?? item.roomTypeId}: ${check.error ?? "Không tiếp tục được."}`);
-      if (check.warnings.length > 0) {
-        if (!(await askConfirm(`Phòng ${t?.name ?? ""}: ${check.warnings.join(" · ")} — Vẫn tiếp tục?`, "Tiếp tục"))) return;
-      }
-    }
+    if (!(await validateCart("Tiếp tục"))) return;
     setError("");
     setStep(3);
     setMaxStep((m) => Math.max(m, 3));
@@ -589,25 +666,35 @@ export default function NewReservationWizard({
     ]);
   }
 
+  // AUDIT1222: khoa dong bo ngay tu lan bam dau (state creating doi sau
+  // render, hop xac nhan con mo la bam dup duoc) — 1 lan tao chi chay 1
+  // luot, khong trung don/dich vu. Tao duoc it nhat 1 don thi giu khoa
+  // toi khi resetWizard, tranh bam lai tao trung phan da tao.
   async function createBooking() {
-    if (minus.minusAttempt || addOns.some((a) => isNegativeMoneyText(a.qtyText ?? a.qty) || isNegativeMoneyText(a.unitPriceText ?? a.unitPrice))) return setError(NEGATIVE_MONEY_ERROR);
-    const pErr = phoneError(guestPhone, true); if (pErr) return setError(pErr);
-    const dErr = dobError(guestDob, localToday()); if (dErr) return setError(dErr);
-    if (cart.length === 0) return setError("Chưa thêm phòng nào — bấm ADD ở bước 1.");
+    if (creatingRef.current) return;
+    creatingRef.current = true;
+    let keepLocked = false;
+    try {
+      keepLocked = (await createBookingOnce()) === true;
+    } finally {
+      if (!keepLocked) creatingRef.current = false;
+    }
+  }
+
+  async function createBookingOnce(): Promise<boolean> {
+    if (minus.minusAttempt || addOns.some((a) => isNegativeMoneyText(a.qtyText ?? a.qty) || isNegativeMoneyText(a.unitPriceText ?? a.unitPrice))) { setError(NEGATIVE_MONEY_ERROR); return false; }
+    const pErr = phoneError(guestPhone, true); if (pErr) { setError(pErr); return false; }
+    const dErr = dobError(guestDob, localToday()); if (dErr) { setError(dErr); return false; }
+    if (cart.length === 0) { setError("Chưa thêm phòng nào — bấm ADD ở bước 1."); return false; }
     // Dich vu them dang de don gia 0₫: hoi lai truoc khi tao — co the
     // la quen nhap gia, cung co the la dich vu mien phi co chu y.
-    const zeroPrice = addOns.find((a) => a.unitPrice === 0);
-    if (zeroPrice && !(await askConfirm(`Dịch vụ "${zeroPrice.name}" đang có đơn giá ${formatMoney(0, currency)} — vẫn tạo đơn với dịch vụ miễn phí này?`, "Tạo đơn"))) return;
-    for (const item of cart) {
-      const t = roomTypes.find((x) => x.id === item.roomTypeId);
-      const check = validateCreate(createInputFor(item));
-      if (!check.ok) return setError(`Phòng ${t?.name ?? item.roomTypeId}: ${check.error ?? "Không tạo được đơn."}`);
-      if (check.warnings.length > 0) {
-        if (!(await askConfirm(`Phòng ${t?.name ?? ""}: ${check.warnings.join(" · ")} — Vẫn tạo đơn?`, "Tạo đơn"))) return;
-      }
+    const zeroPrice = mergedAddOns.find((a) => a.unitPrice === 0);
+    if (zeroPrice && !(await askConfirm(`Dịch vụ "${zeroPrice.name}" đang có đơn giá ${formatMoney(0, currency)} — vẫn tạo đơn với dịch vụ miễn phí này?`, "Tạo đơn"))) return false;
+    if (!(await validateCart("Tạo đơn"))) return false;
+    if (!guestName.trim() || !guestPhone.trim()) {
+      setError("Chưa đủ thông tin khách — quay lại bước Guests.");
+      return false;
     }
-    if (!guestName.trim() || !guestPhone.trim())
-      return setError("Chưa đủ thông tin khách — quay lại bước Guests.");
     setError("");
     setCreating(true);
     const collector =
@@ -625,7 +712,7 @@ export default function NewReservationWizard({
       // nam o folio_items, cong vao day thi folio tinh 2 lan (FIX11).
       const total = bd ? bd.roomTotal + bd.feesTotal : 0;
       const code = isGroup ? (idx === 0 ? mainCode : `${mainCode}-${idx + 1}`) : newCode();
-      const lateAddon = addOns.find((a) => a.name === "Trả phòng muộn" && addonAmount(a) > 0); // CASE23FIX-20261213
+      const lateAddon = mergedAddOns.find((a) => a.name === "Trả phòng muộn" && addonAmount(a) > 0); // CASE23FIX-20261213
       const { error: dbErr } = await supabase.from("reservations").insert({
         id: code,
         hotel_id: hotelId,
@@ -662,12 +749,13 @@ export default function NewReservationWizard({
       });
       if (dbErr) {
         setCreating(false);
-        return setError(
+        setError(
           `Lưu phòng ${t?.name ?? item.roomTypeId} không thành công: ${dbErr.message}` +
             (codes.length > 0
               ? ` — đã tạo được ${codes.length} đơn (${codes.join(", ")}), kiểm tra lại trong danh sách Đặt phòng.`
               : ""),
         );
+        return codes.length > 0; // AUDIT1222: da tao mot phan thi giu khoa chong tao trung
       }
       codes.push(code);
       await writeAuditLog({
@@ -685,7 +773,7 @@ export default function NewReservationWizard({
           .insert({ reservation_id: code, room_number: item.roomNumber });
         if (rrErr) showToast(`Đơn đã tạo nhưng gán phòng ${item.roomNumber} không thành công: ${rrErr.message} — gán lại trên Lịch phòng.`, "error");
       }
-      const addonRows = addOns
+      const addonRows = mergedAddOns
         .filter((a) => addonAmount(a) > 0)
         .map((a, i) => {
           // VAT10 tinh luc tao dong va luu luon — sua thue sau nay khong
@@ -706,7 +794,7 @@ export default function NewReservationWizard({
       if (addonRows.length > 0) {
         const { error: fiErr } = await supabase.from("folio_items").insert(addonRows);
         if (fiErr) showToast("Đơn đã tạo nhưng lưu dịch vụ thêm không thành công: " + fiErr.message, "error");
-        else if (lateAddon) { const lateRow = addonRows[addOns.filter((a) => addonAmount(a) > 0).findIndex((a) => a.name === "Trả phòng muộn")]; if (lateRow) await supabase.from("reservations").update({ late_checkout_folio_item_id: lateRow.id }).eq("id", code); } // CASE23FIX-20261213
+        else if (lateAddon) { const lateRow = addonRows[mergedAddOns.filter((a) => addonAmount(a) > 0).findIndex((a) => a.name === "Trả phòng muộn")]; if (lateRow) await supabase.from("reservations").update({ late_checkout_folio_item_id: lateRow.id }).eq("id", code); } // CASE23FIX-20261213
       }
     }
     if (convertHold) {
@@ -741,9 +829,11 @@ export default function NewReservationWizard({
     }
     setCreating(false);
     setCreatedCodes(codes);
+    return true;
   }
 
   function resetWizard() {
+    creatingRef.current = false; // AUDIT1222
     minus.reset(); // NOMINUS2
     setStep(1);
     setMaxStep(1);

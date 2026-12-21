@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1222-20261221 — chua dang nhap thi ve /login?next=<trang dang mo>, dang nhap xong quay lai dung trang.
 
 // ============================================================
 // AUTH GATE — components/AuthGate.tsx
@@ -22,19 +23,24 @@ export default function AuthGate({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let mounted = true;
+    // AUDIT1222-20261221: nho trang dang mo de dang nhap xong quay lai.
+    const toLogin = () => {
+      const next = window.location.pathname + window.location.search;
+      router.replace(next && next !== "/" ? `/login?next=${encodeURIComponent(next)}` : "/login");
+    };
     supabase.auth.getSession().then(({ data }) => {
       if (!mounted) return;
       if (data.session) setState("in");
       else {
         setState("out");
-        router.replace("/login");
+        toLogin();
       }
     });
     const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
       if (session) setState("in");
       else {
         setState("out");
-        router.replace("/login");
+        toLogin();
       }
     });
     return () => {
@@ -47,7 +53,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     <>
       {children}
       {state !== "in" && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#eef1f5] text-sm text-[#68707a]">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--cb-bg)] text-sm text-[var(--cb-muted)]">
           {state === "checking"
             ? "Đang kiểm tra đăng nhập..."
             : "Đang chuyển tới trang đăng nhập..."}
