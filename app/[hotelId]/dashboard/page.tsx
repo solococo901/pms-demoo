@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1230-20261222 — bo lich rieng o Tong quan, dung DatePicker dung chung (bam ngoai/Esc dong khong chon).
 // REG40FIX-20261216 — ton am hien "Thua N" dong bo lich, khong kep ve 0.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
 // CASE29FIX-20261214 — tra som dong bo lich/gan phong/nhan don kenh.
@@ -6,7 +7,7 @@
 // Nhan/tra phong o Tong quan cung xep hang day ton Channex nhu
 // chi tiet don / danh sach / lich phong (tra som mo lai dem con lai).
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
@@ -24,7 +25,7 @@ import {
 } from "@/lib/mock-data";
 
 import { STATUS_LABELS } from "@/components/ReservationBar";
-import { IconCalendar } from "@/components/icons";
+import { DatePicker, DateRangePicker } from "@/components/DatePicker"; // AUDIT1230-20261222
 import {
   availabilityBreakdown,
   canCheckIn,
@@ -106,169 +107,6 @@ const HK_CHIP: Record<string, { label: string; cls: string }> = {
   in_progress: { label: "Đang dọn", cls: "bg-warning-soft text-warning" },
   out_of_order: { label: "Ngừng bán", cls: "bg-surface-muted text-muted" },
 };
-
-// ---------- Lich chon ngay kieu Cloudbeds (khong dung o date mac dinh) ----------
-// O date mac dinh cua trinh duyet xau va moi trinh duyet hien mot kieu,
-// nen tu ve lich: nut dang vien thuoc (pill) + bang lich bat len khi bam,
-// giong bang lich trong anh Cloudbeds (chon thang/nam, ngay hom nay
-// vien xanh, ngay dang chon nen xanh dam).
-type CalView = { y: number; m: number };
-
-function monthCells(year: number, month: number) {
-  const offset = (new Date(year, month, 1).getDay() + 6) % 7; // tuan bat dau tu Thu 2
-  const days = new Date(year, month + 1, 0).getDate();
-  const cells: (string | null)[] = [];
-  for (let i = 0; i < offset; i++) cells.push(null);
-  const p = (n: number) => String(n).padStart(2, "0");
-  for (let d = 1; d <= days; d++) cells.push(`${year}-${p(month + 1)}-${p(d)}`);
-  return cells;
-}
-
-function CalendarPopup({ view, setView, dayClass, onDay, footer }: {
-  view: CalView;
-  setView: (v: CalView) => void;
-  dayClass: (day: string) => string;
-  onDay: (day: string) => void;
-  footer?: ReactNode;
-}) {
-  const cells = monthCells(view.y, view.m);
-  const todayISO = localISO(new Date());
-  const shiftMonth = (d: number) => {
-    const dt = new Date(view.y, view.m + d, 1);
-    setView({ y: dt.getFullYear(), m: dt.getMonth() });
-  };
-  return (
-    <div className="absolute right-0 z-50 mt-2 w-[304px] rounded-xl border border-line bg-surface p-3 shadow-xl">
-      <div className="flex items-center justify-between gap-2">
-        <button className="cb-btn-ghost px-2 py-1 text-sm" onClick={() => shiftMonth(-1)}>‹</button>
-        <div className="flex gap-1">
-          <select
-            className="cb-input-pill px-2 py-1 text-sm" value={view.m}
-            onChange={(e) => setView({ ...view, m: Number(e.target.value) })}
-          >
-            {MONTHS.map((label, i) => (<option key={label} value={i}>{label}</option>))}
-          </select>
-          <select
-            className="cb-input-pill px-2 py-1 text-sm" value={view.y}
-            onChange={(e) => setView({ ...view, y: Number(e.target.value) })}
-          >
-            {Array.from({ length: 9 }, (_, i) => 2024 + i).map((y) => (
-              <option key={y} value={y}>{y}</option>
-            ))}
-          </select>
-        </div>
-        <button className="cb-btn-ghost px-2 py-1 text-sm" onClick={() => shiftMonth(1)}>›</button>
-      </div>
-      <div className="mt-3 grid grid-cols-7 gap-1 text-center text-[11px] font-medium text-muted">
-        {["T2", "T3", "T4", "T5", "T6", "T7", "CN"].map((d) => (<div key={d}>{d}</div>))}
-      </div>
-      <div className="mt-1 grid grid-cols-7 gap-1">
-        {cells.map((day, i) =>
-          day === null ? (
-            <div key={`b-${i}`} />
-          ) : (
-            <button
-              key={day}
-              onClick={() => onDay(day)}
-              className={`rounded-lg py-1.5 text-sm ${dayClass(day)} ${day === todayISO ? "ring-1 ring-primary" : ""}`}
-            >
-              {toDate(day).getDate()}
-            </button>
-          )
-        )}
-      </div>
-      {footer && <div className="mt-3 border-t border-[var(--nui-bg)] pt-2">{footer}</div>}
-    </div>
-  );
-}
-
-// Chon 1 ngay (dung cho ngay xem Activity)
-function DatePicker({ value, onChange }: { value: string; onChange: (iso: string) => void }) {
-  const [open, setOpen] = useState(false);
-  const [view, setView] = useState<CalView>(() => ({ y: toDate(value).getFullYear(), m: toDate(value).getMonth() }));
-  const openPicker = () => {
-    setView({ y: toDate(value).getFullYear(), m: toDate(value).getMonth() });
-    setOpen(true);
-  };
-  return (
-    <div className="relative">
-      <button className="cb-input-pill inline-flex items-center gap-1.5 px-4 py-1.5 text-sm font-medium" onClick={() => (open ? setOpen(false) : openPicker())}>
-        <IconCalendar className="h-4 w-4" /> {fmtDate(value)}
-      </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <CalendarPopup
-            view={view} setView={setView}
-            dayClass={(day) => (day === value ? "bg-primary font-bold text-white" : "hover:bg-[var(--nui-bg)]")}
-            onDay={(day) => { onChange(day); setOpen(false); }}
-            footer={
-              <button className="cb-btn-ghost w-full py-1.5 text-sm" onClick={() => { onChange(localISO(new Date())); setOpen(false); }}>
-                Hôm nay
-              </button>
-            }
-          />
-        </>
-      )}
-    </div>
-  );
-}
-
-// Chon 1 khoang ngay (dung cho Forecast): bam ngay bat dau, roi ngay
-// ket thuc — khoang giua to xanh nhat, 2 dau to xanh dam. Bam nguoc
-// (ngay ket thuc truoc ngay bat dau) thi tu dao lai cho dung.
-function DateRangePicker({ from, to, onChange }: { from: string; to: string; onChange: (f: string, t: string) => void }) {
-  const [open, setOpen] = useState(false);
-  const [view, setView] = useState<CalView>(() => ({ y: toDate(from).getFullYear(), m: toDate(from).getMonth() }));
-  const [start, setStart] = useState<string | null>(null);
-  const openPicker = () => {
-    setView({ y: toDate(from).getFullYear(), m: toDate(from).getMonth() });
-    setStart(null);
-    setOpen(true);
-  };
-  const pick = (day: string) => {
-    if (!start) { setStart(day); return; }
-    const f = day < start ? day : start;
-    const t = day < start ? start : day;
-    onChange(f, t === f ? addDays(f, 1) : t);
-    setStart(null);
-    setOpen(false);
-  };
-  const dayClass = (day: string) => {
-    if (start && day === start) return "bg-primary font-bold text-white";
-    if (!start && (day === from || day === to)) return "bg-primary font-bold text-white";
-    if (!start && day > from && day < to) return "bg-primary-soft";
-    if (start && day > start) return "bg-primary-soft";
-    return "hover:bg-[var(--nui-bg)]";
-  };
-  return (
-    <div className="relative">
-      <button className="cb-input-pill inline-flex items-center gap-1.5 px-4 py-1.5 text-sm font-medium" onClick={() => (open ? setOpen(false) : openPicker())}>
-        <IconCalendar className="h-4 w-4" /> {fmtDate(from)} – {fmtDate(to)}
-      </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <CalendarPopup
-            view={view} setView={setView}
-            dayClass={dayClass}
-            onDay={pick}
-            footer={
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-muted">
-                  {start ? `Đã chọn bắt đầu ${fmtDate(start)} — bấm tiếp ngày kết thúc` : "Bấm ngày bắt đầu, rồi ngày kết thúc"}
-                </span>
-                {start && (
-                  <button className="cb-btn-ghost shrink-0 px-3 py-1 text-xs" onClick={() => setStart(null)}>Đặt lại</button>
-                )}
-              </div>
-            }
-          />
-        </>
-      )}
-    </div>
-  );
-}
 
 type TabKey =
   | "arrivals" | "departures" | "inhouse" | "stayovers"
@@ -836,7 +674,7 @@ function DashboardPage() {
             title="Tải lại số liệu"
           >↻</button>
           <button className="cb-btn-ghost px-3 py-1.5 text-sm" onClick={() => setSelectedDate(addDays(selectedDate, -1))}>‹</button>
-          <DatePicker value={selectedDate} onChange={setSelectedDate} />
+          <DatePicker value={selectedDate} onChange={setSelectedDate} variant="chip" />
           <button className="cb-btn-ghost px-4 py-1.5 text-sm" onClick={() => setSelectedDate(localISO(new Date()))}>Hôm nay</button>
           <button className="cb-btn-ghost px-3 py-1.5 text-sm" onClick={() => setSelectedDate(addDays(selectedDate, 1))}>›</button>
         </div>
@@ -1014,7 +852,7 @@ function DashboardPage() {
           <h2 className="text-lg font-bold text-ink">Dự báo</h2>
           <div className="flex flex-wrap items-center gap-2">
             <button className="cb-btn-ghost px-3 py-1.5 text-sm" onClick={() => shiftRange(-1)}>‹</button>
-            <DateRangePicker from={fcFrom} to={fcTo} onChange={(f, t) => applyRange(f, t)} />
+            <DateRangePicker from={fcFrom} to={fcTo} onChange={(f, t) => applyRange(f, t)} variant="chip" />
             <button className="cb-btn-ghost px-3 py-1.5 text-sm" onClick={() => shiftRange(1)}>›</button>
           </div>
         </div>

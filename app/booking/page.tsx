@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1230-20261222 — o ngay dung DatePicker dung chung thay o date mac dinh trinh duyet.
 // AUDIT1227-20261222 — dem chua co gia chi liet ke 5 dem dau + so dem con lai.
 // AUDIT1226-20261221 — don tren 14 dem: gop thang thu gon mac dinh, bam moi mo tung dem (mau AUDIT1225).
 // STOPLOAD1-20261219 — loader nap stop_sell theo goi, chan tao/sua/gia han/dat online dem dong ban.
@@ -55,6 +56,7 @@ import { currentHotelId } from "@/lib/current-hotel";
 import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
 import { emailApi } from "@/lib/email-client";
+import { DatePicker } from "@/components/DatePicker"; // AUDIT1230-20261222
 
 // Round B (Buoc 4.4c): availability + prices come from Supabase
 // and confirming a booking INSERTS a real reservation row —
@@ -647,8 +649,8 @@ export default function BookingPage() {
       {step === 1 && (
         <div className="mt-5">
           <div className="cb-card flex flex-wrap gap-3 p-4">
-            <label className="text-sm text-[var(--cb-text)]">Ngày đến<input type="date" value={checkIn} onChange={(e) => setCheckIn(e.target.value)} className={`${inputCls} mt-1 block`} /></label>
-            <label className="text-sm text-[var(--cb-text)]">Ngày đi<input type="date" value={checkOut} onChange={(e) => setCheckOut(e.target.value)} className={`${inputCls} mt-1 block`} /></label>
+            <label className="text-sm text-[var(--cb-text)]">Ngày đến<span className="mt-1 block"><DatePicker value={checkIn} onChange={(v) => { setCheckIn(v); if (v && checkOut && v >= checkOut) setCheckOut(addDays(v, 1)); }} /></span></label>
+            <label className="text-sm text-[var(--cb-text)]">Ngày đi<span className="mt-1 block"><DatePicker value={checkOut} onChange={setCheckOut} min={checkIn ? addDays(checkIn, 1) : undefined} rangeStart={checkIn || undefined} /></span></label>
             <label className="text-sm text-[var(--cb-text)]">Số khách<input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="number" min={1} value={guests} onChange={(e) => setGuests(Number(e.target.value))} className={`${inputCls} mt-1 block w-24`} /></label>
             {minus.minusAttempt && <span className="self-end pb-2 text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
             <div className="ml-auto self-end text-sm text-[var(--cb-muted)]">{nights > 0 ? `${nights} đêm · ${fmtDate(checkIn)} → ${fmtDate(checkOut)}` : "Ngày đi phải sau ngày đến"}</div>

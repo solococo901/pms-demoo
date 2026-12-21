@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1230-20261222 — bam ngoai/Esc dong lich khong chon ngay; dung chung moi noi.
 import { IconCalendar } from "@/components/icons";
 
 // CASE11FIX-20261213 — DatePicker co max + khoang nam (ngay sinh 1926-nay).
@@ -6,7 +7,7 @@ import { IconCalendar } from "@/components/icons";
 // DatePicker chon 1 ngay (co khoa min/max, hien khoang khi chon theo cap); DateRangePicker chon khoang ngay; popup dat co dinh theo vi tri nut.
 // Doi sang token toi gian 2026-11-21.
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 
 const MONTHS = ["Tháng 1", "Tháng 2", "Tháng 3", "Tháng 4", "Tháng 5", "Tháng 6", "Tháng 7", "Tháng 8", "Tháng 9", "Tháng 10", "Tháng 11", "Tháng 12"];
 const WEEKDAYS = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"];
@@ -41,11 +42,11 @@ function monthCells(y: number, m: number): (string | null)[] {
 }
 
 const BTN_INPUT =
-  "inline-flex items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink outline-none hover:border-primary";
+  "inline-flex h-[42px] items-center gap-2 rounded-md border border-line bg-surface px-3 text-sm text-ink shadow-sm outline-none transition hover:border-primary hover:brightness-[0.99] focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/30 active:scale-[0.99]";
 const BTN_CHIP =
-  "inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-muted px-3 py-1.5 text-xs font-medium text-ink outline-none hover:border-primary";
+  "inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-muted px-3 py-1.5 text-xs font-medium text-ink outline-none transition hover:border-primary hover:brightness-95 focus-visible:ring-2 focus-visible:ring-primary/30 active:scale-[0.97]";
 
-function CalendarPopup({ rect, view, setView, dayClass, onDay, onHover, footer, yearFrom, yearTo }: {
+function CalendarPopup({ rect, view, setView, dayClass, onDay, onHover, footer, yearFrom, yearTo, popupRef }: {
   rect: { left: number; top: number; bottom: number };
   view: CalView;
   setView: (v: CalView) => void;
@@ -55,6 +56,7 @@ function CalendarPopup({ rect, view, setView, dayClass, onDay, onHover, footer, 
   onDay: (day: string) => void;
   onHover?: (day: string | null) => void;
   footer?: ReactNode;
+  popupRef?: RefObject<HTMLDivElement | null>;
 }) {
   const cells = monthCells(view.y, view.m);
   const todayISO = localISO(new Date());
@@ -73,7 +75,7 @@ function CalendarPopup({ rect, view, setView, dayClass, onDay, onHover, footer, 
   const left = Math.min(Math.max(rect.left, 8), Math.max(vw - W - 8, 8));
   const top = rect.bottom + H + 12 > vh ? Math.max(rect.top - H - 8, 8) : rect.bottom + 8;
   return (
-    <div className="fixed z-50 w-[304px] rounded-xl border border-line bg-surface p-3 shadow-2xl" style={{ left, top }}>
+    <div ref={popupRef} role="dialog" aria-label="Chọn ngày" className="fixed z-[95] w-[304px] max-w-[calc(100vw-16px)] rounded-xl border border-line bg-surface p-3 shadow-2xl" style={{ left, top }}>
       <div className="flex items-center justify-between gap-2">
         <button type="button" className="cb-btn-ghost px-2 py-1 text-sm" onClick={() => shiftMonth(-1)}>‹</button>
         <div className="flex gap-1">
@@ -101,7 +103,8 @@ function CalendarPopup({ rect, view, setView, dayClass, onDay, onHover, footer, 
               type="button"
               onClick={() => onDay(day)}
               onMouseEnter={() => onHover?.(day)}
-              className={`rounded-lg py-1.5 text-sm transition-colors duration-100 active:bg-primary-soft active:scale-90 ${dayClass(day)} ${day === todayISO ? "ring-1 ring-primary" : ""}`}
+              aria-label={fmtDate(day)}
+              className={`flex h-9 items-center justify-center rounded-lg text-sm transition hover:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 active:bg-primary-soft active:scale-90 ${dayClass(day)} ${day === todayISO ? "ring-1 ring-primary" : ""}`}
             >
               {toDate(day).getDate()}
             </button>
@@ -113,15 +116,36 @@ function CalendarPopup({ rect, view, setView, dayClass, onDay, onHover, footer, 
   );
 }
 
-function useEscapeClose(open: boolean, onClose: () => void) {
+// Bam ngoai lich (ke ca sang o ngay khac/nut khac), Esc, cuon trang hay
+// doi kich thuoc cua so deu dong lich ma KHONG chon ngay — gia tri cu giu
+// nguyen, khong bat buoc phai bam 1 ngay moi thoat duoc (AUDIT1230).
+function useDismiss(open: boolean, onClose: () => void, btnRef: RefObject<HTMLElement | null>, popupRef: RefObject<HTMLElement | null>) {
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node | null;
+      if (!t) return;
+      if (btnRef.current?.contains(t) || popupRef.current?.contains(t)) return;
+      onClose();
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      onClose();
+      btnRef.current?.focus();
+    };
+    const onScrollOrResize = () => onClose();
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("scroll", onScrollOrResize, true);
+    window.addEventListener("resize", onScrollOrResize);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onScrollOrResize);
+    };
+  }, [open, onClose, btnRef, popupRef]);
 }
 
 type PickerBase = {
@@ -135,7 +159,7 @@ type PickerBase = {
 };
 
 function pickerButtonClass(variant: "input" | "chip", fullWidth: boolean, extra?: string) {
-  return `${variant === "chip" ? BTN_CHIP : BTN_INPUT}${fullWidth ? " w-full justify-start" : ""}${extra ? ` ${extra}` : ""}`;
+  return `${variant === "chip" ? BTN_CHIP : BTN_INPUT}${fullWidth ? " w-full justify-between" : ""}${extra ? ` ${extra}` : ""}`;
 }
 
 // ---------- chon 1 ngay ----------
@@ -154,8 +178,9 @@ export function DatePicker({ value, onChange, min, max, yearFrom, yearTo, rangeS
   });
   const [hover, setHover] = useState<string | null>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
   const [rect, setRect] = useState<{ left: number; top: number; bottom: number } | null>(null);
-  useEscapeClose(open, () => setOpen(false));
+  useDismiss(open, () => { setHover(null); setOpen(false); }, btnRef, popupRef);
   const openPicker = () => {
     const r = btnRef.current?.getBoundingClientRect();
     if (r) setRect({ left: r.left, top: r.top, bottom: r.bottom });
@@ -180,15 +205,14 @@ export function DatePicker({ value, onChange, min, max, yearFrom, yearTo, rangeS
   };
   return (
     <div className={fullWidth ? "relative block w-full" : "relative inline-block"}>
-      <button ref={btnRef} type="button" className={pickerButtonClass(variant, !!fullWidth, className)} onClick={() => (open ? setOpen(false) : openPicker())}>
-        <IconCalendar className="h-4 w-4 shrink-0" />
-        <span>{value ? fmtDate(value) : placeholder ?? "Chọn ngày"}</span>
+      <button ref={btnRef} type="button" aria-haspopup="dialog" aria-expanded={open} className={pickerButtonClass(variant, !!fullWidth, className)} onClick={() => (open ? setOpen(false) : openPicker())}>
+        <span className="truncate">{value ? fmtDate(value) : placeholder ?? "Chọn ngày"}</span>
+        <IconCalendar className="h-4 w-4 shrink-0 text-muted" />
       </button>
       {open && rect && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <CalendarPopup
-            rect={rect} view={view} setView={setView} dayClass={dayClass} onDay={pick} onHover={setHover} yearFrom={yearFrom ?? (min ? Number(min.slice(0, 4)) : undefined)} yearTo={yearTo ?? (max ? Number(max.slice(0, 4)) : undefined)}
+        <CalendarPopup
+          popupRef={popupRef}
+          rect={rect} view={view} setView={setView} dayClass={dayClass} onDay={pick} onHover={setHover} yearFrom={yearFrom ?? (min ? Number(min.slice(0, 4)) : undefined)} yearTo={yearTo ?? (max ? Number(max.slice(0, 4)) : undefined)}
             footer={
               <div>
                 {rangeStart && (
@@ -214,8 +238,7 @@ export function DatePicker({ value, onChange, min, max, yearFrom, yearTo, rangeS
                 </div>
               </div>
             }
-          />
-        </>
+        />
       )}
     </div>
   );
@@ -237,8 +260,10 @@ export function DateRangePicker({ from, to, onChange, min, max, yearFrom, yearTo
   const [start, setStart] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
   const [rect, setRect] = useState<{ left: number; top: number; bottom: number } | null>(null);
-  useEscapeClose(open, () => setOpen(false));
+  // Dong giua chung (da bam ngay bat dau) thi bo lua chon do, khoang cu giu nguyen.
+  useDismiss(open, () => { setStart(null); setHover(null); setOpen(false); }, btnRef, popupRef);
   const openPicker = () => {
     const r = btnRef.current?.getBoundingClientRect();
     if (r) setRect({ left: r.left, top: r.top, bottom: r.bottom });
@@ -272,15 +297,14 @@ export function DateRangePicker({ from, to, onChange, min, max, yearFrom, yearTo
   const label = from && to ? `${fmtDate(from)} → ${fmtDate(to)}` : "Chọn ngày đến → ngày đi";
   return (
     <div className={fullWidth ? "relative block w-full" : "relative inline-block"}>
-      <button ref={btnRef} type="button" className={pickerButtonClass(variant, !!fullWidth, className)} onClick={() => (open ? setOpen(false) : openPicker())}>
-        <IconCalendar className="h-4 w-4 shrink-0" />
-        <span>{label}</span>
+      <button ref={btnRef} type="button" aria-haspopup="dialog" aria-expanded={open} className={pickerButtonClass(variant, !!fullWidth, className)} onClick={() => (open ? setOpen(false) : openPicker())}>
+        <span className="truncate">{label}</span>
+        <IconCalendar className="h-4 w-4 shrink-0 text-muted" />
       </button>
       {open && rect && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <CalendarPopup
-            rect={rect} view={view} setView={setView} dayClass={dayClass} onDay={pick} onHover={setHover} yearFrom={yearFrom ?? (min ? Number(min.slice(0, 4)) : undefined)} yearTo={yearTo ?? (max ? Number(max.slice(0, 4)) : undefined)}
+        <CalendarPopup
+          popupRef={popupRef}
+          rect={rect} view={view} setView={setView} dayClass={dayClass} onDay={pick} onHover={setHover} yearFrom={yearFrom ?? (min ? Number(min.slice(0, 4)) : undefined)} yearTo={yearTo ?? (max ? Number(max.slice(0, 4)) : undefined)}
             footer={
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs text-muted">
@@ -297,8 +321,7 @@ export function DateRangePicker({ from, to, onChange, min, max, yearFrom, yearTo
                 )}
               </div>
             }
-          />
-        </>
+        />
       )}
     </div>
   );

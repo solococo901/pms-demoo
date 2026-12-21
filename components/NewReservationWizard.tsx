@@ -1,4 +1,8 @@
 "use client";
+// AUDIT1233-20261222 — panel sua gia ro rang/dong nhat theme: nhan tieng Viet, ngay/thu, gia goc-sau sua-chenh lech, o gia co vien.
+// AUDIT1232-20261222 — Select Source nhom Direct / Third Party OTA, ben thu tien theo lua chon, mau theme PMS.
+// AUDIT1231-20261222 — mau wizard theo token PMS: o nguon trang/chu dam, xanh chi nut chinh/dang chon.
+// AUDIT1230-20261222 — lich ngay bam ngoai/Esc dong khong chon; bo khung gia Allotment/Promo/View/Display/Payment, chi giu tinh nang that.
 // AUDIT1229-20261222 — mot Select Source duy nhat; Le tan kem nguon phu trong cung o chon.
 // AUDIT1228-20261222 — Availability layout Cloudbeds: bang loai phong/gia/ton/khach/so luong + sua gia inline.
 // AUDIT1227-20261222 — doi kenh/ngay/loai dat ve chua tim + nut SEARCH o khung trong; hang nguon thang hang.
@@ -14,7 +18,7 @@
 // CASE11FIX-20261213 — kiem tra SDT + ngay sinh 1926-nay.
 // FIX33 — components/NewReservationWizard.tsx (Tao don 5 buoc); tong ket tao don: chua thue + VAT = tong.
 // Chon goi chuan nhu luoi gia: goi goc room_only truoc, roi goi suy ra theo cong thuc kenh.
-// Buoc 1 them tung phong vao gio (moi phong = 1 don rieng); buoc 2-4 xac nhan, khach, dich vu them; buoc 5 Payment chua lam.
+// Buoc 1 them tung phong vao gio (moi phong = 1 don rieng); buoc 2-4 xac nhan, khach, dich vu them roi tao don.
 // Doi sang token toi gian 2026-11-21; moi buoc kiem tra qua lib/booking-rules.ts truoc khi luu.
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
@@ -118,7 +122,6 @@ const STEPS = [
   { n: 2, label: "Details" },
   { n: 3, label: "Guests" },
   { n: 4, label: "Add-ons" },
-  { n: 5, label: "Payment" },
 ];
 
 const newCode = () =>
@@ -130,6 +133,7 @@ const localToday = () => {
 };
 
 const fmtDate = (d: string) => d.split("-").reverse().join("/");
+const weekdayLabel = (d: string) => ["CN", "T2", "T3", "T4", "T5", "T6", "T7"][new Date(`${d}T00:00:00`).getDay()]; // AUDIT1233
 const monthKey = (d: string) => d.slice(0, 7);
 const monthLabel = (d: string) => `Tháng ${Number(d.slice(5, 7))}/${d.slice(0, 4)}`;
 function groupByMonth<T extends { date: string }>(rows: T[]): { key: string; label: string; rows: T[] }[] {
@@ -180,6 +184,7 @@ export default function NewReservationWizard({
   // Nguon dat phong (FIN2): o chon rieng, chi nguon chinh; mac dinh Le tan.
   // Thue tien phong cua don chup theo nguon nay (snapshot) luc tao don.
   const [bookSourceCode, setBookSourceCode] = useState("front-desk");
+  const [paymentCollectorChoice, setPaymentCollectorChoice] = useState<"channel_collect" | "hotel_collect">("hotel_collect"); // AUDIT1232
   const [primarySources, setPrimarySources] = useState<{ id: string; code: string; name: string }[]>([]);
   const [taxes, setTaxes] = useState<TaxFee[]>(DEFAULT_TAXES);
   const [sourceAssigns, setSourceAssigns] = useState<SourceTaxAssignment[]>([]);
@@ -198,7 +203,6 @@ export default function NewReservationWizard({
   const [typeFilter, setTypeFilter] = useState("all"); // AUDIT1228
   const [policyFilter, setPolicyFilter] = useState("all"); // AUDIT1228: loc theo goi gia
   const [priceMode, setPriceMode] = useState<"starting" | "avg">("starting"); // AUDIT1228
-  const [displayMode, setDisplayMode] = useState("base"); // AUDIT1228
   const [cart, setCart] = useState<CartItem[]>([]);
   // Trang thai mac dinh cho don moi: doc tu profile.defaultDirectStatus cua KS.
   const [defaultStatus, setDefaultStatus] = useState<"confirmed" | "pending">("confirmed");
@@ -372,7 +376,8 @@ export default function NewReservationWizard({
   // (gia van theo goi Front Desk, nguon phu chi ghi nhan + chup thue).
   const frontDeskSubSources = sourceOptions.filter((o) => o.code !== "website");
   const frontDeskSubCode = frontDeskSubSources.some((o) => o.code === bookSourceCode) ? bookSourceCode : "front-desk";
-  const selectSourceValue = source === "frontdesk" ? `frontdesk:${frontDeskSubCode}` : source;
+  const effectiveCollector = isOtaChannelCode(source) ? paymentCollectorChoice : "hotel_collect"; // AUDIT1232
+  const selectSourceValue = source === "frontdesk" ? `frontdesk:${frontDeskSubCode}` : isOtaChannelCode(source) ? `ota:${source}:${effectiveCollector}` : source;
   // Anh chup thue tien phong cho don moi: theo nguon da chon; bang thue
   // chua tai duoc (chua chay SQL) thi dung ban chup mac dinh VAT8.
   const bookingSnapshot = () =>
@@ -468,7 +473,7 @@ export default function NewReservationWizard({
   }, 0);
   const subtotal = cartRoomSum + addOnsAll + addOnsAllVat;
   const grandTotal = subtotal;
-  const balanceDue = grandTotal; // chua thu tien — thu o buoc Payment (sau) hoac tai quay
+  const balanceDue = grandTotal; // chua thu tien — thu tai quay sau khi tao don
 
   function goTo(n: number) {
     if (minus.minusAttempt && n !== step) return setError(NEGATIVE_MONEY_ERROR); // NOMINUS2: o chua xoa trong thi khong roi buoc (o bi go khoi man hinh se ket co)
@@ -653,7 +658,7 @@ export default function NewReservationWizard({
         guestName: guestName.trim() || "Giỏ tạo đơn",
         guestPhone: guestPhone.trim(),
         channelCode: source,
-        paymentCollector: CHANNELS.find((c) => c.code === source)?.type === "ota" ? "channel_collect" : "hotel_collect",
+        paymentCollector: effectiveCollector, // AUDIT1232
         roomNumbers: item.roomNumber ? [item.roomNumber] : [],
         roomTypeId: item.roomTypeId,
         ratePlanId: item.planId,
@@ -728,8 +733,7 @@ export default function NewReservationWizard({
     }
     setError("");
     setCreating(true);
-    const collector =
-      CHANNELS.find((c) => c.code === source)?.type === "ota" ? "channel_collect" : "hotel_collect";
+const collector = effectiveCollector; // AUDIT1232
     const codes: string[] = [];
     const dShort = (d: string) => d.split("-").reverse().join("/");
     // Don nhom (loai A kieu Cloudbeds): dat >= 2 phong 1 lan thi cac don
@@ -936,7 +940,7 @@ export default function NewReservationWizard({
             {addOnsAll > 0 && (<div className="flex justify-between"><span className="text-muted">Dịch vụ thêm (chưa thuế)</span><b className="text-ink">{money(addOnsAll)}</b></div>)}
             {addOnsAllVat > 0 && (<div className="flex justify-between"><span className="text-muted">VAT 10% (dịch vụ)</span><b className="text-ink">{money(addOnsAllVat)}</b></div>)}
             <div className="flex justify-between border-t border-line pt-1.5"><span className="text-muted">Tổng tiền</span><b className="text-ink">{money(grandTotal)}</b></div>
-            <div className="flex justify-between"><span className="text-muted">Đã thu</span><b className="text-ink">{formatMoney(0, currency)} — {isOtaChannelCode(source) ? `${getChannelName(source)} thu hộ tiền phòng; quầy chỉ thu dịch vụ phát sinh` : "thu tại quầy"}</b></div>
+            <div className="flex justify-between"><span className="text-muted">Đã thu</span><b className="text-ink">{formatMoney(0, currency)} — {effectiveCollector === "channel_collect" ? `${getChannelName(source)} thu hộ tiền phòng; quầy chỉ thu dịch vụ phát sinh` : "thu tại quầy"}</b></div>
           </div>
           <div className="mt-5 flex flex-wrap justify-center gap-2">
             <Link href={`/${hotelId}/reservations`} className="cb-btn-ghost px-4 py-2.5 text-sm">
@@ -951,15 +955,14 @@ export default function NewReservationWizard({
 
   return (
     <div>
-      {/* tieu de + 5 buoc (buoc 5 Payment chua lam — hien mo, de chen sau) */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      {/* tieu de + 4 buoc that */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold text-ink">New Reservation</h1>
         <div className="flex flex-wrap items-center gap-2">
           {STEPS.map((s) => {
             const active = step === s.n;
             const done = s.n < step;
-            const disabled = s.n === 5;
-            const clickable = !disabled && s.n <= maxStep;
+            const clickable = s.n <= maxStep;
             return (
               <button
                 key={s.n}
@@ -971,8 +974,7 @@ export default function NewReservationWizard({
                     : done
                       ? "bg-success-soft font-medium text-success"
                       : "bg-[var(--nui-bg)] text-muted"
-                } ${disabled ? "opacity-70" : ""}`}
-                title={disabled ? "Bước Payment sẽ chèn vào sau" : undefined}
+                }`}
               >
                 <span
                   className={`flex h-5 w-5 items-center justify-center rounded-full text-xs font-bold ${
@@ -982,7 +984,6 @@ export default function NewReservationWizard({
                   {s.n}
                 </span>
                 {s.label}
-                {disabled && <span className="text-xs">(sau)</span>}
               </button>
             );
           })}
@@ -992,7 +993,7 @@ export default function NewReservationWizard({
       {/* hang tim kiem — buoc 1, layout Cloudbeds (AUDIT1228) */}
       {step === 1 && (
         <div className="cb-card mt-4 p-4">
-          <div className="grid items-end gap-4 md:grid-cols-2 xl:grid-cols-[1.25fr_1fr_1fr_1.25fr_1fr_auto]">
+          <div className="grid items-end gap-4 md:grid-cols-2 xl:grid-cols-[1.4fr_1fr_1fr_auto]">
             <label className="text-sm font-medium text-ink">
               Select Source *
               <select
@@ -1000,50 +1001,56 @@ export default function NewReservationWizard({
                 onChange={(e) => {
                   const v = e.target.value;
                   if (v.startsWith("frontdesk:")) {
-                    // Doi nguon phu Le tan: gia/goi khong doi, giu nguyen gio + ket qua tim.
                     setSource("frontdesk");
                     setBookSourceCode(v.slice("frontdesk:".length));
+                    setPaymentCollectorChoice("hotel_collect");
                     if (source !== "frontdesk") clearCartForNewSearch();
+                  } else if (v.startsWith("ota:")) {
+                    const [, code, collector] = v.split(":");
+                    setSource(code);
+                    setBookSourceCode(CHANNEL_SOURCE_CODE[code] ?? "front-desk");
+                    setPaymentCollectorChoice(collector === "hotel_collect" ? "hotel_collect" : "channel_collect");
+                    if (source !== code) clearCartForNewSearch();
                   } else {
                     setSource(v);
                     setBookSourceCode(CHANNEL_SOURCE_CODE[v] ?? "front-desk");
+                    setPaymentCollectorChoice("hotel_collect");
                     if (source !== v) clearCartForNewSearch();
                   }
                 }}
-                className="mt-1 block h-[42px] w-full rounded-md border border-primary bg-primary px-3 text-sm font-semibold uppercase text-white shadow-sm transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40"
+                className="mt-1 block h-[42px] w-full rounded-md border border-line bg-surface px-3 text-sm font-semibold text-ink shadow-sm transition hover:border-line-strong hover:bg-primary-soft/40 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
               >
-                {CHANNELS.flatMap((c) =>
-                  c.code === "frontdesk"
-                    ? frontDeskSubSources.map((o) => (
-                        <option key={`frontdesk:${o.code}`} value={`frontdesk:${o.code}`}>Front Desk — {o.name}</option>
-                      ))
-                    : [<option key={c.code} value={c.code}>{c.name}</option>]
-                )}
+                <optgroup label="Direct" className="bg-surface font-semibold text-muted">
+                  <option value="website" className="bg-surface text-ink">Website / Booking Engine</option>
+                  {frontDeskSubSources.map((o) => (
+                    <option key={`frontdesk:${o.code}`} value={`frontdesk:${o.code}`} className="bg-surface text-ink">{o.code === "walk-in" ? "Walk-In" : o.code === "phone" ? "Phone" : o.code === "email" ? "Email" : o.code === "front-desk" ? "Front Desk (Lễ tân)" : o.name}</option>
+                  ))}
+                </optgroup>
+                <optgroup label="Third Party — OTA" className="bg-surface font-semibold text-muted">
+                  {CHANNELS.filter((c) => c.type === "ota").flatMap((c) =>
+                    c.code === "airbnb"
+                      ? [<option key={`${c.code}:channel`} value={`ota:${c.code}:channel_collect`} className="bg-surface text-ink">{c.name} (Channel Collect Booking)</option>]
+                      : [
+                          <option key={`${c.code}:channel`} value={`ota:${c.code}:channel_collect`} className="bg-surface text-ink">{c.name} (Channel Collect Booking)</option>,
+                          <option key={`${c.code}:hotel`} value={`ota:${c.code}:hotel_collect`} className="bg-surface text-ink">{c.name} (Hotel Collect Booking)</option>,
+                        ]
+                  )}
+                </optgroup>
               </select>
             </label>
             <label className="text-sm font-medium text-ink">
               Check-In
               <span className="mt-1 block">
-                <DatePicker value={checkIn} onChange={(v) => { setCheckIn(v); if (v && checkOut && v >= checkOut) setCheckOut(addDays(v, 1)); clearCartForNewSearch(); }} min={todayStr || undefined} />
+                <DatePicker fullWidth value={checkIn} onChange={(v) => { setCheckIn(v); if (v && checkOut && v >= checkOut) setCheckOut(addDays(v, 1)); clearCartForNewSearch(); }} min={todayStr || undefined} />
               </span>
             </label>
             <label className="text-sm font-medium text-ink">
               Check-Out
               <span className="mt-1 block">
-                <DatePicker value={checkOut} onChange={(v) => { setCheckOut(v); clearCartForNewSearch(); }} min={checkIn ? addDays(checkIn, 1) : todayStr ? addDays(todayStr, 1) : undefined} rangeStart={checkIn || undefined} />
+                <DatePicker fullWidth value={checkOut} onChange={(v) => { setCheckOut(v); clearCartForNewSearch(); }} min={checkIn ? addDays(checkIn, 1) : todayStr ? addDays(todayStr, 1) : undefined} rangeStart={checkIn || undefined} />
               </span>
             </label>
-            <label className="text-sm font-medium text-ink">
-              Allotment Block
-              <select disabled value="none" className="mt-1 block h-[42px] w-full rounded-md border border-line bg-[var(--nui-bg)] px-3 text-sm uppercase text-muted" title="Chưa dùng allotment block">
-                <option value="none">NONE SELECTED</option>
-              </select>
-            </label>
-            <label className="text-sm font-medium text-ink">
-              Promo code
-              <input disabled placeholder="Enter promo code" className="mt-1 block h-[42px] w-full border-0 border-b border-line bg-transparent px-1 text-sm text-muted outline-none" title="Chưa dùng mã khuyến mãi" />
-            </label>
-            <button onClick={runSearch} disabled={minus.minusAttempt} className="inline-flex h-[42px] items-center justify-center gap-2 rounded-full bg-success px-8 text-sm font-bold text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50">
+            <button onClick={runSearch} disabled={minus.minusAttempt} className="inline-flex h-[42px] items-center justify-center gap-2 rounded-full bg-primary px-8 text-sm font-bold text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50">
               <IconSearch className="h-4 w-4" /> SEARCH
             </button>
           </div>
@@ -1073,7 +1080,7 @@ export default function NewReservationWizard({
               </p>
             )}
             {minus.minusAttempt && <span className="pb-2 text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
-            <span className="max-w-xl pb-2 text-xs text-muted">OTA do kênh thu hộ tiền phòng (quầy chỉ thu dịch vụ phát sinh); Website / Front Desk do khách sạn tự thu.</span>
+            <span className="min-w-[240px] flex-1 pb-2 text-xs leading-relaxed text-muted">OTA chọn Channel Collect thì kênh thu hộ tiền phòng; Hotel Collect / Website / Front Desk do khách sạn tự thu.</span>
           </div>
         </div>
       )}
@@ -1081,7 +1088,7 @@ export default function NewReservationWizard({
       <div className="mt-4 grid min-w-0 overflow-hidden rounded-xl border border-line bg-surface lg:grid-cols-[280px_minmax(0,1fr)]">
         {/* cot trai: ACCOMMODATIONS — phong da chon, layout Cloudbeds */}
         <div className="border-b border-line lg:border-b-0 lg:border-r">
-          <div className="bg-primary px-4 py-3 text-sm font-bold tracking-wide text-white">ACCOMMODATIONS</div>
+          <div className="border-b border-line bg-primary-soft px-4 py-3 text-sm font-bold tracking-wide text-primary">ACCOMMODATIONS</div>
           {cart.length === 0 ? (
             <div className="p-5 text-center">
               <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[var(--nui-bg)]"><IconBed className="h-7 w-7 text-muted" /></div>
@@ -1140,20 +1147,6 @@ export default function NewReservationWizard({
             <div>
               {/* hang loc — layout Cloudbeds */}
               <div className="flex flex-wrap items-end gap-x-5 gap-y-3 border-b-2 border-primary px-4 py-3">
-                <div className="text-sm text-ink">
-                  View <span className="text-muted" title="Danh sách loại phòng">ⓘ</span>
-                  <span className="mt-1 flex overflow-hidden rounded border border-line">
-                    <button type="button" className="bg-ink px-3 py-1.5 text-sm text-white transition hover:brightness-125 active:scale-[0.96]" title="Dạng danh sách">≡</button>
-                    <button type="button" disabled className="bg-surface px-3 py-1.5 text-sm text-muted opacity-50" title="Dạng lưới chưa dùng">▦</button>
-                  </span>
-                </div>
-                <label className="text-sm text-ink">
-                  Display:
-                  <select value={displayMode} onChange={(e) => setDisplayMode(e.target.value)} className="mt-1 block h-9 rounded bg-[var(--nui-bg)] px-2 text-sm uppercase text-ink transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40">
-                    <option value="base">BASE RATES</option>
-                    <option value="channel">CHANNEL RATES</option>
-                  </select>
-                </label>
                 <label className="text-sm text-ink">
                   Select accommodations:
                   <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} className="mt-1 block h-9 rounded bg-[var(--nui-bg)] px-2 text-sm uppercase text-ink transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40">
@@ -1162,7 +1155,7 @@ export default function NewReservationWizard({
                   </select>
                 </label>
                 <label className="text-sm text-ink">
-                  <span className="sr-only">Policies</span>
+                  Policies:
                   <select value={policyFilter} onChange={(e) => setPolicyFilter(e.target.value)} className="mt-1 block h-9 rounded bg-[var(--nui-bg)] px-2 text-sm uppercase text-ink transition hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-primary/40">
                     <option value="all">ALL POLICIES</option>
                     {Array.from(new Set(offers.map((o) => o.plan?.name).filter(Boolean))).map((n) => (<option key={n} value={n}>{n}</option>))}
@@ -1175,14 +1168,14 @@ export default function NewReservationWizard({
                     <button type="button" onClick={() => setPriceMode("avg")} className={`px-3 py-1.5 text-xs font-semibold uppercase transition hover:brightness-95 active:scale-[0.96] ${priceMode === "avg" ? "bg-primary text-white" : "bg-surface text-ink"}`}>EST. AVG/NIGHT</button>
                   </span>
                 </div>
-                <span className="pb-1 text-xs text-muted">{nights > 0 ? `${nights} đêm · ${fmtDate(checkIn)} → ${fmtDate(checkOut)} · ${adults + children} khách${cart.length > 0 ? ` · Đã thêm ${cart.length} phòng` : ""}` : "Chọn ngày đến / ngày đi rồi bấm SEARCH."}</span>
+                <span className="ml-auto pb-1 text-xs text-muted">{nights > 0 ? `${nights} đêm · ${fmtDate(checkIn)} → ${fmtDate(checkOut)} · ${adults + children} khách${cart.length > 0 ? ` · Đã thêm ${cart.length} phòng` : ""}` : "Chọn ngày đến / ngày đi rồi bấm SEARCH."}</span>
               </div>
 
               {!searched ? (
                 <div className="py-16 text-center">
                   <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-[var(--nui-bg)]"><IconCalendar className="h-8 w-8 text-muted" /></div>
                   <p className="mt-4 text-sm text-muted">{nights > 0 ? `Đã chọn ${nights} đêm · ${fmtDate(checkIn)} → ${fmtDate(checkOut)} — bấm SEARCH để xem phòng trống.` : "Chọn ngày đến / ngày đi rồi bấm SEARCH để xem phòng trống."}</p>
-                  <button onClick={runSearch} disabled={minus.minusAttempt} className="mt-4 inline-flex items-center gap-2 rounded-full bg-success px-6 py-2.5 text-sm font-bold text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50"><IconSearch className="h-4 w-4" /> SEARCH</button>
+                  <button onClick={runSearch} disabled={minus.minusAttempt} className="mt-4 inline-flex items-center gap-2 rounded-full bg-primary px-6 py-2.5 text-sm font-bold text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50"><IconSearch className="h-4 w-4" /> SEARCH</button>
                 </div>
               ) : roomTypes.filter((t) => t.active !== false).length === 0 ? (
                 <p className="py-10 text-center text-sm text-muted">Khách sạn chưa có loại phòng nào — tạo loại phòng ở Thiết lập khách sạn trước.</p>
@@ -1224,6 +1217,10 @@ export default function NewReservationWizard({
                           : soldOut ? (already > 0 ? `Đã thêm hết ${o.left} phòng còn trống của loại này.` : `Hết phòng${o.worstDate ? ` đêm ${fmtDate(o.worstDate)}` : ""} — không tạo được đơn.`)
                           : overCapacity ? "Quá sức chứa loại phòng này."
                           : noAdult ? "Phải có ít nhất 1 người lớn." : "";
+                        const editOriginalTotal = o.bd ? o.bd.perNight.reduce((sum, n) => sum + (n.price ?? 0), 0) : 0; // AUDIT1233
+                        const editDraftTotal = o.bd ? o.bd.perNight.reduce((sum, n) => sum + (parseMoneyInput(editDraft[n.date] ?? "", currency) || 0), 0) : 0; // AUDIT1233
+                        const editDiff = editDraftTotal - editOriginalTotal; // AUDIT1233
+                        const editChangedCount = o.bd ? o.bd.perNight.filter((n) => (parseMoneyInput(editDraft[n.date] ?? "", currency) || 0) !== (n.price ?? 0)).length : 0; // AUDIT1233
                         return (
                           <Fragment key={o.type.id}>
                           <tr className="border-b border-line align-middle transition hover:bg-primary-soft/40">
@@ -1235,7 +1232,7 @@ export default function NewReservationWizard({
                             <td className="whitespace-nowrap px-3 py-3">
                               {shownPrice !== null && !unpriced ? (
                                 <span className="flex items-center gap-2">
-                                  <button type="button" disabled={disabled} onClick={() => openRateEditor(o)} className="text-primary underline transition hover:brightness-90 active:scale-[0.96] disabled:opacity-40" title="Sửa giá từng đêm">Edit</button>
+                                  <button type="button" disabled={disabled} onClick={() => openRateEditor(o)} className="font-medium text-primary underline decoration-primary/40 underline-offset-2 transition hover:decoration-primary hover:brightness-90 active:scale-[0.96] disabled:opacity-40" title="Sửa giá từng đêm">Sửa giá</button>
                                   <span className="font-medium text-ink">{money(shownPrice)}</span>
                                   {rateEdits[o.type.id] && <span className="rounded-full bg-warning-soft px-2 py-0.5 text-xs text-warning">Đã sửa giá</span>}
                                 </span>
@@ -1270,36 +1267,62 @@ export default function NewReservationWizard({
                             <tr key={`${o.type.id}-warn`} className="border-b border-line"><td colSpan={9} className="px-4 py-1.5 text-xs text-warning">{warn}</td></tr>
                           )}
                           {editingTypeId === o.type.id && o.bd && (
-                            <tr key={`${o.type.id}-edit`} className="border-b border-line bg-primary-soft/60">
-                              <td colSpan={9} className="px-4 py-3">
-                                <div className="min-w-0 max-w-full space-y-2 overflow-hidden">
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <div className="text-sm text-ink">Total Price <b>{money(o.bd.perNight.reduce((sum, n) => sum + (parseMoneyInput(editDraft[n.date] ?? "", currency) || 0), 0))}</b> <span className="text-xs text-muted">· {o.type.name} · {o.bd.perNight.length} đêm</span></div>
-                                    <div className="flex flex-wrap gap-2">
-                                      <button onClick={() => { minus.reset(); setRateEdits((prev) => { const next = { ...prev }; delete next[o.type.id]; return next; }); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Về giá gốc</button>
-                                      <button onClick={() => { minus.reset(); setEditingTypeId(null); }} className="rounded bg-[var(--nui-bg)] px-4 py-1.5 text-xs font-semibold uppercase text-ink transition hover:brightness-95 active:scale-[0.96]">CANCEL</button>
-                                      <button onClick={() => applyRateEdit(o)} disabled={minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))} className="rounded bg-primary px-4 py-1.5 text-xs font-semibold uppercase text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50">APPLY</button>
+                            <tr key={`${o.type.id}-edit`} className="border-b border-line bg-surface-muted">
+                              <td colSpan={9} className="px-4 py-4">
+                                <div className="min-w-0 max-w-full overflow-hidden rounded-xl border border-line bg-surface shadow-card">
+                                  <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3">
+                                    <div className="min-w-0">
+                                      <div className="text-sm font-bold text-ink">Sửa giá từng đêm — {o.type.name}</div>
+                                      <div className="mt-0.5 text-xs text-muted">{o.plan?.name ?? "Gói giá"} · {fmtDate(checkIn)} → {fmtDate(checkOut)} · {o.bd.perNight.length} đêm · Giá đã gồm VAT 8%</div>
+                                    </div>
+                                    <div className="flex shrink-0 flex-wrap gap-2">
+                                      <button type="button" onClick={() => { minus.reset(); setRateEdits((prev) => { const next = { ...prev }; delete next[o.type.id]; return next; }); setEditingTypeId(null); }} className="cb-btn-ghost h-9 px-3 text-xs">Về giá gốc</button>
+                                      <button type="button" onClick={() => { minus.reset(); setEditingTypeId(null); }} className="cb-btn-ghost h-9 px-4 text-xs">Hủy</button>
+                                      <button type="button" onClick={() => applyRateEdit(o)} disabled={minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))} className="cb-btn-primary h-9 px-4 text-xs disabled:cursor-not-allowed disabled:opacity-50">Áp dụng giá</button>
                                     </div>
                                   </div>
-                                  <div className="max-w-full overflow-x-auto pb-2">
-                                    <div className="flex w-max gap-5">
-                                      {groupByMonth(o.bd.perNight).map((grp) => (
-                                        <div key={grp.key} className="shrink-0">
-                                          <div className="mb-1 text-xs font-bold uppercase text-ink">{grp.label} · {grp.rows.length} đêm</div>
-                                          <div className="flex gap-2">
-                                            {grp.rows.map((n) => (
-                                              <label key={n.date} className="w-24 shrink-0 space-y-1 text-xs text-muted">
-                                                <span className="block text-center">{fmtDate(n.date).slice(0, 5)}</span>
-                                                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="decimal" value={editDraft[n.date] ?? ""} aria-invalid={minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "")} onChange={(e) => setEditDraft((prev) => ({ ...prev, [n.date]: moneyInputText(e.target.value, currency) }))} className={`w-full border-0 border-b bg-transparent px-1 py-1.5 text-right text-sm text-ink outline-none transition focus:border-primary ${minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "") ? "border-danger" : "border-line"}`} />
-                                              </label>
-                                            ))}
+                                  <div className="grid gap-px border-b border-line bg-line sm:grid-cols-3">
+                                    <div className="bg-surface px-4 py-2.5"><div className="text-xs text-muted">Tổng giá gốc</div><div className="mt-0.5 text-sm font-semibold tabular-nums text-ink">{money(editOriginalTotal)}</div></div>
+                                    <div className="bg-primary-soft px-4 py-2.5"><div className="text-xs text-muted">Tổng sau sửa</div><div className="mt-0.5 text-sm font-bold tabular-nums text-primary">{money(editDraftTotal)}</div></div>
+                                    <div className="bg-surface px-4 py-2.5"><div className="text-xs text-muted">Chênh lệch{editChangedCount > 0 ? ` · ${editChangedCount} đêm đã đổi` : ""}</div><div className={`mt-0.5 text-sm font-semibold tabular-nums ${editDiff === 0 ? "text-muted" : editDiff > 0 ? "text-warning" : "text-success"}`}>{editDiff === 0 ? "Không đổi" : `${editDiff > 0 ? "Tăng" : "Giảm"} ${money(Math.abs(editDiff))}`}</div></div>
+                                  </div>
+                                  <div className="max-w-full overflow-x-auto px-4 py-3">
+                                    <div className="flex w-max items-start gap-4">
+                                      {groupByMonth(o.bd.perNight).map((grp) => {
+                                        const grpTotal = grp.rows.reduce((sum, n) => sum + (parseMoneyInput(editDraft[n.date] ?? "", currency) || 0), 0);
+                                        return (
+                                        <section key={grp.key} className="shrink-0 rounded-lg border border-line bg-surface-muted p-3">
+                                          <div className="mb-2 flex items-baseline justify-between gap-4">
+                                            <h3 className="text-xs font-bold text-ink">{grp.label} <span className="font-medium text-muted">· {grp.rows.length} đêm</span></h3>
+                                            <span className="text-xs font-semibold tabular-nums text-ink">{money(grpTotal)}</span>
                                           </div>
-                                        </div>
-                                      ))}
+                                          <div className="flex gap-2">
+                                            {grp.rows.map((n) => {
+                                              const draftValue = parseMoneyInput(editDraft[n.date] ?? "", currency) || 0;
+                                              const changed = draftValue !== (n.price ?? 0);
+                                              const invalid = minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "");
+                                              return (
+                                              <label key={n.date} className={`w-[118px] shrink-0 rounded-lg border bg-surface p-2 transition ${invalid ? "border-danger" : changed ? "border-primary" : "border-line"}`}>
+                                                <span className="flex items-baseline justify-between gap-1 text-xs">
+                                                  <span className="font-bold text-ink">{weekdayLabel(n.date)}</span>
+                                                  <span className="tabular-nums text-muted">{fmtDate(n.date)}</span>
+                                                </span>
+                                                <span className="mt-1.5 block text-[11px] font-medium text-muted">Giá / đêm ({currency === "USD" ? "USD" : "VNĐ"})</span>
+                                                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="decimal" value={editDraft[n.date] ?? ""} aria-label={`Giá đêm ${fmtDate(n.date)} ${o.type.name}`} aria-invalid={invalid} onChange={(e) => setEditDraft((prev) => ({ ...prev, [n.date]: moneyInputText(e.target.value, currency) }))} className={`mt-1 h-9 w-full rounded-md border bg-surface px-2 text-right text-sm font-semibold tabular-nums text-ink outline-none transition hover:border-line-strong focus:border-primary focus:ring-2 focus:ring-primary/20 ${invalid ? "border-danger" : changed ? "border-primary bg-primary-soft" : "border-line"}`} />
+                                                <span className={`mt-1 block min-h-4 text-[11px] ${changed ? "font-medium text-primary" : "text-subtle"}`}>{changed ? `Giá gốc ${money(n.price ?? 0)}` : "Giá gốc"}</span>
+                                              </label>
+                                              );
+                                            })}
+                                          </div>
+                                        </section>
+                                        );
+                                      })}
                                     </div>
                                   </div>
-                                  {(minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))) && <p className="text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</p>}
-                                  <p className="text-xs text-muted">Giá sửa chỉ áp cho đơn này, không đổi giá của gói. Cuộn ngang trong khung để xem các tháng sau.</p>
+                                  <div className="border-t border-line px-4 py-2.5">
+                                    {(minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))) && <p className="mb-1 text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</p>}
+                                    <p className="text-xs text-muted">Giá sửa chỉ áp cho đơn này, không đổi giá của gói.{o.bd.perNight.length > 7 ? " Cuộn ngang trong khung để xem các đêm sau." : ""}</p>
+                                  </div>
                                 </div>
                               </td>
                             </tr>
@@ -1578,7 +1601,7 @@ export default function NewReservationWizard({
                 <div className="flex justify-between"><span>Dịch vụ thêm (áp dụng cho mỗi phòng)</span><span className="font-medium">{money(addOnsAll)}</span></div>
                 {addOnsAllVat > 0 && (<div className="flex justify-between"><span>VAT 10% (dịch vụ)</span><span className="font-medium">{money(addOnsAllVat)}</span></div>)}
                 <div className="flex justify-between border-t border-line pt-2 font-bold"><span>Tổng cộng</span><span>{money(grandTotal)}</span></div>
-                <div className="text-xs text-muted">{isOtaChannelCode(source) ? `Chưa ghi nhận tiền kênh — ${getChannelName(source)} thu hộ tiền phòng; quầy chỉ thu dịch vụ phát sinh.` : "Chưa thu tiền — thu tại quầy hoặc ở bước Payment (sẽ chèn sau)."}</div>
+                <div className="text-xs text-muted">{effectiveCollector === "channel_collect" ? `Chưa ghi nhận tiền kênh — ${getChannelName(source)} thu hộ tiền phòng; quầy chỉ thu dịch vụ phát sinh.` : "Chưa thu tiền — thu tại quầy sau khi tạo đơn."}</div>
               </div>
               <div className="flex gap-2">
                 <button onClick={() => goTo(3)} className="cb-btn-ghost px-4 py-2.5 text-sm">← Quay lại</button>
