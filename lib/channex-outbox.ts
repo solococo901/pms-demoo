@@ -1,4 +1,5 @@
-// CHANPART1-20261219 — gom gui toi da 1 luot/7 giay/toa, 429 cho dung retry_after khong dot attempts.
+// VERCELFIX3-20261221 — cap lib Channex dong bo pham vi goi/loai phong cho bulk/RatesCalendar.
+// CHANPART2-20261219 — delta dung pham vi, gom 1 luot/7 giay/toa, 429 cho retry_after.
 // MVP1A-20261218 — trinh duyet nhan viec (claim sending) truoc khi gui de khong gui trung voi cron may chu.
 // ============================================================
 // CHANNEX OUTBOX — lib/channex-outbox.ts
@@ -17,6 +18,7 @@ import {
   isoDay,
   type AvailabilityValue,
   type RestrictionValue,
+  type ChannexScope,
 } from "@/lib/channex-compute";
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
@@ -60,7 +62,7 @@ async function enqueueValues(
 // Goi duoc tu moi diem luu trong PMS: cac ngay duoc GOM lai,
 // sau 1,5 giay im lang moi tinh 1 lan (sua hang loat khong
 // phai tinh lai tung o).
-const pendingByHotel = new Map<string, Set<string>>();
+const pendingByHotel = new Map<string, { dates: Set<string>; scope?: ChannexScope; full: boolean }>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Nhung ngay tinh gia tri Channex that bai (loi DB/mang khi
@@ -85,14 +87,26 @@ export async function retryChannexQueue(hotelId: string): Promise<void> {
   window.dispatchEvent(new Event("channex-queue-error"));
 }
 
-export function queueChannexDates(dates: string[], hotelId: string = currentHotelId()) {
+export function queueChannexDates(dates: string[], hotelId: string = currentHotelId(), scope?: ChannexScope) {
   const today = isoDay(new Date());
   let added = false;
   for (const d of dates) {
     if (d >= today) {
-      if (!pendingByHotel.has(hotelId)) pendingByHotel.set(hotelId, new Set());
-      pendingByHotel.get(hotelId)!.add(d);
+      if (!pendingByHotel.has(hotelId)) pendingByHotel.set(hotelId, { dates: new Set(), full: false });
+      pendingByHotel.get(hotelId)!.dates.add(d);
       added = true;
+    }
+  }
+  if (added) {
+    const job = pendingByHotel.get(hotelId)!;
+    if (!scope) job.full = true;
+    else if (!job.full) {
+      job.scope = {
+        ratePlanIds: [...new Set([...(job.scope?.ratePlanIds ?? []), ...(scope.ratePlanIds ?? [])])],
+        roomTypeIds: [...new Set([...(job.scope?.roomTypeIds ?? []), ...(scope.roomTypeIds ?? [])])],
+      };
+      if (!job.scope.ratePlanIds?.length) delete job.scope.ratePlanIds;
+      if (!job.scope.roomTypeIds?.length) delete job.scope.roomTypeIds;
     }
   }
   // Bao chip dong bo ngay co thay doi moi (truoc ca 1,5 giay cho
@@ -105,9 +119,10 @@ export function queueChannexDates(dates: string[], hotelId: string = currentHote
     const jobs = [...pendingByHotel.entries()];
     pendingByHotel.clear();
     void (async () => {
-      for (const [hid, set] of jobs) {
+      for (const [hid, job] of jobs) {
+        const set = job.dates;
         try {
-          const { availability, restrictions } = await computeChannexValues([...set], hid);
+          const { availability, restrictions } = await computeChannexValues([...set], hid, undefined, job.full ? undefined : job.scope);
           await enqueueValues(availability, restrictions, hid);
         } catch (e) {
           // Giu lai ngay loi de chip dong bo canh bao + cho thu

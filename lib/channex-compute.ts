@@ -1,4 +1,5 @@
-// CHANPART1-20261219 — ngay theo gio may (VN), max_stay 0 khi xoa han che.
+// VERCELFIX3-20261221 — cap lib Channex dong bo pham vi goi/loai phong cho bulk/RatesCalendar.
+// CHANPART2b-20261219 — gop 2 pham vi (goi + loai phong) thi lay ca hai, khong roi dong ban.
 // MVP1A-20261218 — compute dung duoc ca phia may chu (truyen client service_role).
 // REG40FIX-20261216 — tru giu phong con han khoi ton Channex, tranh ban lo.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh + map split fields.
@@ -61,10 +62,13 @@ type RestrictionRow = {
   ctd: boolean;
 };
 
+export type ChannexScope = { ratePlanIds?: string[]; roomTypeIds?: string[] };
+
 export async function computeChannexValues(
   dates: string[],
   hotelId: string = currentHotelId(),
-  client: SupabaseClient = supabase
+  client: SupabaseClient = supabase,
+  scope?: ChannexScope
 ): Promise<{
   availability: AvailabilityValue[];
   restrictions: RestrictionValue[];
@@ -182,9 +186,27 @@ export async function computeChannexValues(
     planRows.filter((p) => p.channex_id).map((p) => [p.id, p.channex_id as string])
   );
 
+  // CHANPART2: sua 1 o gia/han che chi tinh goi do (+ goi suy ra tu no),
+  // khong tinh lai moi loai phong + moi goi cua ngay do (7 muc thay vi 1).
+  const scopedPlanIds = scope?.ratePlanIds ? new Set(scope.ratePlanIds) : null;
+  if (scopedPlanIds) {
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const p of planRows) {
+        if (p.derived_from_id && scopedPlanIds.has(p.derived_from_id) && !scopedPlanIds.has(p.id)) {
+          scopedPlanIds.add(p.id); grew = true;
+        }
+      }
+    }
+  }
+  const scopedTypeIds = scope?.roomTypeIds ? new Set(scope.roomTypeIds) : null;
+
   // ----- availability per room type -----
   const availability: AvailabilityValue[] = [];
   for (const t of types) {
+    if (scopedPlanIds && !scopedTypeIds) break;
+    if (scopedTypeIds && !scopedTypeIds.has(t.id)) continue;
     for (const date of uniqueDates) {
       // Loai tat ban: ton 0. Phong hong (trang thai don phong
       // out_of_order) khong dem vao ton, giong nhu block theo ngay.
@@ -219,6 +241,10 @@ export async function computeChannexValues(
   // ----- rates & restrictions per OTA plan -----
   const restrictions: RestrictionValue[] = [];
   for (const p of planRows) {
+    // CHANPART2b: hai lan luu sat nhau (sua gia 1 goi + dong ban 1 loai
+    // phong) bi gom chung 1 luot — phai lay goi cua CA HAI pham vi,
+    // khong thi dong ban cua cac goi con lai khong toi Channex.
+    if ((scopedPlanIds || scopedTypeIds) && !scopedPlanIds?.has(p.id) && !scopedTypeIds?.has(p.room_type_id)) continue;
     if (!OTA_CHANNELS.includes(p.channel_code)) continue;
     const channexId = channexPlanId.get(p.id);
     if (!channexId) continue;
