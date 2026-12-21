@@ -1,3 +1,4 @@
+// VERCELFIX1-20261221 font/logo PDF: duong dan tinh + tracing gon cho Vercel.
 // FOLIOFIX4-20261216 — ghi nhat ky ca loi truoc SMTP/PDF; tong Folio gom dich vu/VAT/AR; PDF hoa don day du.
 // EMAIL5FIX-20261216 — SMTP + xac nhan CityHouse Booking PDF/HTML theo mau.
 // Mat khau ung dung doc tu SMTP_PASS trong .env.local/VPS, khong gui xuong trinh duyet.
@@ -426,8 +427,8 @@ export async function buildInvoicePdf(input: { invoice: Row; reservation: Row; h
       path.join(process.cwd(), "node_modules", "dejavu-fonts-ttf", "ttf", "DejaVuSans-Bold.ttf"),
     ];
     if (fs.existsSync(candidates[0])) {
-      font = await pdf.embedFont(fs.readFileSync(candidates[0]), { subset: true });
-      bold = fs.existsSync(candidates[1]) ? await pdf.embedFont(fs.readFileSync(candidates[1]), { subset: true }) : font;
+      font = await pdf.embedFont(fs.readFileSync(/*turbopackIgnore: true*/ candidates[0]), { subset: true });
+      bold = fs.existsSync(candidates[1]) ? await pdf.embedFont(fs.readFileSync(/*turbopackIgnore: true*/ candidates[1]), { subset: true }) : font;
       unicode = true;
     }
   } catch {
@@ -528,8 +529,8 @@ export async function buildConfirmationPdf(input: {
     const regular = path.join(process.cwd(), "node_modules", "dejavu-fonts-ttf", "ttf", "DejaVuSans.ttf");
     const boldPath = path.join(process.cwd(), "node_modules", "dejavu-fonts-ttf", "ttf", "DejaVuSans-Bold.ttf");
     if (fs.existsSync(regular)) {
-      font = await pdf.embedFont(fs.readFileSync(regular), { subset: true });
-      bold = fs.existsSync(boldPath) ? await pdf.embedFont(fs.readFileSync(boldPath), { subset: true }) : font;
+      font = await pdf.embedFont(fs.readFileSync(/*turbopackIgnore: true*/ regular), { subset: true });
+      bold = fs.existsSync(boldPath) ? await pdf.embedFont(fs.readFileSync(/*turbopackIgnore: true*/ boldPath), { subset: true }) : font;
       unicode = true;
     }
   } catch { unicode = false; }
@@ -572,7 +573,7 @@ export async function buildConfirmationPdf(input: {
     const logoUrl = input.layout.logoUrl.trim();
     if (logoUrl.startsWith("/")) {
       const local = path.join(process.cwd(), "public", logoUrl.replace(/^\/+/, ""));
-      if (fs.existsSync(local)) { bytes = fs.readFileSync(local); isPng = local.toLowerCase().endsWith(".png"); }
+      if (fs.existsSync(local)) { bytes = fs.readFileSync(/*turbopackIgnore: true*/ local); isPng = local.toLowerCase().endsWith(".png"); }
     } else if (logoUrl.startsWith("https://") || logoUrl.startsWith("http://")) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 5000);

@@ -1,5 +1,8 @@
 "use client";
-// CHANPART1-20261219 — max-stay nhap 0 = bo gioi han.
+// VERCELFIX2-20261221 — ban bulk moi nhat (STOPSYN1+BULKFIX2+CHANPART2+CURR3): pending Promise<boolean>, het loi TS2345 boolean/void khi build Vercel.
+// STOPSYN1-20261219 — mo ban go CA dong theo kenh + dong theo goi trong 1 lan; dong ban ngay chi dong theo goi van tao ban ghi dong theo kenh; mo 1 kenh OTA khi dang dong ca loai phong thi tach giu cac kenh con lai.
+// BULKFIX2-20261219 — sua savedTypes ngoai pham vi dong ban + pending Promise<boolean>.
+// CHANPART2-20261219 — max-stay nhap 0 = bo gioi han, delta dung goi da sua.
 // CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // NOMINUS2-20261217 — thu nhap dau tru o gia/so dem/so phong thi o do + khoa luu toi khi xoa trong o.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh.
@@ -393,7 +396,7 @@ export default function BulkRatesPage() {
     });
     if (error) { setDbError("Lưu giá không thành công: " + error.message); return false; }
     setStoredPrices((prev) => ({ ...prev, [keyOf(planId, date)]: price }));
-    queueChannexDates([date]);
+    queueChannexDates([date], HOTEL_ID, { ratePlanIds: [planId] });
     return true;
   }
 
@@ -441,7 +444,7 @@ export default function BulkRatesPage() {
             delete next[keyOf(planId, date)];
             return next;
           });
-          queueChannexDates([date]);
+          queueChannexDates([date], HOTEL_ID, { ratePlanIds: [planId] });
         }
       });
   }
@@ -574,7 +577,6 @@ export default function BulkRatesPage() {
     }
     await flush();
     setProgress(100);
-    queueChannexDates([...new Set(targets.map((t) => t.date))], HOTEL_ID);
     const typeNames = selectedTypes.map((t) => t.name).join(", ");
     if (done > 0) {
       writeAuditLog({
@@ -693,6 +695,11 @@ export default function BulkRatesPage() {
     if (inventoryBlockOn(invBlocks, channel, typeId, date)) return true;
     const plan = standardPlanFor(channel, typeId);
     return !!plan && !!restrictions[keyOf(plan.id, date)]?.stopSell;
+  }
+  // STOPSYN1-20261219: chi dong theo kenh (inventory_blocks) — dung de biet
+  // ngay da dong theo goi nhung chua co ban ghi dong theo kenh.
+  function isDateChannelBlocked(typeId: string, date: string): boolean {
+    return !!inventoryBlockOn(invBlocks, channel, typeId, date);
   }
 
   // Ngay dau tien co thu do trong khoang co dang dong ban khong.
@@ -873,8 +880,10 @@ export default function BulkRatesPage() {
           const wantBlocked = stopValues[key] === "block";
           for (const date of rangeDates(range.from, range.to)) {
             if (dayParts(date).dow !== dow) continue;
-            const isBlocked = isDateBlocked(type.id, date);
-            if (wantBlocked !== isBlocked) list.push({ typeId: type.id, date, kind: "stop_sell", wantBlocked });
+            // STOPSYN1-20261219: dong ban = tao ban ghi dong theo kenh ke ca khi
+            // ngay da dong theo goi; mo ban = khi con dong o bat ki cap nao.
+            const needsChange = wantBlocked ? !isDateChannelBlocked(type.id, date) : isDateBlocked(type.id, date);
+            if (needsChange) list.push({ typeId: type.id, date, kind: "stop_sell", wantBlocked });
           }
         }
       }
@@ -926,14 +935,15 @@ export default function BulkRatesPage() {
     if (restrMode === "min_stay") {
       const snap = new Map<string, { planId: string; date: string; oldRestr?: Restriction; hadRow: boolean; oldPrice: number | null }>();
       const planCache = new Map<string, RatePlan | undefined>();
-      const pending: Promise<void>[] = [];
+      const pending: Promise<boolean>[] = []; let failed = 0; // BULKFIX1
       let done = 0;
       const changedDates = new Set<string>();
       const savedTypes = new Set<string>();
       const savedDates = new Set<string>();
       const flush = async () => {
         if (pending.length === 0) return;
-        await Promise.all(pending.splice(0));
+        const results = await Promise.all(pending.splice(0));
+        failed += results.filter((ok) => !ok).length; // BULKFIX1
         setProgress(Math.round((done / restrTargets.length) * 100));
       };
       for (const t of restrTargets) {
@@ -958,7 +968,7 @@ export default function BulkRatesPage() {
       }
       await flush();
       setProgress(100);
-      queueChannexDates([...changedDates], HOTEL_ID);
+      if (failed > 0) { showToast(`Lưu hạn chế thất bại ${failed}/${done} ô — chưa vào database, lưu lại.`, "error"); setSaving(false); setProgress(0); return; } // BULKFIX1
       if (done > 0) {
         const restrTypeNames = [...savedTypes].map((id) => roomTypesDb.find((t) => t.id === id)?.name ?? id).join(", ");
         const minStayList = [...new Set(restrTargets.map((t) => t.value).filter((v): v is number => v !== undefined))];
@@ -1024,26 +1034,46 @@ export default function BulkRatesPage() {
           working = [...working, nb];
           createdIds.push(nb.id);
           changedDates.add(t.date);
-        } else if (!t.wantBlocked && cur) {
-          toDeleteIds.push(cur.id);
-          deletedBlocks.push({ ...cur });
-          working = working.filter((b) => b.id !== cur.id);
-          changedDates.add(t.date);
-          const before = cur.from < t.date
-            ? { ...cur, id: `ib-${Date.now()}-${counter++}`, to: shiftDay(t.date, -1) }
-            : null;
-          const after = t.date < cur.to
-            ? { ...cur, id: `ib-${Date.now()}-${counter++}`, from: shiftDay(t.date, 1) }
-            : null;
-          if (before) { toInsert.push(before); working = [...working, before]; createdIds.push(before.id); }
-          if (after) { toInsert.push(after); working = [...working, after]; createdIds.push(after.id); }
-        } else if (!t.wantBlocked && !cur) {
-          // Ngay chi bi dong o rate_prices (dat tu Lich gia) — mo lai bang cach
-          // ghi stop_sell = false, giu nguyen gia + han che khac.
+        } else if (!t.wantBlocked) {
+          // STOPSYN1-20261219: mo ban go CA HAI cap trong cung 1 lan — dong theo
+          // kenh (tach block) VA dong theo goi (stop_sell = false), khong else-if.
+          if (cur) {
+            // STOPSYN1-20261219: block vua tach o ngay truoc trong cung lan luu
+            // chua ghi DB — bo khoi danh sach chen thay vi xep xoa (xoa chay
+            // truoc chen nen se con sot block trung ngay).
+            const pendingIdx = toInsert.findIndex((b) => b.id === cur.id);
+            if (pendingIdx >= 0) {
+              toInsert.splice(pendingIdx, 1);
+              const ci = createdIds.indexOf(cur.id);
+              if (ci >= 0) createdIds.splice(ci, 1);
+            } else {
+              toDeleteIds.push(cur.id);
+              deletedBlocks.push({ ...cur });
+            }
+            working = working.filter((b) => b.id !== cur.id);
+            changedDates.add(t.date);
+            const before = cur.from < t.date
+              ? { ...cur, id: `ib-${Date.now()}-${counter++}`, to: shiftDay(t.date, -1) }
+              : null;
+            const after = t.date < cur.to
+              ? { ...cur, id: `ib-${Date.now()}-${counter++}`, from: shiftDay(t.date, 1) }
+              : null;
+            if (before) { toInsert.push(before); working = [...working, before]; createdIds.push(before.id); }
+            if (after) { toInsert.push(after); working = [...working, after]; createdIds.push(after.id); }
+            // Dong ca loai phong (moi kenh) ma chi mo 1 kenh OTA: cac kenh con
+            // lai van dong ngay nay bang block theo kenh rieng.
+            if (cur.scope === "room_type" && isOta) {
+              for (const c of CHANNELS) {
+                if (c.code === channel) continue;
+                const nb: InventoryBlock = { id: `ib-${Date.now()}-${counter++}`, scope: "channel", channelCode: c.code, roomTypeId: t.typeId, from: t.date, to: t.date, reason: cur.reason };
+                toInsert.push(nb); working = [...working, nb]; createdIds.push(nb.id);
+              }
+            }
+          }
           const plan = standardPlanFor(channel, t.typeId);
           const k = plan ? keyOf(plan.id, t.date) : "";
           const r = plan ? restrictions[k] : undefined;
-          if (plan && r?.stopSell) {
+          if (plan && r?.stopSell && !toClearRateSell.some((x) => x.rate_plan_id === plan.id && x.date === t.date)) {
             toClearRateSell.push({
               rate_plan_id: plan.id, date: t.date,
               price: storedPrices[k] ?? null,
@@ -1105,7 +1135,7 @@ export default function BulkRatesPage() {
         });
       }
       setProgress(100);
-      queueChannexDates([...changedDates], HOTEL_ID);
+      queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...new Set(restrTargets.map((t) => t.typeId))] }); // BULKFIX2
       if (changedDates.size > 0) {
         const blockedDays = restrTargets.filter((t) => t.wantBlocked).length;
         const unblockedDays = restrTargets.filter((t) => !t.wantBlocked).length;
@@ -1153,7 +1183,7 @@ export default function BulkRatesPage() {
             })),
             ...toClearRateSell.map((row) => supabase.from("rate_prices").upsert({ ...row, stop_sell: true })),
           ]);
-          queueChannexDates([...changedDates], HOTEL_ID);
+          queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...new Set(restrTargets.map((t) => t.typeId))] });
         })();
         showToast("Đã hoàn tác.");
       });
@@ -1164,14 +1194,15 @@ export default function BulkRatesPage() {
       const label = restrMode === "max_stay" ? "số đêm tối đa" : restrMode === "cta" ? "đóng ngày đến" : "đóng ngày đi";
       const snap = new Map<string, { planId: string; date: string; oldRestr?: Restriction; hadRow: boolean; oldPrice: number | null }>();
       const planCache = new Map<string, RatePlan | undefined>();
-      const pending: Promise<void>[] = [];
+      const pending: Promise<boolean>[] = []; let failed = 0; // BULKFIX1
       let done = 0;
       const changedDates = new Set<string>();
       const savedTypes = new Set<string>();
       const savedDates = new Set<string>();
       const flush = async () => {
         if (pending.length === 0) return;
-        await Promise.all(pending.splice(0));
+        const results = await Promise.all(pending.splice(0));
+        failed += results.filter((ok) => !ok).length; // BULKFIX1
         setProgress(Math.round((done / restrTargets.length) * 100));
       };
       for (const t of restrTargets) {
@@ -1198,7 +1229,7 @@ export default function BulkRatesPage() {
       }
       await flush();
       setProgress(100);
-      queueChannexDates([...changedDates], HOTEL_ID);
+      if (failed > 0) { showToast(`Lưu hạn chế thất bại ${failed}/${done} ô — chưa vào database, lưu lại.`, "error"); setSaving(false); setProgress(0); return; } // BULKFIX1
       if (done > 0) {
         const restrTypeNames = [...savedTypes].map((id) => roomTypesDb.find((t) => t.id === id)?.name ?? id).join(", ");
         const onDays = restrTargets.filter((t) => t.wantOn).length;
@@ -1289,7 +1320,7 @@ export default function BulkRatesPage() {
     }
     setProgress(100);
     setRoomBlocksDb((prev) => [...prev, ...createdBlocks]);
-    if (availKind === "out_of_order") queueChannexDates([...changedDates], HOTEL_ID);
+    if (availKind === "out_of_order") queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...savedTypes] });
     if (done > 0) {
       const typeNames = [...savedTypes].map((id) => roomTypesDb.find((t) => t.id === id)?.name ?? id).join(", ");
       writeAuditLog({
@@ -1309,7 +1340,7 @@ export default function BulkRatesPage() {
         setRoomBlocksDb((prev) => prev.filter((b) => !createdIds.includes(b.id)));
         void (async () => {
           await Promise.all(createdIds.map((id) => supabase.from("room_blocks").delete().eq("id", id)));
-          if (availKind === "out_of_order") queueChannexDates([...changedDates], HOTEL_ID);
+          if (availKind === "out_of_order") queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...savedTypes] });
         })();
         showToast("Đã hoàn tác.");
       }
@@ -1650,7 +1681,7 @@ export default function BulkRatesPage() {
                             className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums ${cellBad ? "border-danger focus:border-danger" : ""}`}
                           />
                           <span className={`mt-0.5 block text-center text-[11px] ${cellBad ? "font-semibold text-danger" : "text-subtle"}`}>
-                            {cellBad ? "Phải từ 1 đêm" : cur !== undefined ? `${cur} đêm` : "—"}
+                            {cellBad ? "Không nhập số âm" : cellRaw.trim() === "0" ? "0 = bỏ giới hạn" : cur !== undefined ? `${cur} đêm` : "—"}
                           </span>
                         </div>
                       );
