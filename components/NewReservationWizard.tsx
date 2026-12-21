@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1224-20261221 — don dai: sua gia cuon trong the + nut dinh, Details gop thang, tom tat het tran.
 // AUDIT1223-20261221 — wizard dong bo booking-rules moi nhat, het gach do stopSellError.
 // AUDIT1222-20261221 — gio nhieu phong kiem ton cong don + gop dich vu trung, khoa tao don 2 lan.
 // STOPLOAD1-20261219 — wizard hien chan dong ban theo goi ngay o buoc chon phong.
@@ -126,6 +127,18 @@ const localToday = () => {
 };
 
 const fmtDate = (d: string) => d.split("-").reverse().join("/");
+const monthKey = (d: string) => d.slice(0, 7);
+const monthLabel = (d: string) => `Tháng ${Number(d.slice(5, 7))}/${d.slice(0, 4)}`;
+function groupByMonth<T extends { date: string }>(rows: T[]): { key: string; label: string; rows: T[] }[] {
+  const out: { key: string; label: string; rows: T[] }[] = [];
+  for (const r of rows) {
+    const k = monthKey(r.date);
+    const last = out[out.length - 1];
+    if (last && last.key === k) last.rows.push(r);
+    else out.push({ key: k, label: monthLabel(r.date), rows: [r] });
+  }
+  return out;
+}
 
 const addDays = (iso: string, n: number) => {
   const [y, m, d] = iso.split("-").map(Number);
@@ -1088,7 +1101,7 @@ export default function NewReservationWizard({
         </div>
       )}
 
-      <div className="mt-4 grid gap-4 lg:grid-cols-[260px_1fr]">
+      <div className="mt-4 grid min-w-0 gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
         {/* cot trai: ACCOMMODATIONS — phong da chon */}
         <div className="h-fit overflow-hidden rounded-xl border border-line bg-surface">
           <div className="bg-primary px-4 py-3 text-sm font-bold text-white">ACCOMMODATIONS</div>
@@ -1114,17 +1127,17 @@ export default function NewReservationWizard({
                     </div>
                     <div className="text-muted">Gói: {plan?.name ?? "—"}</div>
                     <div className="text-muted">Phòng: {item.roomNumber ? `Phòng ${item.roomNumber}` : "Chưa gán — gán sau trên lịch"}</div>
-                    <div className="mt-1 flex justify-between">
-                      <span className="text-muted">Tiền phòng + phụ thu</span>
-                      <b className="text-ink">{bd ? money(bd.roomTotal + bd.feesTotal) : "—"}</b>
+                    <div className="mt-1 flex items-baseline justify-between gap-2">
+                      <span className="min-w-0 text-muted">Tiền phòng + phụ thu</span>
+                      <b className="shrink-0 whitespace-nowrap text-ink">{bd ? money(bd.roomTotal + bd.feesTotal) : "—"}</b>
                     </div>
                   </div>
                 );
               })}
               <div className="space-y-1 border-t border-[var(--nui-bg)] pt-2">
-                <div className="flex justify-between">
-                  <span className="text-muted">Tiền phòng + phụ thu</span>
-                  <b className="text-ink">{money(cartRoomSum)}</b>
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="min-w-0 text-muted">Tiền phòng + phụ thu</span>
+                  <b className="shrink-0 whitespace-nowrap text-ink">{money(cartRoomSum)}</b>
                 </div>
                 {addOnsAll > 0 && (
                   <div className="flex justify-between">
@@ -1132,9 +1145,9 @@ export default function NewReservationWizard({
                     <b className="text-ink">{money(addOnsAll)}</b>
                   </div>
                 )}
-                <div className="flex justify-between">
+                <div className="flex items-baseline justify-between gap-2">
                   <span className="font-semibold text-ink">Tổng</span>
-                  <b className="text-ink">{money(grandTotal)}</b>
+                  <b className="shrink-0 whitespace-nowrap text-ink">{money(grandTotal)}</b>
                 </div>
               </div>
             </div>
@@ -1142,7 +1155,7 @@ export default function NewReservationWizard({
         </div>
 
         {/* cot phai: noi dung tung buoc */}
-        <div>
+        <div className="min-w-0">
           {step === 1 && (
             <div className="cb-card p-4">
               <div className="flex flex-wrap items-center gap-3 text-sm">
@@ -1267,30 +1280,44 @@ export default function NewReservationWizard({
                         </div>
                       </div>
                       {editingTypeId === o.type.id && o.bd && (
-                          <div className="mt-3 space-y-2 rounded-lg bg-primary-soft px-3 py-3">
-                            <div className="text-xs font-medium text-ink">Sửa giá từng đêm — {o.type.name}</div>
-                            <div className="flex gap-2 overflow-x-auto pb-1">
-                              {o.bd.perNight.map((n) => (
-                                <label key={n.date} className="w-28 shrink-0 space-y-1 text-xs text-muted">
-                                  <span className="block text-center">Đêm {fmtDate(n.date)}</span>
-                                  <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
-                                    type="text"
-                                    inputMode="decimal"
-                                    value={editDraft[n.date] ?? ""}
-                                    aria-invalid={minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "")}
-                                    onChange={(e) => setEditDraft((prev) => ({ ...prev, [n.date]: moneyInputText(e.target.value, currency) }))}
-                                    className={`${inputCls} w-full px-2 py-1.5 text-right ${minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "") ? "border-danger focus:border-danger" : ""}`}
-                                  />
-                                </label>
-                              ))}
+                          <div className="mt-3 min-w-0 max-w-full space-y-2 overflow-hidden rounded-lg bg-primary-soft px-3 py-3">
+                            <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 bg-primary-soft pb-1">
+                              <div className="text-xs font-medium text-ink">
+                                Sửa giá từng đêm — {o.type.name} · {o.bd.perNight.length} đêm · Tổng{" "}
+                                <b>{money(o.bd.perNight.reduce((sum, n) => sum + (parseMoneyInput(editDraft[n.date] ?? "", currency) || 0), 0))}</b>
+                              </div>
+                              <div className="flex flex-wrap gap-2">
+                                <button onClick={() => { minus.reset(); setRateEdits((prev) => { const next = { ...prev }; delete next[o.type.id]; return next; }); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Về giá gốc</button>
+                                <button onClick={() => { minus.reset(); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Huỷ</button>
+                                <button onClick={() => applyRateEdit(o)} disabled={minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))} className="cb-btn-primary px-3 py-1.5 text-xs disabled:opacity-50">Áp dụng</button>
+                              </div>
+                            </div>
+                            <div className="max-w-full overflow-x-auto pb-2">
+                              <div className="flex w-max gap-4">
+                                {groupByMonth(o.bd.perNight).map((g) => (
+                                  <div key={g.key} className="shrink-0">
+                                    <div className="mb-1 text-xs font-bold text-ink">{g.label} · {g.rows.length} đêm</div>
+                                    <div className="flex gap-2">
+                                      {g.rows.map((n) => (
+                                        <label key={n.date} className="w-28 shrink-0 space-y-1 text-xs text-muted">
+                                          <span className="block text-center">Đêm {fmtDate(n.date)}</span>
+                                          <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input}
+                                            type="text"
+                                            inputMode="decimal"
+                                            value={editDraft[n.date] ?? ""}
+                                            aria-invalid={minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "")}
+                                            onChange={(e) => setEditDraft((prev) => ({ ...prev, [n.date]: moneyInputText(e.target.value, currency) }))}
+                                            className={`${inputCls} w-full px-2 py-1.5 text-right ${minus.minusAttempt || isNegativeMoneyText(editDraft[n.date] ?? "") ? "border-danger focus:border-danger" : ""}`}
+                                          />
+                                        </label>
+                                      ))}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
                             </div>
                             {(minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))) && <p className="text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</p>}
-                            <p className="text-xs text-muted">Giá sửa chỉ áp cho đơn này, không đổi giá của gói.</p>
-                            <div className="flex flex-wrap justify-end gap-2">
-                              <button onClick={() => { minus.reset(); setRateEdits((prev) => { const next = { ...prev }; delete next[o.type.id]; return next; }); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Về giá gốc</button>
-                              <button onClick={() => { minus.reset(); setEditingTypeId(null); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Huỷ</button>
-                              <button onClick={() => applyRateEdit(o)} disabled={minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))} className="cb-btn-primary px-3 py-1.5 text-xs disabled:opacity-50">Áp dụng</button>
-                            </div>
+                            <p className="text-xs text-muted">Giá sửa chỉ áp cho đơn này, không đổi giá của gói. Kéo thanh cuộn ngang trong khung để xem các tháng sau.</p>
                           </div>
                         )}
                       </div>
@@ -1378,17 +1405,36 @@ export default function NewReservationWizard({
                     {bd && (
                       <div className="space-y-1 rounded-xl bg-primary-soft px-4 py-3">
                         {item.nightlyRates && <div className="text-xs text-warning">Giá đã sửa tay lúc tạo đơn.</div>}
-                        {bd.perNight.map((n) => (
-                          <div key={n.date} className="flex justify-between">
-                            <span>Tiền phòng — đêm {fmtDate(n.date)}</span>
-                            <span className="font-medium">{n.price === null ? "Chưa có giá" : money(n.price)}</span>
-                          </div>
-                        ))}
-                        {bd.feesTotal > 0 && (
-                          <div className="flex justify-between"><span>Phụ thu thêm khách × {nights} đêm</span><span className="font-medium">{money(bd.feesTotal)}</span></div>
+                        {bd.perNight.length <= 14 ? (
+                          bd.perNight.map((n) => (
+                            <div key={n.date} className="flex items-baseline justify-between gap-2">
+                              <span className="min-w-0">Tiền phòng — đêm {fmtDate(n.date)}</span>
+                              <span className="shrink-0 whitespace-nowrap font-medium">{n.price === null ? "Chưa có giá" : money(n.price)}</span>
+                            </div>
+                          ))
+                        ) : (
+                          groupByMonth(bd.perNight).map((g, gi) => (
+                            <details key={g.key} open={gi === 0} className="rounded-lg bg-surface/60 px-3 py-2">
+                              <summary className="flex cursor-pointer items-baseline justify-between gap-2 font-semibold text-ink">
+                                <span>{g.label} · {g.rows.length} đêm</span>
+                                <span className="shrink-0 whitespace-nowrap">{money(g.rows.reduce((sum, n) => sum + (n.price ?? 0), 0))}</span>
+                              </summary>
+                              <div className="mt-2 space-y-1">
+                                {g.rows.map((n) => (
+                                  <div key={n.date} className="flex items-baseline justify-between gap-2">
+                                    <span className="min-w-0">Tiền phòng — đêm {fmtDate(n.date)}</span>
+                                    <span className="shrink-0 whitespace-nowrap font-medium">{n.price === null ? "Chưa có giá" : money(n.price)}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </details>
+                          ))
                         )}
-                        <div className="flex justify-between border-t border-line pt-2 font-bold">
-                          <span>Tổng tiền phòng</span><span>{money(bd.roomTotal + bd.feesTotal)}</span>
+                        {bd.feesTotal > 0 && (
+                          <div className="flex items-baseline justify-between gap-2"><span className="min-w-0">Phụ thu thêm khách × {nights} đêm</span><span className="shrink-0 whitespace-nowrap font-medium">{money(bd.feesTotal)}</span></div>
+                        )}
+                        <div className="flex items-baseline justify-between gap-2 border-t border-line pt-2 font-bold">
+                          <span>Tổng tiền phòng</span><span className="shrink-0 whitespace-nowrap">{money(bd.roomTotal + bd.feesTotal)}</span>
                         </div>
                       </div>
                     )}
@@ -1555,10 +1601,10 @@ export default function NewReservationWizard({
       {error && <p className="mt-3 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">{error}</p>}
 
       {/* dai tong tien — kieu Cloudbeds, dinh duoi trang */}
-      <div className="sticky bottom-0 mt-4 flex flex-wrap items-center justify-end gap-6 rounded-xl border border-line bg-surface px-5 py-3 text-sm shadow-lg">
-        <span className="text-muted">Subtotal <b className="ml-1 text-ink">{money(subtotal)}</b></span>
-        <span className="text-muted">Grand Total <b className="ml-1 text-ink">{money(grandTotal)}</b></span>
-        <span className="rounded bg-[var(--nui-bg)] px-3 py-1.5 font-semibold text-ink">
+      <div className="sticky bottom-2 z-20 mt-4 flex flex-wrap items-center justify-end gap-x-5 gap-y-2 rounded-xl border border-line bg-surface px-4 py-2.5 text-sm shadow-lg">
+        <span className="whitespace-nowrap text-muted">Subtotal <b className="ml-1 text-ink">{money(subtotal)}</b></span>
+        <span className="whitespace-nowrap text-muted">Grand Total <b className="ml-1 text-ink">{money(grandTotal)}</b></span>
+        <span className="whitespace-nowrap rounded bg-[var(--nui-bg)] px-3 py-1.5 font-semibold text-ink">
           Balance Due {money(balanceDue)}
         </span>
         {step === 1 && (
