@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1225-20261221 — Details tren 14 dem: thang thu gon het, bam moi mo tung dem.
 // AUDIT1224-20261221 — don dai: sua gia cuon trong the + nut dinh, Details gop thang, tom tat het tran.
 // AUDIT1223-20261221 — wizard dong bo booking-rules moi nhat, het gach do stopSellError.
 // AUDIT1222-20261221 — gio nhieu phong kiem ton cong don + gop dich vu trung, khoa tao don 2 lan.
@@ -1413,10 +1414,14 @@ export default function NewReservationWizard({
                             </div>
                           ))
                         ) : (
-                          groupByMonth(bd.perNight).map((g, gi) => (
-                            <details key={g.key} open={gi === 0} className="rounded-lg bg-surface/60 px-3 py-2">
-                              <summary className="flex cursor-pointer items-baseline justify-between gap-2 font-semibold text-ink">
-                                <span>{g.label} · {g.rows.length} đêm</span>
+                          groupByMonth(bd.perNight).map((g) => (
+                            <details key={g.key} className="group rounded-lg bg-surface/60 px-3 py-2">
+                              <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2 font-semibold text-ink transition hover:opacity-80 [&::-webkit-details-marker]:hidden">
+                                <span className="min-w-0">
+                                  {g.label} · {g.rows.length} đêm
+                                  <span className="ml-2 text-xs font-normal text-muted group-open:hidden">Xem từng đêm ▾</span>
+                                  <span className="ml-2 hidden text-xs font-normal text-muted group-open:inline">Thu gọn ▴</span>
+                                </span>
                                 <span className="shrink-0 whitespace-nowrap">{money(g.rows.reduce((sum, n) => sum + (n.price ?? 0), 0))}</span>
                               </summary>
                               <div className="mt-2 space-y-1">
