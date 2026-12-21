@@ -1,3 +1,4 @@
+// AUDIT1221-20261221 — kiem quyen toa loi thi chan (fail-closed).
 // PROPPERM1-20261221 — chi keo don toa duoc gan quyen.
 // MVP1A-20261218 — app/api/channex/pull/route.ts
 // Nut "Keo don moi ve PMS" tren trang Kênh bán: nguoi dang nhap goi, may
@@ -47,7 +48,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: "Khách sạn này không thuộc tài khoản của bạn." }, { status: 403 });
   // PROPPERM1-20261221: khoa may chu vuot RLS nen phai kiem quyen toa rieng.
   const { data: canAccess, error: accessErr } = await userClient.rpc("auth_can_access_hotel", { p_hotel_id: hotelId });
-  if (!accessErr && canAccess !== true)
+  if (accessErr || canAccess !== true)
     return NextResponse.json({ ok: false, error: "Bạn chưa được phân quyền vào khách sạn này." }, { status: 403 });
 
   try {

@@ -1,3 +1,4 @@
+// AUDIT1221-20261221 — khoang 500 ngay khong bi cat 370.
 // CHANCERT5-20261221 — bulk gom 1 dot xep hang, hoi phuc sending ket, dedupe tich luy.
 // CHANCERT4-20261221 — gop tung truong, chi xoa/gui dung ID da nhan, dedupe tung truong.
 // CHANCERT3-20261221 — lay het hang doi theo trang, 1 lenh restrictions bat ke so gia tri; dedupe chuan hoa.
@@ -514,7 +515,7 @@ export async function countPendingOutbox(hotelId: string): Promise<number> {
 // Cac dem cua 1 luot o: check_in .. truoc check_out.
 export function stayDates(checkIn: string, checkOut: string): string[] {
   const out: string[] = [];
-  for (let d = checkIn; d < checkOut && out.length < 370; d = addDaysStr(d, 1))
+  for (let d = checkIn; d < checkOut && out.length < 800; d = addDaysStr(d, 1))
     out.push(d);
   return out;
 }
@@ -523,7 +524,7 @@ export function stayDates(checkIn: string, checkOut: string): string[] {
 // khoang chan phong / dong ban.
 export function rangeDates(from: string, to: string): string[] {
   const out: string[] = [];
-  for (let d = from; d <= to && out.length < 370; d = addDaysStr(d, 1)) out.push(d);
+  for (let d = from; d <= to && out.length < 800; d = addDaysStr(d, 1)) out.push(d);
   return out;
 }
 

@@ -1,3 +1,6 @@
+// AUDIT1222-20261221 — bat buoc dang nhap + quyen toa; loai phong/goi gia
+// phai thuoc toa do; property da luu thi dung ma da luu (khong tao trung,
+// khong gan property cua toa khac).
 // ============================================================
 // API ROUTE — app/api/channex/setup/route.ts
 // SETUP2 (2026-11-11): nhan them roomTypeMap (ma Channex cua loai
@@ -15,8 +18,10 @@
 // ============================================================
 
 import { NextResponse } from "next/server";
+import { loadChannexMappingIds, requireChannexHotel } from "@/lib/channex-auth-server";
 
 type SetupBody = {
+  hotelId?: string;
   propertyId?: string | null;
   // SETUP2: ma Channex cua loai phong DA CO (trinh duyet gui kem).
   roomTypeMap?: Record<string, string>;
@@ -75,17 +80,49 @@ async function channexPost(base: string, key: string, path: string, payload: unk
 }
 
 export async function POST(req: Request) {
+  const input = (await req.json().catch(() => null)) as SetupBody | null;
+  if (!input || !input.property || !Array.isArray(input.roomTypes) || !Array.isArray(input.ratePlans)) {
+    return NextResponse.json({ ok: false, error: "Thiếu dữ liệu thiết lập Channex." }, { status: 400 });
+  }
+  const auth = await requireChannexHotel(req, input.hotelId, {
+    clientPropertyId: input.propertyId,
+  });
+  if (!auth.ok) return auth.response;
+  // Loai phong / goi gia gui len phai la cua dung toa nay.
+  const mapping = await loadChannexMappingIds(auth.client, auth.hotelId);
+  if (!mapping) {
+    return NextResponse.json(
+      { ok: false, error: "Không kiểm tra được loại phòng/gói giá của khách sạn này nên chưa thiết lập." },
+      { status: 500 }
+    );
+  }
+  const foreign =
+    input.roomTypes.some((rt) => !mapping.roomTypePmsIds.has(rt.pmsId)) ||
+    input.ratePlans.some(
+      (rp) => !mapping.ratePlanPmsIds.has(rp.pmsId) || !mapping.roomTypePmsIds.has(rp.pmsRoomTypeId)
+    ) ||
+    Object.entries(input.roomTypeMap ?? {}).some(
+      ([pmsId, channexId]) => !mapping.roomTypePmsIds.has(pmsId) || !mapping.roomTypeChannexIds.has(channexId)
+    );
+  if (foreign) {
+    return NextResponse.json(
+      { ok: false, error: "Loại phòng/gói giá gửi lên không thuộc khách sạn này." },
+      { status: 403 }
+    );
+  }
+
   const key = process.env.CHANNEX_API_KEY;
   const env = process.env.CHANNEX_ENV ?? "staging";
   if (!key) {
     return NextResponse.json({ ok: false, error: "Chưa có CHANNEX_API_KEY trong .env.local." });
   }
   const base = channexBase(env);
-  const input = (await req.json()) as SetupBody;
   const errors: string[] = [];
 
   // ----- 1) Property (create only when not mapped yet) -----
-  let propertyId = input.propertyId ?? null;
+  // AUDIT1222: ma da luu trong DB la chuan — trinh duyet gui thieu ma
+  // cung khong tao property trung nua.
+  let propertyId = auth.propertyId;
   if (!propertyId) {
     try {
       const created = await channexPost(base, key, "/api/v1/properties", {

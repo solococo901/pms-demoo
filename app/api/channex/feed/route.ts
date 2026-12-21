@@ -1,8 +1,21 @@
+// AUDIT1222-20261221 — bat buoc dang nhap + quyen toa; property lay tu
+// ket noi da luu cua toa, khong keo feed (thong tin khach) cua toa khac.
 import { NextRequest, NextResponse } from "next/server";
+import { requireChannexHotel } from "@/lib/channex-auth-server";
 
 // Keo danh sach "phien ban don" (booking revisions) chua duoc xac nhan tu
 // Channex. PMS luu don xong moi goi ack rieng.
 export async function POST(req: NextRequest) {
+  const body = (await req.json().catch(() => ({}))) as {
+    hotelId?: string;
+    propertyId?: string;
+  };
+  const auth = await requireChannexHotel(req, body.hotelId, {
+    requireProperty: true,
+    clientPropertyId: body.propertyId,
+  });
+  if (!auth.ok) return auth.response;
+
   const apiKey = process.env.CHANNEX_API_KEY;
   const env = process.env.CHANNEX_ENV === "production" ? "production" : "staging";
   if (!apiKey) {
@@ -11,20 +24,11 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
-  const { propertyId } = (await req.json().catch(() => ({}))) as {
-    propertyId?: string;
-  };
-  if (!propertyId) {
-    return NextResponse.json(
-      { ok: false, error: "Thiếu propertyId (khách sạn chưa kết nối Channex)" },
-      { status: 400 }
-    );
-  }
   const base =
     env === "production" ? "https://app.channex.io" : "https://staging.channex.io";
   const url =
     `${base}/api/v1/booking_revisions/feed` +
-    `?filter%5Bproperty_id%5D=${encodeURIComponent(propertyId)}` +
+    `?filter%5Bproperty_id%5D=${encodeURIComponent(auth.propertyId as string)}` +
     `&order%5Binserted_at%5D=asc&limit=50`;
   try {
     const res = await fetch(url, {

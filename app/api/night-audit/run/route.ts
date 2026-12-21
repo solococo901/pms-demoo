@@ -1,3 +1,4 @@
+// AUDIT1221-20261221 — kiem quyen toa loi thi chan (fail-closed).
 // NIGHTAUDIT2-20261221 — admin/quan ly toa chay tay.
 // PROPPERM1-20261221 — kiem dem chi toa duoc gan quyen.
 // MVP1A-20261218 — loi kiem dem chuyen sang lib/night-audit-server.ts de cron dung chung; route nay chi kiem tra quyen.
@@ -114,7 +115,7 @@ export async function POST(req: Request) {
   // PROPPERM1-20261221: khoa may chu vuot RLS nen kiem quyen toa rieng
   // (ke ca kich tu dong tu trang Tong quan cua toa khac).
   const { data: canAccess, error: accessErr } = await userClient.rpc("auth_can_access_hotel", { p_hotel_id: hotelId });
-  if (!accessErr && canAccess !== true)
+  if (accessErr || canAccess !== true)
     return NextResponse.json({ ok: false, error: "Bạn chưa được phân quyền vào khách sạn này." }, { status: 403 });
   if (!auto && caller.role !== "admin") {
     const { data: hotelRole } = await userClient.rpc("auth_hotel_role", { p_hotel_id: hotelId });

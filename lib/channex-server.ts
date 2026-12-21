@@ -1,3 +1,4 @@
+// AUDIT1221-20261221 — don doi ngay gui lai ca dem cu; hom nay gio VN.
 // CHANCERT5-20261221 — hoi phuc sending ket ke ca locked_at null, dedupe tich luy.
 // CHANCERT4-20261221 — may chu gop tung truong, chi xoa/gui dung ID da nhan, dedupe tung truong.
 // CHANCERT1-20261221 — may chu nen khoang ngay + luu ma task tung luot gui.
@@ -547,7 +548,7 @@ async function processRevisionWithCtx(
   return {
     outcome,
     reservationId,
-    touchedDates: pendingPayload ? [] : stayDatesOf(checkIn, checkOut),
+    touchedDates: pendingPayload ? [] : [...new Set([...stayDatesOf(checkIn, checkOut), ...(old ? stayDatesOf(old.checkIn, old.checkOut) : [])])],
     line: pendingPayload
       ? `⚠️ Chờ duyệt: ${String(pendingPayload.summary)} Mở chi tiết đơn ${reservationId} để Áp dụng/Giữ nguyên.`
       : `${a.status === "cancelled" ? "🚫 Huỷ" : existingId ? "✏️ Sửa" : "🆕 Mới"}: ${guestName} — ${checkIn} → ${checkOut} — ${formatMoneyExact(total, ctx.currency)} (đơn PMS ${reservationId})`,
@@ -560,7 +561,7 @@ export async function enqueueAriDates(
   conn: HotelConn,
   dates: string[]
 ): Promise<number> {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh" }).format(new Date());
   const due = [...new Set(dates)].filter((d) => d >= today);
   if (due.length === 0) return 0;
   const { availability, restrictions } = await computeChannexValues(due, conn.hotelId, svc);
