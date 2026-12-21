@@ -1,3 +1,5 @@
+// AUDIT1222-20261221 — bat buoc dang nhap + quyen toa; goi goc/loai phong
+// phai thuoc toa do; property lay tu ket noi da luu.
 // ============================================================
 // API ROUTE — app/api/channex/setup-derived/route.ts
 // Creates DERIVED rate plans on Channex. Channex has native
@@ -11,8 +13,10 @@
 // ============================================================
 
 import { NextResponse } from "next/server";
+import { loadChannexMappingIds, requireChannexHotel } from "@/lib/channex-auth-server";
 
 type DerivedBody = {
+  hotelId?: string;
   propertyId: string;
   plans: {
     pmsId: string;
@@ -26,13 +30,41 @@ type DerivedBody = {
 };
 
 export async function POST(req: Request) {
+  const input = (await req.json().catch(() => null)) as DerivedBody | null;
+  if (!input || !Array.isArray(input.plans)) {
+    return NextResponse.json({ ok: false, error: "Thiếu dữ liệu gói giá suy ra." }, { status: 400 });
+  }
+  const auth = await requireChannexHotel(req, input.hotelId, {
+    requireProperty: true,
+    clientPropertyId: input.propertyId,
+  });
+  if (!auth.ok) return auth.response;
+  const mapping = await loadChannexMappingIds(auth.client, auth.hotelId);
+  if (!mapping) {
+    return NextResponse.json(
+      { ok: false, error: "Không kiểm tra được loại phòng/gói giá của khách sạn này nên chưa tạo gói suy ra." },
+      { status: 500 }
+    );
+  }
+  const foreign = input.plans.some(
+    (p) =>
+      !mapping.ratePlanPmsIds.has(p.pmsId) ||
+      !mapping.roomTypeChannexIds.has(p.roomTypeChannexId) ||
+      !mapping.ratePlanChannexIds.has(p.parentChannexId)
+  );
+  if (foreign) {
+    return NextResponse.json(
+      { ok: false, error: "Gói giá/loại phòng gửi lên không thuộc khách sạn này." },
+      { status: 403 }
+    );
+  }
+
   const key = process.env.CHANNEX_API_KEY;
   const env = process.env.CHANNEX_ENV ?? "staging";
   if (!key) {
     return NextResponse.json({ ok: false, error: "Chưa có CHANNEX_API_KEY trong .env.local." });
   }
   const base = env === "production" ? "https://app.channex.io" : "https://staging.channex.io";
-  const input = (await req.json()) as DerivedBody;
   const ratePlanIds: Record<string, string> = {};
   const errors: string[] = [];
 
@@ -44,7 +76,7 @@ export async function POST(req: Request) {
         body: JSON.stringify({
           rate_plan: {
             title: p.title,
-            property_id: input.propertyId,
+            property_id: auth.propertyId,
             room_type_id: p.roomTypeChannexId,
             parent_rate_plan_id: p.parentChannexId,
             rate_mode: "derived",

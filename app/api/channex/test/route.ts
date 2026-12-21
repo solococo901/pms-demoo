@@ -1,7 +1,12 @@
+// AUDIT1222-20261221 — bat buoc dang nhap + quyen toa dang mo (?hotelId=)
+// moi duoc kiem tra ket noi; truoc day ai cung liet ke duoc property.
 // AUDIT1221-20261221 — route kiem tra ket noi Channex (trang Kenh ban goi).
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+import { requireChannexHotel } from "@/lib/channex-auth-server";
 export const dynamic = "force-dynamic";
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const auth = await requireChannexHotel(req, req.nextUrl.searchParams.get("hotelId"));
+  if (!auth.ok) return auth.response;
   const key = process.env.CHANNEX_API_KEY;
   const env = process.env.CHANNEX_ENV === "production" ? "production" : "staging";
   if (!key) return NextResponse.json({ ok: false, env, error: "Chưa có CHANNEX_API_KEY trên máy chủ." });

@@ -1,3 +1,5 @@
+// AUDIT1222-20261221 — bat buoc dang nhap + quyen toa; gia tri chi duoc
+// mang ma loai phong/goi gia cua toa do, property lay tu ket noi da luu.
 // CHANCERT3-20261221 — 1 lenh duy nhat moi loai bat ke so gia tri (da nen khoang ngay).
 // CHANCERT1-20261221 — nen khoang ngay, tra ma task + so lenh goi tung loai.
 // CHANPART1-20261219 — 429 tra retryAfterSec, loc ngay qua khu.
@@ -22,8 +24,10 @@
 
 import { NextResponse } from "next/server";
 import { compressChannexValues } from "@/lib/channex-compute";
+import { loadChannexMappingIds, requireChannexHotel } from "@/lib/channex-auth-server";
 
 type SyncBody = {
+  hotelId?: string;
   propertyId: string;
   availability: { room_type_id: string; date: string; availability: number }[];
   restrictions: {
@@ -72,18 +76,47 @@ async function postValues(base: string, key: string, path: string, rawValues: Re
 }
 
 export async function POST(req: Request) {
+  const input = (await req.json().catch(() => null)) as SyncBody | null;
+  if (!input || !Array.isArray(input.availability) || !Array.isArray(input.restrictions)) {
+    return NextResponse.json({ ok: false, error: "Thiếu dữ liệu đồng bộ Channex." }, { status: 400 });
+  }
+  const auth = await requireChannexHotel(req, input.hotelId, {
+    requireProperty: true,
+    clientPropertyId: input.propertyId,
+  });
+  if (!auth.ok) return auth.response;
+  // Moi gia tri phai mang ma loai phong/goi gia da luu cua dung toa nay —
+  // khong day gia/ton sang loai phong, goi gia cua toa khac duoc.
+  const mapping = await loadChannexMappingIds(auth.client, auth.hotelId);
+  if (!mapping) {
+    return NextResponse.json(
+      { ok: false, error: "Không kiểm tra được loại phòng/gói giá của khách sạn này nên chưa đồng bộ." },
+      { status: 500 }
+    );
+  }
+  const foreign =
+    input.availability.some((v) => !mapping.roomTypeChannexIds.has(v.room_type_id)) ||
+    input.restrictions.some((v) => !mapping.ratePlanChannexIds.has(v.rate_plan_id));
+  if (foreign) {
+    return NextResponse.json(
+      { ok: false, error: "Giá trị đồng bộ chứa loại phòng/gói giá không thuộc khách sạn này." },
+      { status: 403 }
+    );
+  }
+
   const key = process.env.CHANNEX_API_KEY;
   const env = process.env.CHANNEX_ENV ?? "staging";
   if (!key) {
     return NextResponse.json({ ok: false, error: "Chưa có CHANNEX_API_KEY trong .env.local." });
   }
   const base = env === "production" ? "https://app.channex.io" : "https://staging.channex.io";
-  const input = (await req.json()) as SyncBody;
   try {
     // CHANPART1: khong gui ngay qua khu (Channex tu choi + canh bao) — hom nay theo gio VN.
     const todayVN = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh" }).format(new Date());
-    const avValues = input.availability.filter((v) => v.date >= todayVN).map((v) => ({ property_id: input.propertyId, ...v }));
-    const reValues = input.restrictions.filter((v) => v.date >= todayVN).map((v) => ({ property_id: input.propertyId, ...v }));
+    // property_id ghi DE len gia tri gui len (spread truoc) — gia tri co
+    // san property_id la cung khong doi duoc property dich.
+    const avValues = input.availability.filter((v) => v.date >= todayVN).map((v) => ({ ...v, property_id: auth.propertyId as string }));
+    const reValues = input.restrictions.filter((v) => v.date >= todayVN).map((v) => ({ ...v, property_id: auth.propertyId as string }));
     // 2 lan goi doc lap: 1 loai loi khong chan loai kia.
     let av = { sent: 0, warnings: [] as unknown[], taskIds: [] as string[], calls: 0, compressed: 0 };
     let avErr: string | null = null;

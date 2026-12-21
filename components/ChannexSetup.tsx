@@ -1,5 +1,6 @@
 "use client";
-// CHANPART1-20261219 — tu tao goi OTA con thieu trong PMS truoc khi tao tren Channex.
+// AUDIT1222-20261221 — gui token dang nhap + hotelId cho route setup; ma tai khoan lay tu toa, bo ma demo.
+// CHANPART2-20261219 — goi OTA thieu: gia khoi tao > 0 + ten rieng tung loai phong.
 // CHANNEW2 — upsert ma property cho khach san moi; chan tao property trung khi loai phong/goi da co ma Channex ma property bi mat mapping.
 
 // SETUP5 — components/ChannexSetup.tsx (thiet lap Channex ro rang hon)
@@ -11,6 +12,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
+import { hotelAccountId, sessionAuthHeaders } from "@/lib/current-account"; // AUDIT1222-20261221
 import { useParams } from "next/navigation";
 import { getFormula } from "@/lib/mock-data";
 
@@ -160,13 +162,29 @@ export default function ChannexSetup() {
     const newPlans: PlanRow[] = [];
     const { data: fresh } = await supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID);
     const rows = fresh ?? [];
+    const { data: baseRows } = await supabase.from("base_rate_periods").select("*").eq("hotel_id", HOTEL_ID);
+    const seedRateFor = (ty: TypeRow, code: string) => {
+      const base = (baseRows ?? []).find((b) => b.room_type_id === ty.id && Number(b.price) > 0);
+      if (base) return Number(base.price).toFixed(2);
+      const sibling = plans.find((pl) => pl.channelCode === code && Number(pl.rate) > 0);
+      if (sibling) return sibling.rate;
+      return hotelPayload.currency === "VND" ? "500000.00" : "100.00";
+    };
+    // AUDIT1222: ma tai khoan that cua toa (bo ma demo ghi thang).
+    const needsPlanInsert = types.some((ty) =>
+      !rows.some((r) => r.channel_code === "website" && r.room_type_id === ty.id) ||
+      OTA_CHANNELS.some((code) => !rows.some((r) => r.channel_code === code && r.room_type_id === ty.id)));
+    const accountId = needsPlanInsert ? await hotelAccountId(HOTEL_ID) : null;
+    if (needsPlanInsert && !accountId) {
+      return { newPlans, errors: ["Không đọc được tài khoản của khách sạn nên chưa tạo gói giá còn thiếu. Đăng nhập lại rồi thử lại."] };
+    }
     const websiteByType = new Map<string, string>();
     for (const ty of types) {
       const web = rows.find((r) => r.channel_code === "website" && r.room_type_id === ty.id);
       if (web) { websiteByType.set(ty.id, web.id); continue; }
       const id = `plan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const { error } = await supabase.from("rate_plans").insert({
-        id, hotel_id: HOTEL_ID, account_id: "11111111-1111-1111-1111-111111111111",
+        id, hotel_id: HOTEL_ID, account_id: accountId,
         room_type_id: ty.id, channel_code: "website", name: "Website",
         cancellation_policy: "flexible", meal_plan: "room_only", policy_id: null,
         derived_from_id: null, formula_id: null,
@@ -182,16 +200,16 @@ export default function ChannexSetup() {
         const formulaId = rows.find((r) => r.channel_code === code && r.formula_id)?.formula_id ?? null;
         const id = `plan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const { error } = await supabase.from("rate_plans").insert({
-          id, hotel_id: HOTEL_ID, account_id: "11111111-1111-1111-1111-111111111111",
-          room_type_id: ty.id, channel_code: code, name: CHANNEL_NAMES[code],
+          id, hotel_id: HOTEL_ID, account_id: accountId,
+          room_type_id: ty.id, channel_code: code, name: `${CHANNEL_NAMES[code]} - ${ty.name}`,
           cancellation_policy: "flexible", meal_plan: "room_only", policy_id: null,
           derived_from_id: webId, formula_id: formulaId,
         });
         if (error) { errors.push(`Gói ${CHANNEL_NAMES[code]} ${ty.name}: ${error.message}`); continue; }
         newPlans.push({
-          id, name: CHANNEL_NAMES[code], channelCode: code, roomTypeId: ty.id,
-          channexId: null, derived: true, mealPlan: "room_only", baseOccupancy: ty.maxAdults,
-          rate: "0.00", parentPmsId: webId, formulaId,
+          id, name: `${CHANNEL_NAMES[code]} - ${ty.name}`, channelCode: code, roomTypeId: ty.id,
+          channexId: null, derived: true, mealPlan: "room_only", baseOccupancy: Math.max(1, ty.maxAdults),
+          rate: seedRateFor(ty, code), parentPmsId: webId, formulaId,
         });
       }
     }
@@ -206,10 +224,18 @@ export default function ChannexSetup() {
       return { created: [], errors: [], propertyId };
     }
     const created: string[] = [];
+    // AUDIT1222: chua co property thi se tao moi tren Channex roi luu ma
+    // ve PMS — doc ma tai khoan truoc, doc khong duoc thi dung lai de
+    // khong tao property mo coi khong luu duoc ma.
+    const accountId = propertyId ? null : await hotelAccountId(HOTEL_ID);
+    if (!propertyId && !accountId) {
+      return { created, errors: ["Không đọc được tài khoản của khách sạn nên chưa tạo trên Channex. Đăng nhập lại rồi thử lại."], propertyId };
+    }
     const res = await fetch("/api/channex/setup", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(await sessionAuthHeaders()) },
       body: JSON.stringify({
+        hotelId: HOTEL_ID,
         propertyId,
         property: hotelPayload,
         // Gui kem ma Channex cua loai phong DA CO — dot chay them khong con loai phong nao thieu
@@ -222,8 +248,10 @@ export default function ChannexSetup() {
           occAdults: t.maxAdults, occChildren: t.maxChildren, occInfants: t.maxInfants,
         })),
         ratePlans: allMissingPlans.map((p) => ({
-          pmsId: p.id, pmsRoomTypeId: p.roomTypeId, title: p.name,
-          mealType: p.mealPlan, occupancy: p.baseOccupancy, rate: p.rate,
+          pmsId: p.id, pmsRoomTypeId: p.roomTypeId,
+          title: p.name.includes(types.find((t) => t.id === p.roomTypeId)?.name ?? "\0") ? p.name : `${p.name} - ${types.find((t) => t.id === p.roomTypeId)?.name ?? p.roomTypeId}`,
+          mealType: p.mealPlan, occupancy: Math.max(1, p.baseOccupancy),
+          rate: Number(p.rate) > 0 ? p.rate : (hotelPayload.currency === "VND" ? "500000.00" : "100.00"),
         })),
       }),
     });
@@ -235,7 +263,7 @@ export default function ChannexSetup() {
       const { error: connError } = await supabase.from("channel_connections").upsert({
         id: `conn-${HOTEL_ID}-channex`,
         hotel_id: HOTEL_ID,
-        account_id: "11111111-1111-1111-1111-111111111111",
+        account_id: accountId ?? (await hotelAccountId(HOTEL_ID)),
         provider: "channex",
         environment: data.env ?? "staging",
         external_property_id: data.propertyId,
@@ -300,8 +328,8 @@ export default function ChannexSetup() {
     if (payloadPlans.length === 0) return { created, errors };
     const res = await fetch("/api/channex/setup-derived", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ propertyId: effPropertyId, plans: payloadPlans }),
+      headers: { "Content-Type": "application/json", ...(await sessionAuthHeaders()) },
+      body: JSON.stringify({ hotelId: HOTEL_ID, propertyId: effPropertyId, plans: payloadPlans }),
     });
     const data = await res.json();
     if (!data.ok) return { created, errors: [...errors, data.error ?? "Tạo gói giá suy ra thất bại."] };
@@ -343,6 +371,8 @@ export default function ChannexSetup() {
       setMsg(`Đã tạo được một phần: ${allCreated.join(", ")} — còn lỗi ở dưới, xem rồi báo tôi.`);
     } else if (allErrors.length === 0) {
       setMsg("Không còn mục nào thiếu để tạo.");
+    } else {
+      setMsg("Chưa tạo được mục còn thiếu — xem lỗi ở dưới.");
     }
   }
 
