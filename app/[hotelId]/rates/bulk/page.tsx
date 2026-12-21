@@ -1,4 +1,5 @@
 "use client";
+// CHANCERT5-20261221 — nhap bulk giu qua kenh/tab/che do/khoang ngay, 1 nut luu ca dot + 1 lan xep hang Channex.
 // VERCELFIX2-20261221 — ban bulk moi nhat (STOPSYN1+BULKFIX2+CHANPART2+CURR3): pending Promise<boolean>, het loi TS2345 boolean/void khi build Vercel.
 // STOPSYN1-20261219 — mo ban go CA dong theo kenh + dong theo goi trong 1 lan; dong ban ngay chi dong theo goi van tao ban ghi dong theo kenh; mo 1 kenh OTA khi dang dong ca loai phong thi tach giu cac kenh con lai.
 // BULKFIX2-20261219 — sua savedTypes ngoai pham vi dong ban + pending Promise<boolean>.
@@ -40,7 +41,7 @@ import { holdOn, isActiveBooking, isHoldLive, validateBlock } from "@/lib/bookin
 import { supabase } from "@/lib/supabase";
 import { writeAuditLog } from "@/lib/audit-log";
 import { currentHotelId } from "@/lib/current-hotel";
-import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
+import { beginChannexQueueBatch, endChannexQueueBatch, queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { DateRangePicker } from "@/components/DatePicker";
 import { IconZap } from "@/components/icons";
 import { NEGATIVE_MONEY_ERROR, formatMoneyInput, isNegativeMoneyText, moneyInputText, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // CURR1-20261218
@@ -94,6 +95,15 @@ const RESTR_MODE_HINT: Record<RestrMode, string> = {
 type CellKey = string; // `${planId}|${date}`
 const keyOf = (planId: string, date: string): CellKey => `${planId}|${date}`;
 type UndoCell = { planId: string; date: string; price?: number; hadPrice: boolean };
+// CHANCERT5: 1 dot bulk gom nhieu kenh/loai phong/truong/khoang ngay nhu
+// khoang cap nhat Cloudbeds; doi kenh/tab/che do chi chuyen nhap vao dot.
+type PriceTarget = { typeId: string; date: string; value: number };
+type RestrTarget = { typeId: string; date: string; kind: RestrMode; value?: number; wantBlocked?: boolean; wantOn?: boolean };
+type AvailTarget = { typeId: string; roomNumber: string; date: string };
+type StagedOp =
+  | { kind: "price"; channel: string; range: { from: string; to: string }; targets: PriceTarget[] }
+  | { kind: "restrictions"; channel: string; mode: RestrMode; range: { from: string; to: string }; targets: RestrTarget[] }
+  | { kind: "availability"; range: { from: string; to: string }; targets: AvailTarget[]; shortfalls: { typeId: string; date: string; wanted: number; got: number }[]; availKind: "out_of_order" | "out_of_service" };
 
 const inputCls = "rounded-lg border border-line px-2 py-2 text-ink outline-none focus:border-primary";
 const DOW_ORDER = [1, 2, 3, 4, 5, 6, 0]; // T2..CN
@@ -132,6 +142,7 @@ export default function BulkRatesPage() {
   const [availValues, setAvailValues] = useState<Record<string, string>>({}); // `${typeId}|${dow}` -> so phong muon dong
   const [availKind, setAvailKind] = useState<"out_of_order" | "out_of_service">("out_of_order");
   const [showTypeFilter, setShowTypeFilter] = useState(false);
+  const [stagedOps, setStagedOps] = useState<StagedOp[]>([]); // CHANCERT5
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState(0);
   const { showToast } = useToast();
@@ -139,6 +150,17 @@ export default function BulkRatesPage() {
   const priceMinus = useMinusAttempt(); // NOMINUS2-20261217: tab Gia
   const restrMinus = useMinusAttempt(); // NOMINUS2-20261217: tab Han che (so dem min/max)
   const availMinus = useMinusAttempt(); // NOMINUS2-20261217: tab Phong trong (so phong dong)
+  // CHANCERT5: ban sao dong bo ngay de cac dot trong cung 1 lan luu khong
+  // doc state cu roi de mat truong/dot truoc (gia + min-stay cung o...).
+  const plansRef = useRef<RatePlan[]>([]); const overridesRef = useRef<Record<CellKey, number>>({});
+  const storedPricesRef = useRef<Record<CellKey, number | null>>({}); const restrictionsRef = useRef<Record<CellKey, Restriction>>({});
+  const invBlocksRef = useRef<InventoryBlock[]>([]); const roomBlocksRef = useRef<RoomBlock[]>([]);
+  useEffect(() => { plansRef.current = plans; }, [plans]);
+  useEffect(() => { overridesRef.current = overrides; }, [overrides]);
+  useEffect(() => { storedPricesRef.current = storedPrices; }, [storedPrices]);
+  useEffect(() => { restrictionsRef.current = restrictions; }, [restrictions]);
+  useEffect(() => { invBlocksRef.current = invBlocks; }, [invBlocks]);
+  useEffect(() => { roomBlocksRef.current = roomBlocksDb; }, [roomBlocksDb]);
 
   const selectedTypes = typeIds.length === 0 ? roomTypesDb : roomTypesDb.filter((t) => typeIds.includes(t.id));
   const chName = CHANNELS.find((c) => c.code === channel)?.name ?? channel;
@@ -371,19 +393,19 @@ export default function BulkRatesPage() {
   // plan.prices da nap san gia goc theo giai doan — doc thang se bo qua %.)
   function priceForCell(plan: RatePlan, date: string): number | undefined {
     if (!plan.derivedFromId) {
-      const stored = storedPrices[keyOf(plan.id, date)];
+      const stored = storedPricesRef.current[keyOf(plan.id, date)];
       if (stored !== undefined && stored !== null) return stored;
       const bp = basePeriods.find((x) => x.roomTypeId === plan.roomTypeId && x.from <= date && date <= x.to);
       if (!bp) return undefined;
       const f = getFormula(plan.formulaId);
       return f ? applyFormula(bp.price, f, currency) : bp.price;
     }
-    return resolvePlanPrice(plan, date, plans, overrides, basePeriods, currency);
+    return resolvePlanPrice(plan, date, plansRef.current.length ? plansRef.current : plans, overridesRef.current, basePeriods, currency);
   }
 
   // ---------- Supabase: save one cell (price + restrictions giu nguyen) ----------
   async function persistCell(planId: string, date: string, price: number | null, restr?: Restriction): Promise<boolean> { // CURR2-20261218
-    const r = restr ?? restrictions[keyOf(planId, date)] ?? {};
+    const r = restr ?? restrictionsRef.current[keyOf(planId, date)] ?? {}; // CHANCERT5
     const { error } = await supabase.from("rate_prices").upsert({
       rate_plan_id: planId,
       date,
@@ -395,15 +417,17 @@ export default function BulkRatesPage() {
       ctd: !!r.ctd,
     });
     if (error) { setDbError("Lưu giá không thành công: " + error.message); return false; }
-    setStoredPrices((prev) => ({ ...prev, [keyOf(planId, date)]: price }));
+    storedPricesRef.current = { ...storedPricesRef.current, [keyOf(planId, date)]: price };
+    restrictionsRef.current = { ...restrictionsRef.current, [keyOf(planId, date)]: r };
+    setStoredPrices(storedPricesRef.current); setRestrictions(restrictionsRef.current);
     queueChannexDates([date], HOTEL_ID, { ratePlanIds: [planId] });
     return true;
   }
 
   // Tra ve promise cua lenh ghi DB de saveAll cho ghi xong that moi bao "Da luu".
   function applyPrice(plan: RatePlan, date: string, price: number): Promise<boolean> {
-    if (plan.derivedFromId) setOverrides((prev) => ({ ...prev, [keyOf(plan.id, date)]: price }));
-    else setPlans((prev) => prev.map((p) => (p.id === plan.id ? { ...p, prices: { ...p.prices, [date]: price } } : p)));
+    if (plan.derivedFromId) { overridesRef.current = { ...overridesRef.current, [keyOf(plan.id, date)]: price }; setOverrides(overridesRef.current); }
+    else { plansRef.current = plansRef.current.map((p) => (p.id === plan.id ? { ...p, prices: { ...p.prices, [date]: price } } : p)); setPlans(plansRef.current); }
     return persistCell(plan.id, date, price);
   }
 
@@ -452,7 +476,7 @@ export default function BulkRatesPage() {
   // ---------- goi chuan cua kenh ----------
   // Gia kenh = goi chuan duy nhat: goi goc (khong ke thua, uu tien chi phong), neu khong co thi goi suy ra theo cong thuc cua kenh.
   function standardPlanFor(channelCode: string, roomTypeId: string): RatePlan | undefined {
-    const cands = plans.filter((p) => p.channelCode === channelCode && p.roomTypeId === roomTypeId);
+    const cands = (plansRef.current.length ? plansRef.current : plans).filter((p) => p.channelCode === channelCode && p.roomTypeId === roomTypeId);
     return (
       cands.find((p) => !p.derivedFromId && (p.mealPlan ?? "room_only") === "room_only") ??
       cands.find((p) => p.derivedFromId && p.formulaId === CHANNEL_FORMULA[channelCode]) ??
@@ -501,7 +525,7 @@ export default function BulkRatesPage() {
         cancellationPolicy: "flexible", mealPlan: "room_only", prices: {},
         derivedFromId: undefined, formulaId: undefined,
       };
-      setPlans((prev) => [...prev, np]);
+      plansRef.current = [...plansRef.current, np]; setPlans(plansRef.current);
       return np;
     } finally {
       ensuringRef.current.delete(key);
@@ -531,24 +555,26 @@ export default function BulkRatesPage() {
   const bulkInvalidCells = (map: Record<string, string>, min: number) =>
     Object.entries(map).filter(([, v]) => v.trim() !== "" && (isNegativeMoneyText(v) || Number(v) < min));
   const bulkError =
-    (bigTab === "price" && priceMinus.minusAttempt) || (bigTab === "restrictions" && restrMinus.minusAttempt) || (bigTab === "availability" && availMinus.minusAttempt)
-      ? NEGATIVE_MONEY_ERROR // NOMINUS2-20261217: khoa nut Cap nhat + chan ca 3 ham luu qua bulkError
-      : bigTab === "price" && bulkInvalidCells(values, 0).length > 0
+    priceMinus.minusAttempt || restrMinus.minusAttempt || availMinus.minusAttempt
+      ? NEGATIVE_MONEY_ERROR
+      : bulkInvalidCells(values, 0).length > 0
       ? `Có ${bulkInvalidCells(values, 0).length} ô giá âm — ${NEGATIVE_MONEY_ERROR}`
-      : bigTab === "restrictions" && restrMode === "min_stay" && bulkInvalidCells(restrValues, 1).length > 0
+      : bulkInvalidCells(restrValues, 1).length > 0
         ? `Có ${bulkInvalidCells(restrValues, 1).length} ô số đêm tối thiểu không hợp lệ — phải là số nguyên từ 1 trở lên, không được nhập số âm.`
-        : bigTab === "restrictions" && restrMode === "max_stay" && bulkInvalidCells(maxValues, 0).length > 0
+        : bulkInvalidCells(maxValues, 0).length > 0
           ? `Có ${bulkInvalidCells(maxValues, 0).length} ô số đêm tối đa không hợp lệ — nhập số nguyên từ 1 trở lên, hoặc 0 để bỏ giới hạn, không được nhập số âm.`
-          : bigTab === "availability" && bulkInvalidCells(availValues, 0).length > 0
+          : bulkInvalidCells(availValues, 0).length > 0
             ? `Có ${bulkInvalidCells(availValues, 0).length} ô số phòng đóng âm — không được nhập số âm, nhập số phòng từ 0 trở lên.`
             : "";
 
+  const targetsCurrent = targets; const channelCurrent = channel; const rangeCurrent = range; // CHANCERT5
   // ---------- luu hang loat (co tien trinh + Hoan tac) ----------
-  async function saveAll() {
-    if (priceMinus.minusAttempt) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; } // NOMINUS2-20261217
-    if (bulkError) { showToast(bulkError, "error"); return; }
-    if (targets.length === 0 || saving) return;
-    setSaving(true);
+  async function saveAll(op?: Extract<StagedOp, { kind: "price" }>, batch = false): Promise<boolean> {
+    const targets = op?.targets ?? targetsCurrent; const channel = op?.channel ?? channelCurrent;
+    const range = op?.range ?? rangeCurrent; const chName = CHANNELS.find((c) => c.code === channel)?.name ?? channel;
+    if (!batch && bulkError) { showToast(bulkError, "error"); return false; }
+    if (targets.length === 0 || (!batch && saving)) return false;
+    if (!batch) setSaving(true);
     setProgress(0);
     const snap = new Map<string, UndoCell>();
     const planCache = new Map<string, RatePlan | undefined>();
@@ -577,31 +603,31 @@ export default function BulkRatesPage() {
     }
     await flush();
     setProgress(100);
-    const typeNames = selectedTypes.map((t) => t.name).join(", ");
+    const typeNames = [...new Set(targets.map((t) => t.typeId))].map((id) => roomTypesDb.find((t) => t.id === id)?.name ?? id).join(", ");
     if (done > 0) {
       writeAuditLog({
         hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: channel,
         summary: `Đổi giá hàng loạt ${typeNames} · ${chName} · ${range.from} ~ ${range.to} (${done} ô)`,
-        details: { channel, roomTypeIds: selectedTypes.map((t) => t.id), from: range.from, to: range.to, days: new Set(targets.map((t) => t.date)).size, cells: done },
+        details: { channel, roomTypeIds: [...new Set(targets.map((t) => t.typeId))], from: range.from, to: range.to, days: new Set(targets.map((t) => t.date)).size, cells: done },
       });
     }
     if (failed > 0) { // CURR2-20261218: khong bao thanh cong gia
       showToast(`Lưu giá thất bại ${failed}/${done} ô — giá chưa vào database, xem lỗi ở trên rồi lưu lại.`, "error");
-      setSaving(false); setProgress(0); return;
+      if (!batch) { setSaving(false); setProgress(0); } return false;
     }
-    showToast(`Đã lưu ${done} ô giá ${chName} · ${typeNames} — sẽ đồng bộ lên Channex trong ít phút.`, "success", () => {
+    if (!batch) showToast(`Đã lưu ${done} ô giá ${chName} · ${typeNames} — sẽ đồng bộ lên Channex trong ít phút.`, "success", () => {
       snap.forEach((cell) => {
         if (cell.hadPrice && cell.price !== undefined) setPrice(cell.planId, cell.date, cell.price);
         else clearPrice(cell.planId, cell.date);
       });
       showToast("Đã hoàn tác.");
     });
-    setValues({});
-    setSaving(false);
-    setProgress(0);
+    if (!batch) { setValues({}); setSaving(false); setProgress(0); }
+    return true;
   }
 
   function toggleType(id: string) {
+    if (!stageCurrent()) return; // CHANCERT5
     setTypeIds((prev) => {
       const all = roomTypesDb.map((t) => t.id);
       const cur = prev.length === 0 ? all : prev;
@@ -625,7 +651,7 @@ export default function BulkRatesPage() {
     const from = range.from || isoLocal(new Date());
     const d = new Date(from + "T00:00:00");
     d.setDate(d.getDate() + days - 1);
-    setRange({ from, to: isoLocal(d) });
+    if (stageCurrent()) setRange({ from, to: isoLocal(d) }); // CHANCERT5
   }
 
   // Gia hien tai cua 1 thu trong khoang (lay ngay dau tien co thu do) — hien nho duoi o nhap.
@@ -752,21 +778,11 @@ export default function BulkRatesPage() {
 
   // Doi tab / doi che do thi xoa gia tri da nhap o tab/che do cu de khong luu nham.
   function switchBigTab(tab: "price" | "restrictions" | "availability") {
-    if (tab === bigTab) return;
-    priceMinus.reset(); restrMinus.reset(); availMinus.reset(); // NOMINUS2-20261217: doi tab xoa gia tri da nhap o tab cu
-    if (tab === "restrictions") { setValues({}); setAvailValues({}); }
-    else if (tab === "availability") { setValues({}); setRestrValues({}); setMaxValues({}); setCtaValues({}); setCtdValues({}); setStopValues({}); }
-    else { setRestrValues({}); setMaxValues({}); setCtaValues({}); setCtdValues({}); setStopValues({}); setAvailValues({}); }
+    if (tab === bigTab || !stageCurrent()) return; // CHANCERT5: giu nhap vao dot
     setBigTab(tab);
   }
   function switchRestrMode(mode: RestrMode) {
-    if (mode === restrMode) return;
-    restrMinus.reset(); // NOMINUS2-20261217: doi che do xoa so dem da nhap o che do cu
-    if (mode !== "min_stay") setRestrValues({});
-    if (mode !== "max_stay") setMaxValues({});
-    if (mode !== "cta") setCtaValues({});
-    if (mode !== "ctd") setCtdValues({});
-    if (mode !== "stop_sell") setStopValues({});
+    if (mode === restrMode || !stageCurrent()) return; // CHANCERT5
     setRestrMode(mode);
     showToast(`Đã chọn: ${RESTR_MODE_LABEL[mode]}.`, "info");
   }
@@ -925,12 +941,16 @@ export default function BulkRatesPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bigTab, selectedTypes, range, availValues, roomsDb, roomBlocksDb, reservationsDb]);
 
+  const restrTargetsCurrent = restrTargets; const restrModeCurrent = restrMode; // CHANCERT5
   // ---------- luu hang loat tab Han che (co Hoan tac) ----------
-  async function saveRestrictions() {
-    if (restrMinus.minusAttempt) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; } // NOMINUS2-20261217
-    if (bulkError) { showToast(bulkError, "error"); return; }
-    if (saving || restrTargets.length === 0) return;
-    setSaving(true);
+  async function saveRestrictions(op?: Extract<StagedOp, { kind: "restrictions" }>, batch = false): Promise<boolean> {
+    const restrTargets = op?.targets ?? restrTargetsCurrent; const channel = op?.channel ?? channelCurrent;
+    const restrMode = op?.mode ?? restrModeCurrent; const range = op?.range ?? rangeCurrent;
+    const chName = CHANNELS.find((c) => c.code === channel)?.name ?? channel;
+    const isOta = CHANNELS.find((c) => c.code === channel)?.type === "ota";
+    if (!batch && bulkError) { showToast(bulkError, "error"); return false; }
+    if ((!batch && saving) || restrTargets.length === 0) return false;
+    if (!batch) setSaving(true);
     setProgress(0);
     if (restrMode === "min_stay") {
       const snap = new Map<string, { planId: string; date: string; oldRestr?: Restriction; hadRow: boolean; oldPrice: number | null }>();
@@ -954,9 +974,9 @@ export default function BulkRatesPage() {
         // Luu han che RIENG, khong khoa gia: giu nguyen gia da luu (neu co),
         // neu chua co dong nao thi ghi price = NULL (gia van tinh theo gia goc + %).
         const k = keyOf(plan.id, t.date);
-        const storedPrice = storedPrices[k] ?? null;
-        if (!snap.has(k)) snap.set(k, { planId: plan.id, date: t.date, oldRestr: restrictions[k] ? { ...restrictions[k] } : undefined, hadRow: storedPrices[k] !== undefined, oldPrice: storedPrice });
-        const r = { ...(restrictions[k] ?? {}), minStay: t.value };
+        const storedPrice = storedPricesRef.current[k] ?? null;
+        if (!snap.has(k)) snap.set(k, { planId: plan.id, date: t.date, oldRestr: restrictionsRef.current[k] ? { ...restrictionsRef.current[k] } : undefined, hadRow: storedPricesRef.current[k] !== undefined, oldPrice: storedPrice });
+        const r = { ...(restrictionsRef.current[k] ?? {}), minStay: t.value };
         pending.push(persistCell(plan.id, t.date, storedPrice, r));
         setStoredPrices((prev) => ({ ...prev, [k]: storedPrice }));
         setRestrictions((prev) => ({ ...prev, [k]: r }));
@@ -968,7 +988,7 @@ export default function BulkRatesPage() {
       }
       await flush();
       setProgress(100);
-      if (failed > 0) { showToast(`Lưu hạn chế thất bại ${failed}/${done} ô — chưa vào database, lưu lại.`, "error"); setSaving(false); setProgress(0); return; } // BULKFIX1
+      if (failed > 0) { showToast(`Lưu hạn chế thất bại ${failed}/${done} ô — chưa vào database, lưu lại.`, "error"); if (!batch) { setSaving(false); setProgress(0); } return false; }
       if (done > 0) {
         const restrTypeNames = [...savedTypes].map((id) => roomTypesDb.find((t) => t.id === id)?.name ?? id).join(", ");
         const minStayList = [...new Set(restrTargets.map((t) => t.value).filter((v): v is number => v !== undefined))];
@@ -980,7 +1000,7 @@ export default function BulkRatesPage() {
       }
       const typeCount = savedTypes.size;
       const dayCount = savedDates.size;
-      showToast(
+      if (!batch) showToast(
         `Đã cập nhật ngày ở tối thiểu cho ${typeCount} loại phòng, ${dayCount} ngày.`,
         "success",
         () => {
@@ -1005,14 +1025,14 @@ export default function BulkRatesPage() {
           showToast("Đã hoàn tác.");
         }
       );
-      setRestrValues({});
+      if (!batch) setRestrValues({});
     } else if (restrMode === "stop_sell") {
       // Dong ban: lap ke hoach tren ban sao invBlocks roi moi ghi DB — tach block dai
       // nhieu ngay khi bo tick 1 ngay giua (giu lai cac ngay con lai van dong).
       const scope = isOta ? "channel" : "room_type";
       const createdIds: string[] = [];
       const deletedBlocks: InventoryBlock[] = [];
-      let working = [...invBlocks];
+      let working = [...invBlocksRef.current]; // CHANCERT5
       let counter = 0;
       const changedDates = new Set<string>();
       const toInsert: InventoryBlock[] = [];
@@ -1072,11 +1092,11 @@ export default function BulkRatesPage() {
           }
           const plan = standardPlanFor(channel, t.typeId);
           const k = plan ? keyOf(plan.id, t.date) : "";
-          const r = plan ? restrictions[k] : undefined;
+          const r = plan ? restrictionsRef.current[k] : undefined;
           if (plan && r?.stopSell && !toClearRateSell.some((x) => x.rate_plan_id === plan.id && x.date === t.date)) {
             toClearRateSell.push({
               rate_plan_id: plan.id, date: t.date,
-              price: storedPrices[k] ?? null,
+              price: storedPricesRef.current[k] ?? null,
               min_stay: r.minStay ?? null, max_stay: r.maxStay ?? null,
               stop_sell: false, cta: !!r.cta, ctd: !!r.ctd,
             });
@@ -1118,7 +1138,7 @@ export default function BulkRatesPage() {
         if (ops.length >= 10) await flushOps();
       }
       await flushOps();
-      setInvBlocks(working);
+      invBlocksRef.current = working; setInvBlocks(working);
       if (toClearRateSell.length > 0) {
         setRestrictions((prev) => {
           const next = { ...prev };
@@ -1158,7 +1178,7 @@ export default function BulkRatesPage() {
       }
       const typeCount = new Set(restrTargets.map((t) => t.typeId)).size;
       const dayCount = new Set(restrTargets.map((t) => t.date)).size;
-      showToast(`Đã cập nhật đóng bán cho ${typeCount} loại phòng, ${dayCount} ngày.`, "success", () => {
+      if (!batch) showToast(`Đã cập nhật đóng bán cho ${typeCount} loại phòng, ${dayCount} ngày.`, "success", () => {
         setInvBlocks((prev) => {
           const next = prev.filter((x) => !createdIds.includes(x.id));
           return [...next, ...deletedBlocks];
@@ -1187,7 +1207,7 @@ export default function BulkRatesPage() {
         })();
         showToast("Đã hoàn tác.");
       });
-      setStopValues({});
+      if (!batch) setStopValues({});
     } else {
       // So dem toi da / CTA / CTD: luu han che vao rate_prices, giong
       // nhanh min-stay (giu nguyen gia da luu, chua co dong thi price = NULL).
@@ -1212,9 +1232,9 @@ export default function BulkRatesPage() {
         const plan = planCache.get(t.typeId);
         if (!plan) continue;
         const k = keyOf(plan.id, t.date);
-        const storedPrice = storedPrices[k] ?? null;
-        if (!snap.has(k)) snap.set(k, { planId: plan.id, date: t.date, oldRestr: restrictions[k] ? { ...restrictions[k] } : undefined, hadRow: storedPrices[k] !== undefined, oldPrice: storedPrice });
-        const r = { ...(restrictions[k] ?? {}) };
+        const storedPrice = storedPricesRef.current[k] ?? null;
+        if (!snap.has(k)) snap.set(k, { planId: plan.id, date: t.date, oldRestr: restrictionsRef.current[k] ? { ...restrictionsRef.current[k] } : undefined, hadRow: storedPricesRef.current[k] !== undefined, oldPrice: storedPrice });
+        const r = { ...(restrictionsRef.current[k] ?? {}) };
         if (t.kind === "max_stay") { if (t.value === 0) delete r.maxStay; else r.maxStay = t.value; } // CHANPART1
         else if (t.kind === "cta") r.cta = t.wantOn;
         else if (t.kind === "ctd") r.ctd = t.wantOn;
@@ -1229,7 +1249,7 @@ export default function BulkRatesPage() {
       }
       await flush();
       setProgress(100);
-      if (failed > 0) { showToast(`Lưu hạn chế thất bại ${failed}/${done} ô — chưa vào database, lưu lại.`, "error"); setSaving(false); setProgress(0); return; } // BULKFIX1
+      if (failed > 0) { showToast(`Lưu hạn chế thất bại ${failed}/${done} ô — chưa vào database, lưu lại.`, "error"); if (!batch) { setSaving(false); setProgress(0); } return false; }
       if (done > 0) {
         const restrTypeNames = [...savedTypes].map((id) => roomTypesDb.find((t) => t.id === id)?.name ?? id).join(", ");
         const onDays = restrTargets.filter((t) => t.wantOn).length;
@@ -1245,7 +1265,7 @@ export default function BulkRatesPage() {
       }
       const typeCount = savedTypes.size;
       const dayCount = savedDates.size;
-      showToast(
+      if (!batch) showToast(
         `Đã cập nhật ${label} cho ${typeCount} loại phòng, ${dayCount} ngày.`,
         "success",
         () => {
@@ -1270,22 +1290,22 @@ export default function BulkRatesPage() {
           showToast("Đã hoàn tác.");
         }
       );
-      if (restrMode === "max_stay") setMaxValues({});
-      else if (restrMode === "cta") setCtaValues({});
-      else setCtdValues({});
+      if (!batch) { if (restrMode === "max_stay") setMaxValues({}); else if (restrMode === "cta") setCtaValues({}); else setCtdValues({}); }
     }
-    setSaving(false);
-    setProgress(0);
+    if (!batch) { setSaving(false); setProgress(0); }
+    return true;
   }
 
+  const availTargetsCurrent = availTargets; const availKindCurrent = availKind; // CHANCERT5
   // ---------- luu hang loat tab Phong trong (co Hoan tac) ----------
   // Dong N phong / loai phong / thu: tao 1 dong room_blocks cho moi phong moi ngay.
   // Phong co khach hoac da bi chan thi bo qua (validateBlock) va bao lai o thong bao.
-  async function saveAvailability() {
-    if (availMinus.minusAttempt) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; } // NOMINUS2-20261217
-    if (bulkError) { showToast(bulkError, "error"); return; }
-    if (saving || availTargets.list.length === 0) return;
-    setSaving(true);
+  async function saveAvailability(op?: Extract<StagedOp, { kind: "availability" }>, batch = false): Promise<boolean> {
+    const availTargets = op ? { list: op.targets, shortfalls: op.shortfalls } : availTargetsCurrent;
+    const range = op?.range ?? rangeCurrent; const availKind = op?.availKind ?? availKindCurrent;
+    if (!batch && bulkError) { showToast(bulkError, "error"); return false; }
+    if ((!batch && saving) || availTargets.list.length === 0) return false;
+    if (!batch) setSaving(true);
     setProgress(0);
     const createdIds: string[] = [];
     const createdBlocks: RoomBlock[] = [];
@@ -1295,7 +1315,7 @@ export default function BulkRatesPage() {
     let done = 0;
     let skipped = 0;
     for (const t of availTargets.list) {
-      const check = validateBlock(reservationsDb, t.roomNumber, t.date, t.date, roomBlocksDb);
+      const check = validateBlock(reservationsDb, t.roomNumber, t.date, t.date, roomBlocksRef.current);
       if (!check.ok) { skipped++; continue; }
       const nb: RoomBlock = {
         id: `blk-${Date.now()}-${done}`,
@@ -1319,7 +1339,7 @@ export default function BulkRatesPage() {
       setProgress(Math.round((done / availTargets.list.length) * 100));
     }
     setProgress(100);
-    setRoomBlocksDb((prev) => [...prev, ...createdBlocks]);
+    roomBlocksRef.current = [...roomBlocksRef.current, ...createdBlocks]; setRoomBlocksDb(roomBlocksRef.current);
     if (availKind === "out_of_order") queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...savedTypes] });
     if (done > 0) {
       const typeNames = [...savedTypes].map((id) => roomTypesDb.find((t) => t.id === id)?.name ?? id).join(", ");
@@ -1333,7 +1353,7 @@ export default function BulkRatesPage() {
       ? ` Có ${availTargets.shortfalls.length} ngày không đủ phòng trống để đóng (đã đóng số phòng còn trống).`
       : "";
     const skipNote = skipped > 0 ? ` ${skipped} lượt bị bỏ qua (phòng đã có khách hoặc đã bị chặn).` : "";
-    showToast(
+    if (!batch) showToast(
       `Đã đóng ${createdBlocks.length} lượt phòng cho ${savedTypes.size} loại phòng, ${changedDates.size} ngày.${shortNote}${skipNote}`,
       "success",
       () => {
@@ -1345,9 +1365,55 @@ export default function BulkRatesPage() {
         showToast("Đã hoàn tác.");
       }
     );
-    setAvailValues({});
-    setSaving(false);
-    setProgress(0);
+    if (!batch) { setAvailValues({}); setSaving(false); setProgress(0); }
+    return true;
+  }
+
+  // CHANCERT5: chuyen nhap hien tai vao dot khi doi kenh/tab/che do/khoang
+  // ngay/loai phong — khong xoa nhap, 1 nut Cap nhat luu ca dot 1 lan.
+  function currentOp(): StagedOp | null {
+    if (bigTab === "price" && targets.length) return { kind: "price", channel, range: { ...range }, targets: [...targets] };
+    if (bigTab === "restrictions" && restrTargets.length) return { kind: "restrictions", channel, mode: restrMode, range: { ...range }, targets: [...restrTargets] };
+    if (bigTab === "availability" && availTargets.list.length) return { kind: "availability", range: { ...range }, targets: [...availTargets.list], shortfalls: [...availTargets.shortfalls], availKind };
+    return null;
+  }
+  function clearCurrentInputs() {
+    if (bigTab === "price") setValues({});
+    else if (bigTab === "availability") setAvailValues({});
+    else if (restrMode === "min_stay") setRestrValues({});
+    else if (restrMode === "max_stay") setMaxValues({});
+    else if (restrMode === "cta") setCtaValues({});
+    else if (restrMode === "ctd") setCtdValues({});
+    else setStopValues({});
+  }
+  function stageCurrent(): boolean {
+    if (bulkError) { showToast(bulkError, "error"); return false; }
+    const op = currentOp();
+    if (op) { setStagedOps((prev) => [...prev, op]); clearCurrentInputs(); }
+    priceMinus.reset(); restrMinus.reset(); availMinus.reset();
+    return true;
+  }
+  const stagedCellCount = stagedOps.reduce((n, op) => n + op.targets.length, 0);
+  const currentCellCount = bigTab === "price" ? targets.length : bigTab === "availability" ? availTargets.list.length : restrTargets.length;
+  async function saveBulkAll() {
+    if (bulkError) { showToast(bulkError, "error"); return; }
+    const cur = currentOp(); const ops = cur ? [...stagedOps, cur] : [...stagedOps];
+    if (!ops.length || saving) return;
+    setSaving(true); setProgress(0);
+    beginChannexQueueBatch(); // CHANCERT5: chi xep hang 1 lan sau ca dot
+    let ok = true;
+    try {
+      for (const op of ops) {
+        const done = op.kind === "price" ? await saveAll(op, true)
+          : op.kind === "restrictions" ? await saveRestrictions(op, true)
+          : await saveAvailability(op, true);
+        if (!done) { ok = false; break; }
+      }
+    } finally { endChannexQueueBatch(); }
+    setSaving(false); setProgress(0);
+    if (!ok) return; // giu dot de luu lai, dedupe chan gui trung
+    setStagedOps([]); clearCurrentInputs();
+    showToast(`Đã lưu cả đợt ${ops.length} phần, ${ops.reduce((n, op) => n + op.targets.length, 0)} ô — đồng bộ Channex một lượt.`, "success");
   }
 
   const rangeText = range.from && range.to ? `${range.from} ~ ${range.to}` : "";
@@ -1365,7 +1431,7 @@ export default function BulkRatesPage() {
           </Link>
           <h1 className="mt-1 flex items-center gap-1.5 text-xl font-bold text-ink"><IconZap className="h-5 w-5" /> Cập nhật giá hàng loạt</h1>
         </div>
-        <button onClick={() => void (bigTab === "price" ? saveAll() : bigTab === "availability" ? saveAvailability() : saveRestrictions())} disabled={saving || !!bulkError || (bigTab === "price" ? priceMinus.minusAttempt : bigTab === "availability" ? availMinus.minusAttempt : restrMinus.minusAttempt) || (bigTab === "price" ? targets.length === 0 : bigTab === "availability" ? availTargets.list.length === 0 : restrTargets.length === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
+        <button onClick={() => void saveBulkAll()} disabled={saving || !!bulkError || (bigTab === "price" ? priceMinus.minusAttempt : bigTab === "availability" ? availMinus.minusAttempt : restrMinus.minusAttempt) || (stagedCellCount + currentCellCount === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
           {saving ? `Đang lưu… ${progress}%` : "Cập nhật"}
         </button>
       </div>
@@ -1446,7 +1512,7 @@ export default function BulkRatesPage() {
       <div className="mt-3 flex flex-wrap items-center gap-5 text-sm">
         <label className="flex items-center gap-2">
           <span className="font-bold text-ink">Kênh bán</span>
-          <select value={channel} onChange={(e) => setChannel(e.target.value)} className={`${inputCls} text-sm`} disabled={saving}>
+          <select value={channel} onChange={(e) => { if (stageCurrent()) setChannel(e.target.value); }} className={`${inputCls} text-sm`} disabled={saving}>
             {CHANNELS.map((c) => (
               <option key={c.code} value={c.code}>{c.name}</option>
             ))}
@@ -1454,7 +1520,7 @@ export default function BulkRatesPage() {
         </label>
         <label className="flex items-center gap-2">
           <span className="font-bold text-ink">Khoảng ngày</span>
-          <DateRangePicker from={range.from} to={range.to} onChange={(f, t) => setRange({ from: f, to: t })} />
+          <DateRangePicker from={range.from} to={range.to} onChange={(f, t) => { if (stageCurrent()) setRange({ from: f, to: t }); }} />
         </label>
         <span className="flex items-center gap-1 text-xs">
           <span className="font-bold text-ink">Nhanh:</span>
@@ -1826,6 +1892,7 @@ export default function BulkRatesPage() {
 
       {/* Nut luu cuoi trang — goi ham luu theo tab dang mo */}
       <div className="mt-4 flex items-center justify-end gap-3 border-t border-line pt-4">
+        {stagedCellCount > 0 && <span className="text-sm">Đợt đã gom <b>{stagedOps.length} phần · {stagedCellCount} ô</b> + phần đang nhập</span>}
         {bigTab === "price" ? (
           targets.length > 0 && (
             <span className="text-sm">
@@ -1848,7 +1915,7 @@ export default function BulkRatesPage() {
             </span>
           )
         )}
-        <button onClick={() => void (bigTab === "price" ? saveAll() : bigTab === "availability" ? saveAvailability() : saveRestrictions())} disabled={saving || !!bulkError || (bigTab === "price" ? priceMinus.minusAttempt : bigTab === "availability" ? availMinus.minusAttempt : restrMinus.minusAttempt) || (bigTab === "price" ? targets.length === 0 : bigTab === "availability" ? availTargets.list.length === 0 : restrTargets.length === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
+        <button onClick={() => void saveBulkAll()} disabled={saving || !!bulkError || (bigTab === "price" ? priceMinus.minusAttempt : bigTab === "availability" ? availMinus.minusAttempt : restrMinus.minusAttempt) || (stagedCellCount + currentCellCount === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
           {saving ? `Đang lưu… ${progress}%` : "Cập nhật"}
         </button>
       </div>

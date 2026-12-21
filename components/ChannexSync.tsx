@@ -1,5 +1,6 @@
 "use client";
 
+// CHANCERT4-20261221 — full sync ghi nen da gui de luu y het khong gui trung.
 // CHANCERT1-20261221 — hien + luu ma task full sync de dien form chung nhan.
 // CHANNEW1 — nghe su kien thiet lap xong de mo nut dong bo ngay, khong can tai lai trang.
 // Tinh gia tri bang lib/channex-compute (dung chung voi hang doi tu dong) cho cua so 30 ngay tu hom nay, gui qua /api/channex/sync.
@@ -10,7 +11,7 @@ import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { useParams } from "next/navigation";
 import { addDaysStr, computeChannexValues, isoDay } from "@/lib/channex-compute";
-import { connectedChannelCodes, stampSyncTimes } from "@/lib/channex-outbox";
+import { connectedChannelCodes, stampSyncTimes, recordChannexSentBaseline } from "@/lib/channex-outbox";
 
 
 export default function ChannexSync() {
@@ -68,6 +69,8 @@ export default function ChannexSync() {
         setMsg(
           `Đã đồng bộ lên Channex (${data.env}): ${data.availabilityValues ?? data.availabilitySent} giá trị tồn phòng (${data.availabilityCalls ?? "?"} lệnh) + ${data.restrictionsValues ?? data.restrictionsSent} giá trị giá/restrictions (${data.restrictionsCalls ?? "?"} lệnh), cho ${days} ngày từ ${start}. Mã task tồn: ${(data.availabilityTaskIds ?? []).join(", ") || "—"}. Mã task giá/hạn chế: ${(data.restrictionsTaskIds ?? []).join(", ") || "—"}.`
         );
+        // CHANCERT4: nen da gui cho dedupe tung truong o hang doi.
+        try { await recordChannexSentBaseline(HOTEL_ID, availability, restrictions); } catch { /* khong chan dong bo */ }
         try {
           await supabase.from("channex_sync_runs").insert([
             { hotel_id: HOTEL_ID, account_id: "11111111-1111-1111-1111-111111111111", kind: "availability", task_ids: data.availabilityTaskIds ?? [], values_count: data.availabilityValues ?? 0, api_calls: data.availabilityCalls ?? 0, status: "sent" },

@@ -1,3 +1,5 @@
+// CHANCERT5-20261221 — hoi phuc sending ket ke ca locked_at null, dedupe tich luy.
+// CHANCERT4-20261221 — may chu gop tung truong, chi xoa/gui dung ID da nhan, dedupe tung truong.
 // CHANCERT1-20261221 — may chu nen khoang ngay + luu ma task tung luot gui.
 // CURR3-20261218 — keo don giu xu USD; lech tien te kenh/khach san thi giu don chua ack.
 // MVP1A-20261218 — lib/channex-server.ts
@@ -9,7 +11,7 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { fetchAllPages } from "@/lib/paged-query";
-import { computeChannexValues, compressChannexValues } from "@/lib/channex-compute";
+import { computeChannexValues, compressChannexValues, mergeChannexPayloads, channexDeltaPayload, cumulativeSentPayloads } from "@/lib/channex-compute";
 import { buildRoomTaxSnapshot, defaultRoomTaxSnapshot, loadTaxTables } from "@/lib/booking-rules";
 import { DEFAULT_TAXES, type SourceTaxAssignment, type TaxFee } from "@/lib/mock-data";
 import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
@@ -575,16 +577,51 @@ export async function enqueueAriDates(
     })),
   ];
   if (rows.length === 0) return 0;
-  for (let i = 0; i < rows.length; i += 300) {
-    await svc.from("channex_outbox").delete()
-      .eq("hotel_id", conn.hotelId).eq("status", "pending")
-      .in("dedupe_key", rows.slice(i, i + 300).map((r) => r.dedupe_key));
+  // CHANCERT4: gop tung truong voi ban choi cu, dedupe tung truong voi
+  // lan da gui, chi xoa dung ID da doc — khong xoa theo khoa (mat luu
+  // truoc khi nhieu dot sat nhau), khong gui lai truong y het.
+  const byKey = new Map<string, (typeof rows)[number]>();
+  for (const r of rows) {
+    const prev = byKey.get(r.dedupe_key);
+    byKey.set(r.dedupe_key, prev ? { ...r, payload: mergeChannexPayloads(prev.payload, r.payload) } : r);
   }
-  for (let i = 0; i < rows.length; i += 500) {
-    const { error } = await svc.from("channex_outbox").insert(rows.slice(i, i + 500));
+  const fetchByKeys = async (status: string) => {
+    const out: any[] = []; const keys = [...byKey.keys()];
+    for (let i = 0; i < keys.length; i += 200)
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await svc.from("channex_outbox")
+          .select("id, dedupe_key, payload, created_at, sent_at")
+          .eq("hotel_id", conn.hotelId).eq("status", status)
+          .in("dedupe_key", keys.slice(i, i + 200))
+          .order("created_at", { ascending: true }).order("id", { ascending: true })
+          .range(from, from + 999);
+        if (error) throw new Error(error.message);
+        if (!data?.length) break;
+        out.push(...data);
+        if (data.length < 1000) break;
+      }
+    return out;
+  };
+  const pendingOld = await fetchByKeys("pending");
+  for (const old of pendingOld) {
+    const cur = byKey.get(old.dedupe_key);
+    if (cur) cur.payload = mergeChannexPayloads(old.payload, cur.payload);
+  }
+  const lastSent = cumulativeSentPayloads(await fetchByKeys("sent")); // CHANCERT5
+  const changed = [...byKey.values()].flatMap((r) => {
+    const delta = channexDeltaPayload(r.payload, lastSent.get(r.dedupe_key));
+    return delta ? [{ ...r, payload: delta }] : [];
+  });
+  for (let i = 0; i < pendingOld.length; i += 300) {
+    const { error } = await svc.from("channex_outbox").delete()
+      .in("id", pendingOld.slice(i, i + 300).map((r: any) => r.id));
     if (error) throw new Error("Ghi hàng đợi Channex lỗi: " + error.message);
   }
-  return rows.length;
+  for (let i = 0; i < changed.length; i += 500) {
+    const { error } = await svc.from("channex_outbox").insert(changed.slice(i, i + 500));
+    if (error) throw new Error("Ghi hàng đợi Channex lỗi: " + error.message);
+  }
+  return changed.length;
 }
 
 // ---------- Hop thu ben + ack ----------
@@ -867,11 +904,12 @@ export async function drainOutboxServer(svc: SupabaseClient) {
   const owner = await claimLease(svc, "channex-outbox-drain", 300);
   if (!owner) return { skipped: "gửi hàng đợi đang chạy ở tiến trình khác", hotels: [] as unknown[] };
   try {
-    // Muc "sending" qua 10 phut = tien trinh chet: tra ve pending.
+    // CHANCERT5: sending qua 5 phut hoac khong co locked_at = tien trinh
+    // chet: tra ve pending (null truoc day khong bao gio duoc hoi phuc).
     await svc.from("channex_outbox")
-      .update({ status: "pending", locked_at: null })
+      .update({ status: "pending", locked_at: null, last_error: "Lượt gửi trước bị gián đoạn — đã xếp lại." })
       .eq("status", "sending")
-      .lt("locked_at", new Date(Date.now() - 10 * 60_000).toISOString());
+      .or(`locked_at.is.null,locked_at.lt.${new Date(Date.now() - 5 * 60_000).toISOString()}`);
     const hotels = await loadConnectedHotels(svc);
     const summary: Record<string, unknown>[] = [];
     for (const conn of hotels) {
@@ -886,36 +924,33 @@ export async function drainOutboxServer(svc: SupabaseClient) {
         continue;
       }
       const nowIso = new Date().toISOString();
-      const dueRows: any[] = [];
-      for (let from = 0; ; from += 1000) {
+      // CHANCERT4: nhan viec theo vong (lay trang dau -> doi sending
+      // ngay -> lay tiep), khong lay trang offset tren danh sach dang
+      // thay doi keo nhay qua dong. Chi gui/danh dau dung ID da nhan.
+      const rows: any[] = [];
+      for (;;) {
         const { data: page, error: dueErr } = await svc.from("channex_outbox")
-          .select("id, kind, payload, attempts")
+          .select("id, kind, payload, attempts, created_at")
           .eq("hotel_id", conn.hotelId).eq("status", "pending")
           .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`)
           .order("created_at", { ascending: true }).order("id", { ascending: true })
-          .range(from, from + 999);
+          .limit(1000);
         if (dueErr) throw new Error(dueErr.message);
         if (!page?.length) break;
-        dueRows.push(...page);
-        if (page.length < 1000) break;
+        let claimedAny = false;
+        for (let i = 0; i < page.length; i += 300) {
+          const { data: claimed } = await svc.from("channex_outbox")
+            .update({ status: "sending", locked_at: nowIso })
+            .in("id", page.slice(i, i + 300).map((r: any) => r.id))
+            .eq("status", "pending").select("id");
+          const ids = new Set((claimed ?? []).map((c: any) => c.id as string));
+          if (ids.size) claimedAny = true;
+          rows.push(...page.slice(i, i + 300).filter((r: any) => ids.has(r.id)));
+        }
+        if (!claimedAny) break;
       }
-      if (!dueRows || dueRows.length === 0) {
-        summary.push({ hotelId: conn.hotelId, sent: 0, pending: 0 });
-        continue;
-      }
-      // Nhan viec: chi muc nao doi pending->sending thanh cong moi gui.
-      const claimedIds = new Set<string>();
-      for (let i = 0; i < dueRows.length; i += 300) {
-        const { data: claimed } = await svc.from("channex_outbox")
-          .update({ status: "sending", locked_at: nowIso })
-          .in("id", dueRows.slice(i, i + 300).map((r: any) => r.id))
-          .eq("status", "pending")
-          .select("id");
-        for (const c of claimed ?? []) claimedIds.add(c.id as string);
-      }
-      const rows = dueRows.filter((r: any) => claimedIds.has(r.id));
       if (rows.length === 0) {
-        summary.push({ hotelId: conn.hotelId, skipped: "mục chờ đã có lượt khác nhận" });
+        summary.push({ hotelId: conn.hotelId, sent: 0, pending: 0 });
         continue;
       }
       let sent = 0, failed = 0, retry = 0, warnings = 0;
@@ -923,7 +958,14 @@ export async function drainOutboxServer(svc: SupabaseClient) {
       for (const kind of ["availability", "restrictions"] as const) {
         const kindRows = rows.filter((r: any) => r.kind === kind);
         if (kindRows.length === 0) continue;
-        const values = compressChannexValues(kindRows.map((r: any) => ({ property_id: conn.propertyId, ...(r.payload as object) })));
+        const mergedKind = new Map<string, Record<string, unknown>>();
+        for (const r of kindRows) {
+          const pl = r.payload as Record<string, unknown>;
+          const key = `${kind}|${pl.room_type_id ?? pl.rate_plan_id ?? ""}|${pl.date ?? ""}`;
+          const prev = mergedKind.get(key);
+          mergedKind.set(key, prev ? mergeChannexPayloads(prev, pl) : { ...pl });
+        }
+        const values = compressChannexValues([...mergedKind.values()].map((pl) => ({ property_id: conn.propertyId, ...pl })));
         let reply: ChannexReply | null = null;
         let networkError: string | null = null;
         try {

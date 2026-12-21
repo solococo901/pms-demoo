@@ -1,3 +1,5 @@
+// CHANCERT5-20261221 — dedupe theo nen da gui tich luy tung truong + nhan sending ket.
+// CHANCERT4-20261221 — gop tung truong moi khoa, khong mat luu cu; dedupe tung truong da gui.
 // CHANCERT1-20261221 — nen ngay lien tiep gia tri giong nhau thanh date_from/date_to, gom 1 lenh.
 // VERCELFIX3-20261221 — cap lib Channex dong bo pham vi goi/loai phong cho bulk/RatesCalendar.
 // CHANPART2b-20261219 — gop 2 pham vi (goi + loai phong) thi lay ca hai, khong roi dong ban.
@@ -94,6 +96,65 @@ export function compressChannexValues<T extends Record<string, unknown>>(values:
     if (sorted.length) flush();
   }
   return out;
+}
+
+
+// CHANCERT4: chuan hoa de so sanh gia tri da gui (432, "432.00", true/false,
+// null/thieu truong) va gop nhieu ban choi cung khoa theo TUNG TRUONG:
+// ban moi thang o truong no co, truong ban moi khong co thi giu ban cu.
+// Day la diem song con khi nhieu lan luu sat nhau (gia, min-stay, CTA...)
+// cung cham 1 goi/ngay — lay nguyen ban cuoi se mat cac truong luu truoc.
+export function canonChannexValue(v: unknown): string {
+  if (v === null || v === undefined) return "null";
+  if (typeof v === "number") return String(v);
+  if (typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim())) return String(Number(v));
+  return JSON.stringify(v);
+}
+export function mergeChannexPayloads(
+  older: Record<string, unknown>,
+  newer: Record<string, unknown>
+): Record<string, unknown> {
+  const out = { ...older };
+  for (const [k, v] of Object.entries(newer)) if (v !== undefined) out[k] = v;
+  return out;
+}
+// Bo cac truong giong het lan da gui gan nhat; chi giu khoa nhan dien +
+// truong that su doi. Tra null khi khong con gi de gui (luu y het).
+// CHANCERT5: payload da gui thuong la delta tung truong (lan nay chi rate,
+// lan sau chi min-stay). Nen dedupe phai GOP tich luy theo thoi gian, lay
+// nguyen dong sent moi nhat se quen truong da gui truoc va gui lai y het.
+export function cumulativeSentPayloads(
+  rows: { dedupe_key: string; payload: Record<string, unknown>; created_at?: string; sent_at?: string | null; id?: string }[]
+): Map<string, Record<string, unknown>> {
+  const sorted = [...rows].sort((a, b) =>
+    String(a.sent_at ?? a.created_at ?? "").localeCompare(String(b.sent_at ?? b.created_at ?? "")) ||
+    String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")) ||
+    String(a.id ?? "").localeCompare(String(b.id ?? "")));
+  const out = new Map<string, Record<string, unknown>>();
+  for (const r of sorted) out.set(r.dedupe_key, mergeChannexPayloads(out.get(r.dedupe_key) ?? {}, r.payload));
+  return out;
+}
+// CHANCERT5: sending khong co locked_at hoac khoa qua han = tien trinh chet,
+// phai tra ve pending; locked_at null truoc day khong bao gio duoc hoi phuc.
+export function isStaleSending(lockedAt: string | null | undefined, nowMs: number, staleMs = 5 * 60_000): boolean {
+  if (!lockedAt) return true;
+  const t = Date.parse(lockedAt);
+  return !Number.isFinite(t) || t < nowMs - staleMs;
+}
+export function channexDeltaPayload(
+  payload: Record<string, unknown>,
+  lastSent: Record<string, unknown> | undefined
+): Record<string, unknown> | null {
+  if (!lastSent) return payload;
+  const keep = new Set(["property_id", "room_type_id", "rate_plan_id", "date", "date_from", "date_to"]);
+  const out: Record<string, unknown> = {};
+  let changed = false;
+  for (const [k, v] of Object.entries(payload)) {
+    if (v === undefined) continue;
+    if (keep.has(k)) { out[k] = v; continue; }
+    if (canonChannexValue(v) !== canonChannexValue(lastSent[k])) { out[k] = v; changed = true; }
+  }
+  return changed ? out : null;
 }
 
 export async function computeChannexValues(
