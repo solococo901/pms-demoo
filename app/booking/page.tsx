@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1226-20261221 — don tren 14 dem: gop thang thu gon mac dinh, bam moi mo tung dem (mau AUDIT1225).
+// STOPLOAD1-20261219 — loader nap stop_sell theo goi, chan tao/sua/gia han/dat online dem dong ban.
 // CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // EMAIL1-20261216 — dat website xong gui xac nhan email 1 lan tu may chu.
 // CASE40FIX2-20261215 — khong hien Cong no nhu hinh thuc thanh toan.
@@ -45,7 +47,7 @@ import { NEGATIVE_MONEY_ERROR, useMinusAttempt } from "@/lib/money-input"; // NO
 import Link from "next/link";
 import { DEFAULT_PAYMENT_METHODS, DEFAULT_TAXES, extraFeesPerNight, resolvePlanPrice, splitGuestName, type BaseRatePeriod, type InventoryBlock, type PaymentMethod, type RatePlan, type Reservation, type Room, type RoomBlock, type RoomHold, type RoomType, type SourceTaxAssignment, type TaxFee } from "@/lib/mock-data";
 import { formatMoney } from "@/lib/money";
-import { arrivalError, buildRoomTaxSnapshot, defaultRoomTaxSnapshot, departureError, isHoldLive, loadTaxTables, phoneError, roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
+import { arrivalError, stopSellError, buildRoomTaxSnapshot, defaultRoomTaxSnapshot, departureError, isHoldLive, loadTaxTables, phoneError, roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
@@ -63,6 +65,18 @@ const toTime = (d: string) => new Date(d + "T00:00:00Z").getTime();
 const toISO = (t: number) => new Date(t).toISOString().slice(0, 10);
 const addDays = (d: string, n: number) => toISO(toTime(d) + n * DAY_MS);
 const fmtDate = (d: string) => d.split("-").reverse().join("/");
+const monthLabel = (d: string) => `Tháng ${Number(d.slice(5, 7))}/${d.slice(0, 4)}`; // AUDIT1226-20261221
+function groupByMonth<T extends { date: string }>(rows: T[]): { key: string; label: string; rows: T[] }[] {
+  const out: { key: string; label: string; rows: T[] }[] = [];
+  for (const r of rows) {
+    const k = r.date.slice(0, 7);
+    const last = out[out.length - 1];
+    if (last && last.key === k) last.rows.push(r);
+    else out.push({ key: k, label: monthLabel(r.date), rows: [r] });
+  }
+  return out;
+}
+
 
 const newCode = () =>
   Array.from({ length: 10 }, () => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[Math.floor(Math.random() * 31)]).join("");
@@ -264,13 +278,13 @@ export default function BookingPage() {
       const priceRes = planIds.size > 0
         ? await fetchAllPages((from, to) => supabase
             .from("rate_prices")
-            .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
+            .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd, stop_sell") // STOPLOAD1-20261219
             .in("rate_plan_id", [...planIds])
             .order("rate_plan_id").order("date")
             .range(from, to))
         : { data: [], error: null };
       if (priceRes.error) return setDbError((priceRes.error as { message: string }).message);
-      const priceRows = (priceRes.data ?? []) as { rate_plan_id: string; date: string; price: number | null; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[];
+      const priceRows = (priceRes.data ?? []) as { rate_plan_id: string; date: string; price: number | null; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null; stop_sell: boolean | null }[];
       for (const row of priceRows) {
         const plan = dbPlans.find((p) => p.id === row.rate_plan_id);
         if (plan && !plan.derivedFromId && row.price != null) plan.prices[row.date] = Number(row.price);
@@ -286,12 +300,13 @@ export default function BookingPage() {
       }
       const dbRestrictions: StayRestrictions = {};
       for (const row of priceRows) {
-        if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd) {
+        if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd || row.stop_sell) { // STOPLOAD1-20261219
           dbRestrictions[`${row.rate_plan_id}|${row.date}`] = {
             minStay: row.min_stay ?? undefined,
             maxStay: row.max_stay ?? undefined,
             cta: row.cta ?? undefined,
             ctd: row.ctd ?? undefined,
+            stopSell: row.stop_sell ?? undefined, // STOPLOAD1-20261219
           };
         }
       }
@@ -442,7 +457,7 @@ export default function BookingPage() {
     const priceIds = plan.derivedFromId ? [plan.id, plan.derivedFromId] : [plan.id];
     const { data: freshPriceRows, error: priceErr } = await supabase
       .from("rate_prices")
-      .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
+      .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd, stop_sell") // STOPLOAD1-20261219
       .in("rate_plan_id", priceIds)
       .gte("date", checkIn)
       .lt("date", checkOut)
@@ -471,12 +486,13 @@ export default function BookingPage() {
     }));
     const freshRestrictions: StayRestrictions = {};
     for (const row of freshPriceRows ?? []) {
-      if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd) {
+      if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd || row.stop_sell) { // STOPLOAD1-20261219
         freshRestrictions[`${row.rate_plan_id}|${row.date}`] = {
           minStay: row.min_stay ?? undefined,
           maxStay: row.max_stay ?? undefined,
           cta: row.cta ?? undefined,
           ctd: row.ctd ?? undefined,
+          stopSell: row.stop_sell ?? undefined, // STOPLOAD1-20261219
         };
       }
     }
@@ -661,7 +677,7 @@ export default function BookingPage() {
                     const unpriced = nightsList.filter((d) => resolvePlanPrice(p, d, plansDb, priceOverrides, basePeriodsDb, currency) === undefined);
                     const tooManyGuests = guests > type.maxOccupancy;
                     const noGuest = !Number.isFinite(guests) || guests < 1; // CASE5FIX-20261213
-                    const blockErr = arrivalError(restrictionsDb, p.id, checkIn) ?? departureError(restrictionsDb, p.id, checkOut);
+                    const blockErr = stopSellError(restrictionsDb, p.id, checkIn, checkOut) ?? arrivalError(restrictionsDb, p.id, checkIn) ?? departureError(restrictionsDb, p.id, checkOut);
                     const disabled = left <= 0 || nights === 0 || unpriced.length > 0 || tooManyGuests || noGuest || !!blockErr || minus.minusAttempt; // CASE5FIX-20261213 + NOMINUS2
                     return (
                       <div key={p.id} className="flex items-center justify-between rounded-lg border border-[var(--cb-bg)] px-4 py-3">
@@ -750,8 +766,24 @@ export default function BookingPage() {
               <div>Khách: {guestName}</div>
             </div>
             <div className="mt-3 space-y-1 border-t border-[var(--cb-bg)] pt-3 text-sm text-[var(--cb-text)]">
-              {perNight.map((n) => (
+              {perNight.length <= 14 ? perNight.map((n) => (
                 <div key={n.date} className="flex justify-between"><span>{fmtDate(n.date)}</span><span>{formatMoney(n.price, currency)}</span></div>
+              )) : groupByMonth(perNight).map((g) => (
+                <details key={g.key} className="group rounded-lg bg-[var(--cb-bg)] px-3 py-2">
+                  <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2 font-semibold text-[var(--cb-text)] transition hover:opacity-80 active:opacity-60 [&::-webkit-details-marker]:hidden">
+                    <span className="min-w-0">
+                      {g.label} · {g.rows.length} đêm
+                      <span className="ml-2 text-xs font-normal text-[var(--cb-muted)] group-open:hidden">Xem từng đêm ▾</span>
+                      <span className="ml-2 hidden text-xs font-normal text-[var(--cb-muted)] group-open:inline">Thu gọn ▴</span>
+                    </span>
+                    <span className="shrink-0 whitespace-nowrap">{formatMoney(g.rows.reduce((sum, n) => sum + n.price, 0), currency)}</span>
+                  </summary>
+                  <div className="mt-2 space-y-1">
+                    {g.rows.map((n) => (
+                      <div key={n.date} className="flex justify-between"><span>{fmtDate(n.date)}</span><span>{formatMoney(n.price, currency)}</span></div>
+                    ))}
+                  </div>
+                </details>
               ))}
               {feesTotal > 0 && (
                 <div className="flex justify-between"><span>Phụ thu thêm {fees.extraAdults} khách × {nights} đêm</span><span>{formatMoney(feesTotal, currency)}</span></div>

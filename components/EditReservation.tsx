@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1226-20261221 — don tren 14 dem: gop thang thu gon mac dinh, bam moi mo tung dem (mau AUDIT1225).
 // CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // FREEZE2-20261217 — Override chi admin + don truc tiep that.
 // CASE39FIX-20261215 — the bi tu choi + go ma ban sua khoi giao dien.
@@ -75,6 +76,18 @@ export function canUseOverride(role: string | null, booking: Reservation): boole
 }
 
 const fmtDate = (d: string) => d.split("-").reverse().join("/");
+const monthLabel = (d: string) => `Tháng ${Number(d.slice(5, 7))}/${d.slice(0, 4)}`; // AUDIT1226-20261221
+function groupByMonth<T extends { date: string }>(rows: T[]): { key: string; label: string; rows: T[] }[] {
+  const out: { key: string; label: string; rows: T[] }[] = [];
+  for (const r of rows) {
+    const k = r.date.slice(0, 7);
+    const last = out[out.length - 1];
+    if (last && last.key === k) last.rows.push(r);
+    else out.push({ key: k, label: monthLabel(r.date), rows: [r] });
+  }
+  return out;
+}
+
 const addDays = (d: string, n: number) => {
   const t = new Date(d + "T00:00:00Z").getTime() + n * 86_400_000;
   return new Date(t).toISOString().slice(0, 10);
@@ -406,7 +419,9 @@ export default function EditReservation(props: {
             {results.length === 0 && <p className="rounded-xl border border-line p-4 text-muted">Kênh này chưa có gói giá nào cho các loại phòng đang bán.</p>}
             {results.map((result) => {
               const selected = selectedKey === result.key;
-              const nightly = result.breakdown.perNight.map((n) => n.price === null ? "Chưa có giá" : props.formatMoney(n.price)).join(" · ");
+              const nightly = result.breakdown.perNight.length <= 14
+                ? result.breakdown.perNight.map((n) => n.price === null ? "Chưa có giá" : props.formatMoney(n.price)).join(" · ")
+                : groupByMonth(result.breakdown.perNight).map((g) => `${g.label} · ${g.rows.length} đêm: ${g.rows.some((n) => n.price === null) ? "Chưa có giá" : props.formatMoney(g.rows.reduce((sum, n) => sum + (n.price ?? 0), 0))}`).join(" · "); // AUDIT1226-20261221
               return (
                 <button
                   key={result.key}

@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1226-20261221 — don tren 14 dem: gop thang thu gon mac dinh, bam moi mo tung dem (mau AUDIT1225).
+// STOPLOAD1-20261219 — loader nap stop_sell theo goi, chan tao/sua/gia han/dat online dem dong ban.
 // MVP1B-20261218 — tien thua theo nguon, lien ket don gia han, chuyen no khach phat sinh sau tra phong sang phai thu.
 // FREEZE2-20261217 — Split Cloudbeds co ban: Quick Edit moi cua, Override, tra toan ky khong huy doan sau.
 // FREEZE1-20261217 — code freeze fixes (see delivery notes).
@@ -121,6 +123,18 @@ const nightsOf = (r: Reservation) =>
   Math.round((new Date(r.checkOut + "T00:00:00Z").getTime() - new Date(r.checkIn + "T00:00:00Z").getTime()) / DAY_MS);
 const fmt = (n: number) => n.toLocaleString("vi-VN");
 const fmtDate = (d: string) => d.split("-").reverse().join("/");
+const monthLabel = (d: string) => `Tháng ${Number(d.slice(5, 7))}/${d.slice(0, 4)}`; // AUDIT1226-20261221
+function groupByMonth<T extends { date: string }>(rows: T[]): { key: string; label: string; rows: T[] }[] {
+  const out: { key: string; label: string; rows: T[] }[] = [];
+  for (const r of rows) {
+    const k = r.date.slice(0, 7);
+    const last = out[out.length - 1];
+    if (last && last.key === k) last.rows.push(r);
+    else out.push({ key: k, label: monthLabel(r.date), rows: [r] });
+  }
+  return out;
+}
+
 // Chu cai dau ten khach cho avatar tron (vd "le hong an" -> "LA").
 const guestInitials = (name: string) => {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -417,6 +431,21 @@ export default function ReservationsPage() {
       <span className="font-medium text-ink">{n.price === null ? "Chưa có giá" : fmtM(n.price)}</span>
     </div>
   );
+  // AUDIT1226-20261221 — tren 14 dem: tung muc Da ghi/Chờ ghi gop thang thu gon.
+  const roomNightsBlock = (nights: { date: string; price: number | null }[]) =>
+    roomNights.length <= 14 ? nights.map(roomNightRow) : groupByMonth(nights).map((g) => (
+      <details key={g.key} className="group rounded-lg bg-surface-muted px-3 py-2">
+        <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2 font-semibold text-ink transition hover:opacity-80 active:opacity-60 [&::-webkit-details-marker]:hidden">
+          <span className="min-w-0">
+            {g.label} · {g.rows.length} đêm
+            <span className="ml-2 text-xs font-normal text-muted group-open:hidden">Xem từng đêm ▾</span>
+            <span className="ml-2 hidden text-xs font-normal text-muted group-open:inline">Thu gọn ▴</span>
+          </span>
+          <span className="shrink-0 whitespace-nowrap">{fmtM(g.rows.reduce((sum, n) => sum + (n.price ?? 0), 0))}</span>
+        </summary>
+        <div className="mt-2 space-y-1.5">{g.rows.map(roomNightRow)}</div>
+      </details>
+    ));
 
   // ---------- load everything from Supabase on open ----------
   useEffect(() => {
@@ -551,11 +580,11 @@ export default function ReservationsPage() {
         reason: b.reason ?? undefined,
       })));
       // Catalog cho form tao don: loai phong / phong / goi gia + bang gia
-      let priceRows: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[] = [];
+      let priceRows: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null; stop_sell: boolean | null }[] = [];
       if ((plansRes.data ?? []).length > 0) {
         const priceRes = await pagedRows((from, to) =>
           supabase.from("rate_prices")
-            .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
+            .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd, stop_sell") // STOPLOAD1-20261219
             .in("rate_plan_id", (plansRes.data ?? []).map((p) => p.id))
             .order("rate_plan_id", { ascending: true }).order("date", { ascending: true })
             .range(from, to),
@@ -592,12 +621,13 @@ export default function ReservationsPage() {
       setBaseRatePeriods(basePeriods);
       const restr: StayRestrictions = {};
       for (const row of priceRows) {
-        if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd) {
+        if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd || row.stop_sell) { // STOPLOAD1-20261219
           restr[`${row.rate_plan_id}|${row.date}`] = {
             minStay: row.min_stay ?? undefined,
             maxStay: row.max_stay ?? undefined,
             cta: row.cta ?? undefined,
             ctd: row.ctd ?? undefined,
+            stopSell: row.stop_sell ?? undefined, // STOPLOAD1-20261219
           };
         }
       }
@@ -1944,20 +1974,20 @@ export default function ReservationsPage() {
                 <div className="text-sm font-bold text-ink">Folio — hoá đơn chi tiết</div>
                 <div className="mt-2 space-y-1.5">
                   {terminalTotals?.isTerminal ? (<p className="text-xs text-muted">Tiền phòng chờ ghi đã gỡ (đơn huỷ/không đến) — chỉ phí ghi tay/dòng đã ghi sổ còn tính.</p>) : pendingNights.length === 0 ? (
-                    roomNights.map(roomNightRow)
+                    roomNightsBlock(roomNights)
                   ) : (
                     <>
                       {postedNights.length > 0 && (
                         <>
                           <div className="pt-1 text-xs font-semibold uppercase tracking-wide text-muted">Đã ghi</div>
-                          {postedNights.map(roomNightRow)}
+                          {roomNightsBlock(postedNights)}
                         </>
                       )}
                       <div className="flex justify-between gap-3 pt-1">
                         <span className="text-xs font-semibold uppercase tracking-wide text-muted">Chờ ghi (Pending) · {pendingNights.length} đêm</span>
                         <span className="text-xs font-semibold text-muted">{fmtM(pendingTotal)}</span>
                       </div>
-                      {pendingNights.map(roomNightRow)}
+                      {roomNightsBlock(pendingNights)}
                     </>
                   )}
                   {detailExtras.filter((f) => !f.method && f.kind !== "room").map((f) => (
