@@ -1,4 +1,6 @@
 "use client";
+// PROPPERM2-20261221 — bao ro neu luu quyen xong ma ghi nhat ky loi.
+// PROPPERM1-20261221 — muc Phan quyen tung toa (gan nguoi dung - toa - vai tro).
 // USERS4 — app/[hotelId]/settings/users/page.tsx (Nguoi dung, chi Admin)
 // Tieu de gon lai; form them chi hien khi bam nut Them (mac dinh an).
 // 2 tab Nguoi dung | Vai tro; khoa service_role nhap ngay tren trang, luu vao bang admin_secrets (SQL 21).
@@ -8,6 +10,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import ConfirmDialog from "@/components/ConfirmDialog";
+import { useToast } from "@/components/Toast";
 import { IconBan, IconCheckCircle, IconEdit, IconPlus, IconTrash, IconUser } from "@/components/icons";
 
 const inputCls =
@@ -134,6 +137,12 @@ export default function UsersPage() {
   // Gan vai tro cho tai khoan chua co ho so.
   const [assignName, setAssignName] = useState<Record<string, string>>({});
   const [assignRole, setAssignRole] = useState<Record<string, string>>({});
+  // PROPPERM1-20261221: gan toa cho tung nguoi (ban nhap sua tai cho).
+  const { showToast } = useToast();
+  const [hotels, setHotels] = useState<{ id: string; name: string }[]>([]);
+  const [hotelRoles, setHotelRoles] = useState<Record<string, Record<string, string>>>({});
+  const [proppermReady, setProppermReady] = useState(true);
+  const [grantDraft, setGrantDraft] = useState<Record<string, Record<string, string>>>({});
 
   async function load() {
     setError("");
@@ -149,6 +158,10 @@ export default function UsersPage() {
       setNeedsSql(!!json.needsSql);
       setKeyInvalid(!!json.keyInvalid);
       setKeySource(json.keySource ?? null);
+      setHotels(json.hotels ?? []);
+      setHotelRoles(json.hotelRoles ?? {});
+      setGrantDraft(json.hotelRoles ?? {});
+      setProppermReady(json.proppermReady !== false);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Không tải được danh sách.");
     } finally {
@@ -213,6 +226,26 @@ export default function UsersPage() {
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Không thực hiện được.");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function saveGrants(u: UserRow) {
+    setError("");
+    setBusy("grants-" + u.userId);
+    try {
+      const result = await api("/api/admin/users", {
+        method: "PATCH",
+        body: JSON.stringify({ userId: u.userId, action: "hotelRoles", grants: grantDraft[u.userId] ?? {} }),
+      });
+      showToast(`Đã lưu phân quyền tòa cho ${u.displayName || u.email}.`, "success");
+      // PROPPERM2-20261221: luu quyen thanh cong nhung nhat ky loi thi bao
+      // ro, khong de mat dau vet ma khong ai biet.
+      if (result?.auditWarning) showToast(String(result.auditWarning), "error");
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Không lưu được phân quyền.");
     } finally {
       setBusy("");
     }
@@ -610,6 +643,84 @@ export default function UsersPage() {
                   ))}
                 </tbody>
               </table>
+            )}
+          </div>
+
+          {/* ---------- PROPPERM1-20261221: phan quyen tung toa ---------- */}
+          <div className="cb-card space-y-3 p-5">
+            <h2 className="text-base font-bold text-ink">Phân quyền từng tòa</h2>
+            <p className="text-sm text-muted">
+              Admin vào được mọi khách sạn. Nhân viên chỉ vào tòa được tick ở đây, với vai trò tại tòa đó;
+              chưa tick tòa nào thì không vào được tòa nào. Bỏ tick là thu hồi ngay sau khi lưu.
+            </p>
+            {!proppermReady && (
+              <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                Chưa chạy SQL 62 nên chưa gán được — chạy file SQL 62 trong Supabase trước.
+              </p>
+            )}
+            {users.filter((u) => u.role !== "admin").map((u) => (
+              <div key={u.userId} className="rounded-xl border border-line p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-ink">
+                    {u.displayName || u.email} <span className="font-normal text-muted">({u.email})</span>
+                  </span>
+                  <button
+                    onClick={() => saveGrants(u)}
+                    disabled={busy !== "" || !proppermReady}
+                    className="cb-btn-primary px-3 py-1.5 text-xs disabled:opacity-40"
+                  >
+                    {busy === "grants-" + u.userId ? "Đang lưu..." : "Lưu phân quyền"}
+                  </button>
+                </div>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {hotels.map((h) => {
+                    const draft = grantDraft[u.userId] ?? {};
+                    const checked = h.id in draft;
+                    return (
+                      <span key={h.id} className="flex items-center gap-2 rounded-lg border border-line px-2.5 py-1.5 text-sm">
+                        <label className="flex cursor-pointer items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              setGrantDraft((prev) => {
+                                const next = { ...(prev[u.userId] ?? {}) };
+                                if (e.target.checked) next[h.id] = u.role === "manager" || u.role === "housekeeping" ? u.role : "staff";
+                                else delete next[h.id];
+                                return { ...prev, [u.userId]: next };
+                              })
+                            }
+                          />
+                          {h.name}
+                        </label>
+                        {checked && (
+                          <select
+                            value={draft[h.id]}
+                            onChange={(e) =>
+                              setGrantDraft((prev) => ({
+                                ...prev,
+                                [u.userId]: { ...(prev[u.userId] ?? {}), [h.id]: e.target.value },
+                              }))
+                            }
+                            className={`${inputCls} px-1.5 py-1 text-xs`}
+                          >
+                            <option value="manager">Quản lý tòa</option>
+                            <option value="staff">Lễ tân</option>
+                            <option value="housekeeping">Buồng phòng</option>
+                          </select>
+                        )}
+                      </span>
+                    );
+                  })}
+                  {hotels.length === 0 && <span className="text-sm text-muted">Chưa có khách sạn nào.</span>}
+                </div>
+                {Object.keys(grantDraft[u.userId] ?? {}).length === 0 && (
+                  <p className="mt-1.5 text-xs text-amber-700">Chưa được gán tòa nào — người này đăng nhập sẽ không vào được khách sạn nào.</p>
+                )}
+              </div>
+            ))}
+            {users.every((u) => u.role === "admin") && (
+              <p className="text-sm text-muted">Chưa có nhân viên nào — tạo tài khoản lễ tân rồi gán tòa tại đây.</p>
             )}
           </div>
 

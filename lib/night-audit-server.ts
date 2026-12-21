@@ -1,3 +1,4 @@
+// NIGHTAUDIT2-20261221 — xem moi luc khong chot; chot tay chi ngay da qua 12h dem.
 // CURR3-20261218 — kiem dem tinh gia/thue/chia dem theo tien te khach san.
 // MVP1A-20261218 — lib/night-audit-server.ts
 // Loi kiem dem dung chung: nut chay tay (admin), tu dong khi mo app va
@@ -70,7 +71,9 @@ export async function runNightAuditCore(svc: SupabaseClient, opts: NightAuditOpt
   const storedBd = hotel.business_date as string | null;
   // Ngay can chot: ngay lam viec da luu; chua chay lan nao thi chay tay
   // chot hom nay, tu dong chot hom qua (ngay vua ket thuc tron ven).
-  const current = storedBd ?? (auto ? addDays(today, -1) : today);
+  const current = storedBd ?? addDays(today, -1);
+  if (current >= today)
+    return NextResponse.json({ ok: false, alreadyClosed: true, businessDate: current, error: `Chưa qua 12 giờ đêm của ngày ${fmtDate(current)} nên chưa chốt được — xem trước được, chốt tay sau 12 giờ đêm hoặc tự động 2 giờ sáng.` });
   if (storedBd && storedBd >= today)
     return NextResponse.json({
       ok: false,

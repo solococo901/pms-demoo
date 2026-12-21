@@ -92,3 +92,63 @@ export function useCurrentRole(): UserRole | null {
   }, []);
   return role;
 }
+
+// PROPPERM1-20261221 — quyen theo tung toa.
+// Admin toan he vao moi toa; nhan vien chi toa co dong trong
+// user_hotel_roles. Chua chay SQL 62 thi bang chua co: tra ve
+// danh sach rong (fail-closed o giao dien, RLS cu van la khoa).
+export type HotelAccess = {
+  globalRole: UserRole;
+  hotelRoles: Record<string, string>;
+  migrated: boolean; // false = chua chay SQL 62, dung quyen cu
+};
+
+let accessCache: HotelAccess | null = null;
+let accessFor: string | null = null;
+
+export async function fetchHotelAccess(): Promise<HotelAccess> {
+  const globalRole = await fetchCurrentRole();
+  const { data } = await supabase.auth.getUser();
+  if (!data.user) return { globalRole, hotelRoles: {}, migrated: true };
+  if (accessCache && accessFor === data.user.id) return accessCache;
+  const { data: rows, error } = await supabase
+    .from("user_hotel_roles")
+    .select("hotel_id, role")
+    .eq("user_id", data.user.id);
+  if (error) return { globalRole, hotelRoles: {}, migrated: false };
+  const hotelRoles: Record<string, string> = {};
+  for (const r of rows ?? []) hotelRoles[String(r.hotel_id)] = String(r.role);
+  accessCache = { globalRole, hotelRoles, migrated: true };
+  accessFor = data.user.id;
+  return accessCache;
+}
+
+/** Vai tro hieu luc o 1 toa: admin | staff | none (chua gan). */
+export function useHotelRole(hotelId: string | undefined): UserRole | "none" | null {
+  const [state, setState] = useState<UserRole | "none" | null>(null);
+  useEffect(() => {
+    let on = true;
+    if (!hotelId) {
+      setState(null);
+      return;
+    }
+    fetchHotelAccess().then((a) => {
+      if (!on) return;
+      if (a.globalRole === "admin") setState("admin");
+      else setState(!a.migrated || a.hotelRoles[hotelId] ? "staff" : "none");
+    });
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event) => {
+      if (event === "SIGNED_IN" || event === "SIGNED_OUT") {
+        accessCache = null;
+        accessFor = null;
+      }
+    });
+    return () => {
+      on = false;
+      subscription.unsubscribe();
+    };
+  }, [hotelId]);
+  return state;
+}

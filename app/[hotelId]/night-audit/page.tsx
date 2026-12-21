@@ -1,5 +1,6 @@
 "use client";
 
+// NIGHTAUDIT2-20261221 — xem checklist moi luc, chot tay sau 12h dem.
 // CASE37FIX-20261215 — bang can doi chi tinh tien phong da ghi so.
 // NIGHTAUDIT1 — app/[hotelId]/night-audit/page.tsx (Kiem dem)
 // Chot ngay lam viec kieu Cloudbeds: 1 lan/ngay, ghi tien phong
@@ -13,7 +14,8 @@ import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
 import { currentHotelId } from "@/lib/current-hotel";
-import { useCurrentRole } from "@/lib/current-role";
+import { fetchHotelAccess, useCurrentRole } from "@/lib/current-role";
+import Link from "next/link";
 import { useToast } from "@/components/Toast";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import type { FolioItem, NightAuditRun } from "@/lib/mock-data";
@@ -45,6 +47,7 @@ type ActiveRes = {
   status: string;
   roomTypeId: string;
   roomNumbers: string[];
+  balance: number;
 };
 
 export default function NightAuditPage() {
@@ -63,6 +66,12 @@ export default function NightAuditPage() {
   const [activeRes, setActiveRes] = useState<ActiveRes[]>([]);
   const [cashCount, setCashCount] = useState(0);
   const [cashTotal, setCashTotal] = useState(0);
+  const [timezone, setTimezone] = useState("Asia/Ho_Chi_Minh");
+  const [hotelRole, setHotelRole] = useState("");
+  const [dirtyRooms, setDirtyRooms] = useState<string[]>([]);
+  const [expectedRoom, setExpectedRoom] = useState(0);
+  const [payByMethod, setPayByMethod] = useState<Record<string, number>>({});
+  const [updatedAt, setUpdatedAt] = useState("");
   const [runs, setRuns] = useState<NightAuditRun[]>([]);
   const [tbDate, setTbDate] = useState("");
   const [tbItems, setTbItems] = useState<FolioItem[]>([]);
@@ -90,7 +99,7 @@ export default function NightAuditPage() {
     // chua co — doc ten khach san rieng, khong chan trang.
     const hotelRes = await supabase
       .from("hotels")
-      .select("name, business_date, currency")
+      .select("name, business_date, currency, timezone")
       .eq("id", HOTEL_ID)
       .single();
     if (hotelRes.error) {
@@ -110,15 +119,16 @@ export default function NightAuditPage() {
     } else {
       setHotelName(hotelRes.data?.name ?? "");
       if ((hotelRes.data as any)?.currency) setCurrency((hotelRes.data as any).currency as string);
+      if ((hotelRes.data as any)?.timezone) setTimezone((hotelRes.data as any).timezone as string);
       setBusinessDate((hotelRes.data?.business_date as string | null) ?? null);
     }
     setBdLoaded(true);
     const bd = (hotelRes.data?.business_date as string | null) ?? null;
-    const [typesRes, resRes, runsRes] = await Promise.all([
+    const [typesRes, resRes, runsRes, roomsRes] = await Promise.all([
       supabase.from("room_types").select("id, name").eq("hotel_id", HOTEL_ID),
       supabase
         .from("reservations")
-        .select("id, guest_name, check_in, check_out, status, room_type_id")
+        .select("id, guest_name, check_in, check_out, status, room_type_id, total_amount, paid_amount")
         .eq("hotel_id", HOTEL_ID)
         .in("status", ["confirmed", "in_house"]),
       // Bang moi (SQL NIGHTAUDIT1) — chua chay thi coi nhu chua co lan chay nao.
@@ -128,7 +138,10 @@ export default function NightAuditPage() {
         .eq("hotel_id", HOTEL_ID)
         .order("created_at", { ascending: false })
         .limit(10),
+      supabase.from("rooms").select("number, housekeeping_status").eq("hotel_id", HOTEL_ID).order("number"),
     ]);
+    setDirtyRooms((roomsRes.data ?? []).filter((r) => r.housekeeping_status === "dirty" || r.housekeeping_status === "in_progress").map((r) => String(r.number)));
+    void fetchHotelAccess().then((a) => setHotelRole(a.globalRole === "admin" ? "admin" : (a.hotelRoles[HOTEL_ID] ?? "")));
     if (runsRes.error) setSetupWarning(true);
     const tnames: Record<string, string> = {};
     for (const t of typesRes.data ?? []) tnames[t.id] = t.name;
@@ -156,6 +169,7 @@ export default function NightAuditPage() {
         status: r.status as string,
         roomTypeId: r.room_type_id as string,
         roomNumbers: roomsMap.get(r.id as string) ?? [],
+        balance: Number(r.total_amount ?? 0) - Number(r.paid_amount ?? 0),
       })),
     );
     const loadedRuns: NightAuditRun[] = (runsRes.data ?? []).map((r) => ({
@@ -171,16 +185,25 @@ export default function NightAuditPage() {
     if (loadedRuns.length > 0) setTbDate(loadedRuns[0].businessDate);
     // Tien mat trong ngay lam viec can chot (de doi chieu truoc khi chay).
     const closing = bd ?? today;
-    const { data: cash } = await supabase
-      .from("folio_items")
-      .select("amount")
-      .eq("hotel_id", HOTEL_ID)
-      .eq("date", closing)
-      .eq("kind", "payment")
-      .eq("method", "cash")
-      .eq("voided", false);
-    setCashCount((cash ?? []).length);
-    setCashTotal((cash ?? []).reduce((a, f) => a + Number(f.amount ?? 0), 0));
+    const dayItems: { amount: number; kind: string; method: string | null }[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data: page } = await supabase.from("folio_items").select("amount, kind, method")
+        .eq("hotel_id", HOTEL_ID).eq("date", closing).eq("voided", false)
+        .order("id", { ascending: true }).range(from, from + 999);
+      dayItems.push(...((page ?? []) as typeof dayItems));
+      if (!page || page.length < 1000) break;
+    }
+    const cash = dayItems.filter((f) => f.kind === "payment" && f.method === "cash");
+    setCashCount(cash.length);
+    setCashTotal(cash.reduce((a, f) => a + Number(f.amount ?? 0), 0));
+    setExpectedRoom(dayItems.filter((f) => f.kind === "room").reduce((a, f) => a + Number(f.amount ?? 0), 0));
+    const byMethod: Record<string, number> = {};
+    for (const f of dayItems) if (f.kind === "payment" || f.kind === "refund") {
+      const k = f.method ?? "other";
+      byMethod[k] = (byMethod[k] ?? 0) + (f.kind === "payment" ? Number(f.amount ?? 0) : Number(f.amount ?? 0));
+    }
+    setPayByMethod(byMethod);
+    setUpdatedAt(new Date().toLocaleTimeString("vi-VN"));
     setLoading(false);
   }
 
@@ -216,11 +239,12 @@ export default function NightAuditPage() {
 
   // Ngay se chot trong lan chay toi: ngay lam viec dang mo, chua chay
   // lan nao thi la hom nay.
-  const closingDate = businessDate ?? todayStr;
+  const todayTz = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+  const closingDate = businessDate ?? addDays(todayTz, -1);
   const lagDays =
-    businessDate && todayStr ? Math.max(0, daysBetween(businessDate, todayStr)) : 0;
+    businessDate ? Math.max(0, daysBetween(businessDate, todayTz)) : 0;
   const alreadyClosedToday =
-    businessDate !== null && todayStr !== "" && businessDate >= todayStr;
+    businessDate !== null && businessDate >= todayTz;
   const inHouseTonight = activeRes.filter(
     (r) =>
       r.status === "in_house" &&
@@ -233,8 +257,12 @@ export default function NightAuditPage() {
   const undeparted = activeRes.filter(
     (r) => r.status === "in_house" && r.checkOut === closingDate,
   );
-  const canRun =
-    role === "admin" && !running && !loading && bdLoaded && !alreadyClosedToday;
+  const canManage = role === "admin" || hotelRole === "manager";
+  const pastMidnight = closingDate < todayTz;
+  const canRun = canManage && pastMidnight && !running && !loading && bdLoaded && !alreadyClosedToday;
+  const openBalances = activeRes.filter((r) => r.balance > 0);
+  const arrivalsNext = activeRes.filter((r) => r.status === "confirmed" && r.checkIn === addDays(closingDate, 1));
+  const methodLabel: Record<string, string> = { cash: "Tiền mặt", card: "Thẻ", bank_transfer: "Chuyển khoản", transfer: "Chuyển khoản", other: "Khác" };
 
   const tbRoom = tbItems
     .filter((f) => !f.voided && f.kind === "room" && !!f.postedAt) // CASE37FIX-20261215
@@ -258,7 +286,7 @@ export default function NightAuditPage() {
   async function runAudit() {
     if (!canRun || running) return;
     const ok = await askConfirm(
-      `Chốt ngày làm việc ${fmtDate(closingDate)}: ghi tiền phòng cho ${inHouseTonight.length} đơn đang ở, rồi sang ngày ${fmtDate(addDays(closingDate, 1))}.${unarrived.length > 0 || undeparted.length > 0 ? `\nCòn ${unarrived.length} đơn chưa đến và ${undeparted.length} đơn chưa trả trong ngày ${fmtDate(closingDate)} — kiểm tra lại trước khi chốt.` : ""}`,
+      `Chốt ngày làm việc ${fmtDate(closingDate)}: ghi tiền phòng dự kiến ${fmt(expectedRoom, currency)} cho ${inHouseTonight.length} đơn đang ở, rồi sang ngày ${fmtDate(addDays(closingDate, 1))}. Chỉ chốt 1 lần, không quay lại được.${unarrived.length > 0 || undeparted.length > 0 ? `\nCÒN VƯỚNG: ${unarrived.length} đơn chưa đến, ${undeparted.length} đơn chưa trả ngày ${fmtDate(closingDate)}. Chốt vẫn chạy nhưng các đơn này cần xử lý tay ngay sau đó.` : ""}`,
       "Chạy kiểm đêm",
     );
     if (!ok) return;
@@ -325,7 +353,7 @@ export default function NightAuditPage() {
     <div className="p-6">
       <h1 className="text-xl font-bold text-ink">Kiểm đêm {hotelName ? `— ${hotelName}` : ""}</h1>
       <p className="mt-1 text-sm text-muted">
-        Chốt ngày làm việc (kiểu Cloudbeds): ghi tiền phòng đêm đó cho đơn đang ở, rồi sang ngày mới. Chạy 1 lần/ngày.
+        Xem lúc nào cũng được, xem không chốt ngày. Chốt tay sau 12 giờ đêm (admin/quản lý tòa), tự động 2 giờ sáng giờ tòa khi VPS/cron đã bật. Chạy 1 lần/ngày.
       </p>
 
       {setupWarning && (
@@ -346,36 +374,38 @@ export default function NightAuditPage() {
               {businessDate ? fmtDate(businessDate) : todayStr ? `${fmtDate(todayStr)} (chưa chạy lần nào)` : "—"}
             </div>
             <div className="mt-1 text-sm text-muted">
-              Hôm nay (dương lịch): {todayStr ? fmtDate(todayStr) : "—"}
+              Hôm nay tại tòa ({timezone}): {fmtDate(todayTz)} · Tự động: 2:00 sáng · Cập nhật xem lúc {updatedAt || "—"}
               {lagDays > 0 ? ` · Đang chậm ${lagDays} ngày — chạy lại để chốt tiếp (mỗi lần chốt 1 ngày).` : ""}
               {alreadyClosedToday ? " · Đã chốt ngày hôm nay rồi." : ""}
             </div>
           </div>
+          <div className="flex gap-2">
+          <button onClick={() => void loadAll()} className="cb-btn-ghost px-4 py-2.5 text-sm transition hover:brightness-95 active:scale-[0.96]">Làm mới</button>
           <button
             onClick={() => void runAudit()}
             disabled={!canRun}
             className="cb-btn-primary px-5 py-2.5 text-sm disabled:opacity-50"
             title={
-              role !== "admin"
-                ? "Chỉ admin mới chạy được kiểm đêm"
+              !canManage
+                ? "Chỉ admin/quản lý tòa mới chạy được kiểm đêm"
                 : alreadyClosedToday
                   ? "Đã chốt ngày hôm nay rồi — chạy lại vào ngày mai"
                   : `Chốt ngày ${fmtDate(closingDate)}`
             }
           >
-            {running ? "Đang chạy…" : `Chạy kiểm đêm — chốt ${fmtDate(closingDate)}`}
+            {running ? "Đang chạy…" : pastMidnight ? `Chạy kiểm đêm — chốt ${fmtDate(closingDate)}` : `Chốt sau 12h đêm ${fmtDate(closingDate)}`}
           </button>
+          </div>
         </div>
-        {role !== "admin" && (
-          <p className="mt-2 text-xs text-muted">Bạn đang xem với quyền lễ tân — chỉ admin mới bấm được nút chạy.</p>
-        )}
+        {!canManage && <p className="mt-2 text-xs text-muted">Bạn xem được mọi lúc — chỉ admin/quản lý tòa mới bấm chốt.</p>}
+        {canManage && !pastMidnight && <p className="mt-2 text-xs text-muted">Chưa qua 12 giờ đêm nên nút chốt đang khóa; cứ xem checklist và xử lý đơn vướng trước.</p>}
       </div>
 
       {/* ---------- kiem tra truoc khi chay ---------- */}
       <div className="cb-card mt-4 p-5">
         <div className="text-base font-bold text-ink">Kiểm tra trước khi chạy — ngày {fmtDate(closingDate)}</div>
         <p className="mt-1 text-sm text-muted">
-          Chỉ để đối chiếu, không chặn chạy. Đơn chưa đến / chưa trả thì xử lý tay trước (nhận phòng, trả phòng, đánh dấu không đến) rồi hãy chốt.
+          Đỏ = vướng cần xử lý, vàng = đối chiếu, xanh = ổn. Bấm tên khách/phòng để mở đúng chỗ xử lý. Xem không làm đổi dữ liệu.
         </p>
         <div className="mt-3 grid gap-4 md:grid-cols-3">
           <div>
@@ -385,10 +415,7 @@ export default function NightAuditPage() {
             ) : (
               <ul className="mt-1 space-y-1 text-sm">
                 {unarrived.map((r) => (
-                  <li key={r.id}>
-                    {r.guestName} · {typeNames[r.roomTypeId] ?? r.roomTypeId}
-                    {r.roomNumbers.length > 0 ? ` · phòng ${r.roomNumbers.join(", ")}` : ""}
-                  </li>
+                  <li key={r.id}><Link className="text-primary underline-offset-2 transition hover:underline hover:brightness-90" href={`/${HOTEL_ID}/reservations/${r.id}`}>{r.guestName}</Link> · {typeNames[r.roomTypeId] ?? r.roomTypeId}{r.roomNumbers.length > 0 ? ` · phòng ${r.roomNumbers.join(", ")}` : ""}</li>
                 ))}
               </ul>
             )}
@@ -400,10 +427,7 @@ export default function NightAuditPage() {
             ) : (
               <ul className="mt-1 space-y-1 text-sm">
                 {undeparted.map((r) => (
-                  <li key={r.id}>
-                    {r.guestName} · {typeNames[r.roomTypeId] ?? r.roomTypeId}
-                    {r.roomNumbers.length > 0 ? ` · phòng ${r.roomNumbers.join(", ")}` : ""}
-                  </li>
+                  <li key={r.id}><Link className="text-primary underline-offset-2 transition hover:underline hover:brightness-90" href={`/${HOTEL_ID}/reservations/${r.id}`}>{r.guestName}</Link> · {typeNames[r.roomTypeId] ?? r.roomTypeId}{r.roomNumbers.length > 0 ? ` · phòng ${r.roomNumbers.join(", ")}` : ""}</li>
                 ))}
               </ul>
             )}
@@ -419,6 +443,15 @@ export default function NightAuditPage() {
               Sẽ ghi tiền phòng cho {inHouseTonight.length} đơn đang ở trong đêm {fmtDate(closingDate)}.
             </p>
           </div>
+        </div>
+      </div>
+
+      <div className="cb-card mt-4 p-5">
+        <div className="text-base font-bold text-ink">Doanh thu dự kiến &amp; vướng còn lại</div>
+        <div className="mt-3 grid gap-4 md:grid-cols-3 text-sm">
+          <div><div className="font-bold text-ink">Tiền phòng đêm {fmtDate(closingDate)}</div><p className="mt-1">{inHouseTonight.length} đơn đang ở · dự kiến {fmt(expectedRoom, currency)}</p><p className="text-muted">Khách đến ngày mai: {arrivalsNext.length} đơn</p></div>
+          <div><div className="font-bold text-ink">Folio còn nợ ({openBalances.length})</div>{openBalances.length === 0 ? <p className="mt-1 text-muted">Không có đơn đang mở còn nợ.</p> : <ul className="mt-1 space-y-1">{openBalances.slice(0, 8).map((r) => <li key={r.id}><Link className="text-primary transition hover:underline" href={`/${HOTEL_ID}/reservations/${r.id}`}>{r.guestName}</Link> · {fmt(r.balance, currency)}</li>)}</ul>}</div>
+          <div><div className="font-bold text-ink">Thu trong ngày &amp; phòng</div>{Object.keys(payByMethod).length === 0 ? <p className="mt-1 text-muted">Chưa có thu/hoàn trong ngày.</p> : Object.entries(payByMethod).map(([k, v]) => <p key={k} className="mt-1">{methodLabel[k] ?? k}: {fmt(v, currency)}</p>)}<p className="mt-2"><Link className="text-primary transition hover:underline" href={`/${HOTEL_ID}/housekeeping`}>Phòng chưa dọn/đang dọn: {dirtyRooms.length ? dirtyRooms.join(", ") : "không có"}</Link></p><p className="mt-1"><Link className="text-primary transition hover:underline" href={`/${HOTEL_ID}/reports`}>Mở báo cáo doanh thu</Link></p></div>
         </div>
       </div>
 
@@ -497,7 +530,7 @@ export default function NightAuditPage() {
           </table>
         )}
         <p className="mt-3 text-xs text-muted">
-          Tự động lúc 2 giờ sáng: khi có tab PMS mở sau 2 giờ sáng, hệ thống tự chốt ngày đã chậm (mỗi lần 1 ngày). Trên máy chủ thật, đặt thêm lịch chạy (cron) gọi kiểm đêm để chạy cả khi không ai mở app — xem hướng dẫn trong báo cáo bàn giao.
+          Tự động thật lúc 2 giờ sáng cần VPS + cron gọi máy chủ (đóng tab vẫn chạy). Chưa có VPS thì mở Tổng quan sau 2 giờ sáng hệ thống vẫn tự chốt bù, hoặc admin/quản lý tòa bấm tay ở trang này sau 12 giờ đêm.
         </p>
       </div>
 

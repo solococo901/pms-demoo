@@ -71,14 +71,14 @@ import AuthGate from "@/components/AuthGate";
 import UserBox from "@/components/UserBox";
 import ChannexOutbox from "@/components/ChannexOutbox";
 import PageTransition from "@/components/PageTransition";
-import { ToastProvider } from "@/components/Toast";
+import { ToastProvider, useToast } from "@/components/Toast";
 import { GuestTagChips } from "@/components/GuestTagChips";
 import { IconBed, IconBell, IconCalendar, IconDroplet, IconPlus } from "@/components/icons";
 import { supabase } from "@/lib/supabase";
 import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId, DEFAULT_HOTEL_ID, HOTEL_STORAGE_KEY, rememberHotel } from "@/lib/current-hotel";
-import { useCurrentRole } from "@/lib/current-role";
+import { useCurrentRole, useHotelRole } from "@/lib/current-role"; // PROPPERM1-20261221
 
 // Left menu items. To add/remove a menu item, edit only this list.
 // adminOnly = chi quan tri vien thay (nhan vien bi an + chan duong dan).
@@ -261,6 +261,16 @@ function Shell({ children }: { children: ReactNode }) {
     rememberHotel(pageHotel);
   }
   const menuHotel = urlHotel ?? detailHotel ?? storedHotel;
+  // PROPPERM1-20261221: vai tro theo toa dang mo; "none" = chua duoc gan toa nay.
+  const hotelRole = useHotelRole(pageHotel);
+  const { showToast } = useToast();
+  useEffect(() => {
+    if (pageHotel && hotelRole === "none") {
+      showToast("Bạn chưa được phân quyền vào khách sạn này. Nhờ quản trị viên gán quyền ở trang Người dùng.", "error");
+      router.replace("/hotels");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageHotel, hotelRole]);
 
   // So phong chua don xong (Chua don + Dang don) de hien huy hieu tren
   // nut Buong phong o thanh tren (HKBOARD1) + so viec trong chuong.
@@ -484,12 +494,12 @@ function Shell({ children }: { children: ReactNode }) {
     ...i,
     href: i.href === "/" ? "/" : `/${menuHotel}${i.href}`,
   }));
-  const visibleMenu = menuItems.filter((i) => !("adminOnly" in i && i.adminOnly) || role === "admin");
+  const visibleMenu = menuItems.filter((i) => !("adminOnly" in i && i.adminOnly) || (pageHotel ? hotelRole === "admin" : role === "admin")); // PROPPERM1-20261221
   // Chan staff o ca 2 dang duong dan: khu lam viec /<ten-khach-san>/<muc>
   // (xet muc thu 2 cua duong dan) va dang cu /hotels/[id] (xet tien to).
   const wsSub = urlHotel ? (pathname ?? "").split("/")[2] : undefined;
   const blockedForStaff =
-    role === "staff" &&
+    (pageHotel ? hotelRole === "staff" : role === "staff") &&
     (wsSub
       ? ["rates", "channels", "reports", "settings", "property", "hotel-config", "room-types", "rate-plans", "inventory", "finance"].includes(wsSub)
       : ADMIN_ROUTES.some((r) => (pathname ?? "").startsWith(r)));

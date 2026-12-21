@@ -1,4 +1,5 @@
 "use client";
+// PROPPERM2-20261221 — nhan nhat ky doi phan quyen tung toa.
 // EMAIL1-20261216 — nhan nhat ky email.
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
 // AUDIT8 — app/[hotelId]/audit/page.tsx (Nhat ky thao tac)
@@ -48,6 +49,7 @@ const ACTION_LABELS: Record<string, string> = {
   guest_walked_out_unpaid: "Khách bỏ đi còn nợ", // CASE40FIX2-20261215
   ar_compensation_decision: "Quyết định bồi thường nợ khách",
   night_audit_run: "Kiểm đêm",
+  hotel_roles_updated: "Đổi phân quyền tòa", // PROPPERM2-20261221
 };
 
 const p2 = (n: number) => String(n).padStart(2, "0");

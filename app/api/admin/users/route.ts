@@ -1,4 +1,6 @@
 // ============================================================
+// PROPPERM2-20261221 — nhat ky phan quyen ghi theo tung toa bi doi + ten nguoi lam.
+// PROPPERM1-20261221 — gan nguoi dung vao tung toa (user_hotel_roles) + audit.
 // API ROUTE — app/api/admin/users/route.ts (USERS3)
 // Quan ly nguoi dung (chi Admin): liet ke, tao tai khoan, doi
 // vai tro, khoa/mo khoa, dat lai mat khau, luu khoa service.
@@ -59,11 +61,15 @@ async function getCaller(userClient: SupabaseClient, token: string) {
   if (!data.user) return null;
   const { data: profile } = await userClient
     .from("user_profiles")
-    .select("account_id, role")
+    .select("account_id, role, display_name")
     .eq("user_id", data.user.id)
     .single();
   if (!profile || profile.role !== "admin") return null;
-  return { userId: data.user.id, accountId: profile.account_id as string };
+  return {
+    userId: data.user.id,
+    accountId: profile.account_id as string,
+    actorName: (profile.display_name as string | null) ?? data.user.email ?? null,
+  };
 }
 
 // Ket qua cua getService — khai ro kieu tra ve de TypeScript khong
@@ -182,7 +188,19 @@ export async function GET(req: Request) {
     .filter((u) => !profileIds.has(u.id))
     .map((u) => ({ userId: u.id, email: u.email ?? "—", createdAt: u.created_at }));
 
-  return NextResponse.json({ users, unassigned, setupNeeded: false, keySource });
+  // PROPPERM1-20261221: toa cua tai khoan + quyen da gan tung nguoi.
+  const { data: hotelRows } = await svc
+    .from("hotels").select("id, name").eq("account_id", caller.accountId).order("name");
+  const { data: grantRows, error: grantErr } = await svc
+    .from("user_hotel_roles").select("user_id, hotel_id, role").eq("account_id", caller.accountId);
+  const hotelRoles: Record<string, Record<string, string>> = {};
+  for (const g of grantRows ?? []) {
+    (hotelRoles[String(g.user_id)] ??= {})[String(g.hotel_id)] = String(g.role);
+  }
+  return NextResponse.json({
+    users, unassigned, setupNeeded: false, keySource,
+    hotels: hotelRows ?? [], hotelRoles, proppermReady: !grantErr,
+  });
 }
 
 // POST — luu khoa service_role (action saveKey) HOAC tao tai khoan
@@ -293,7 +311,7 @@ export async function PATCH(req: Request) {
   // tai khoan chua co ho so o bat ky dau).
   const { data: target } = await svc
     .from("user_profiles")
-    .select("account_id, role")
+    .select("account_id, role, display_name")
     .eq("user_id", userId)
     .maybeSingle();
 
@@ -316,6 +334,69 @@ export async function PATCH(req: Request) {
 
   if (!target || target.account_id !== caller.accountId)
     return NextResponse.json({ error: "Tài khoản này không thuộc tài khoản của bạn." }, { status: 403 });
+
+  // PROPPERM1-20261221: luu toan bo gan toa cua 1 nguoi (thay the).
+  if (action === "hotelRoles") {
+    if (target.role === "admin")
+      return NextResponse.json({ error: "Admin toàn hệ vào được mọi khách sạn — không cần gán từng tòa." }, { status: 400 });
+    const grants = (body.grants ?? {}) as Record<string, string>;
+    const { data: hotelRows } = await svc
+      .from("hotels").select("id, name").eq("account_id", caller.accountId);
+    const valid = new Map((hotelRows ?? []).map((h) => [String(h.id), String(h.name)]));
+    const rows: { user_id: string; account_id: string; hotel_id: string; role: string; updated_at: string }[] = [];
+    for (const [hotelId, grantRole] of Object.entries(grants)) {
+      if (!valid.has(hotelId))
+        return NextResponse.json({ error: "Khách sạn không thuộc tài khoản của bạn." }, { status: 403 });
+      if (!["manager", "staff", "housekeeping"].includes(grantRole))
+        return NextResponse.json({ error: "Vai trò theo tòa không hợp lệ." }, { status: 400 });
+      rows.push({ user_id: userId, account_id: caller.accountId, hotel_id: hotelId, role: grantRole, updated_at: new Date().toISOString() });
+    }
+    const { data: before } = await svc
+      .from("user_hotel_roles").select("hotel_id, role").eq("user_id", userId);
+    const { error: delErr } = await svc.from("user_hotel_roles").delete().eq("user_id", userId);
+    if (delErr)
+      return NextResponse.json({ error: "Chưa lưu được phân quyền (đã chạy SQL 62 chưa?): " + delErr.message }, { status: 500 });
+    if (rows.length > 0) {
+      const { error: insErr } = await svc.from("user_hotel_roles").insert(rows);
+      if (insErr)
+        return NextResponse.json({ error: "Không lưu được phân quyền: " + insErr.message }, { status: 500 });
+    }
+    // PROPPERM2-20261221: nhat ky ghi THEO TUNG TOA bi doi (them / thu hoi /
+    // doi vai tro) vao dung nhat ky cua toa do — ban truoc chi ghi 1 dong
+    // vao toa dau tien nen mo Nhat ky toa khac khong thay, lai thieu ten
+    // nguoi lam va loi ghi bi nuot im lang. Khong doi gi thi khong ghi.
+    // Loi ghi nhat ky khong chan luu quyen nhung bao lai cho trang hien.
+    const beforeMap = new Map((before ?? []).map((b) => [String(b.hotel_id), String(b.role)]));
+    const afterMap = new Map(rows.map((r) => [r.hotel_id, r.role]));
+    const changedHotels = Array.from(new Set([...beforeMap.keys(), ...afterMap.keys()]))
+      .filter((hotelId) => beforeMap.get(hotelId) !== afterMap.get(hotelId));
+    let auditWarning: string | undefined;
+    if (changedHotels.length > 0) {
+      const targetName = (target.display_name as string | null) || userId;
+      const roleLabel = (r: string | undefined) =>
+        r ? (ROLE_LABEL[r as Role] ?? r) : "không được gán";
+      const entries = changedHotels.map((hotelId) => ({
+        hotel_id: hotelId,
+        account_id: caller.accountId,
+        user_id: caller.userId,
+        actor_name: caller.actorName,
+        action: "hotel_roles_updated",
+        entity_type: "hotel",
+        entity_id: hotelId,
+        summary: `Đổi phân quyền tòa ${valid.get(hotelId) ?? hotelId} cho ${targetName}: ${roleLabel(beforeMap.get(hotelId))} → ${roleLabel(afterMap.get(hotelId))}`,
+        details: {
+          target_user_id: userId,
+          target_name: targetName,
+          before_role: beforeMap.get(hotelId) ?? null,
+          after_role: afterMap.get(hotelId) ?? null,
+        },
+      }));
+      const { error: auditErr } = await svc.from("audit_logs").insert(entries);
+      if (auditErr)
+        auditWarning = "Đã lưu phân quyền nhưng chưa ghi được nhật ký thao tác: " + auditErr.message;
+    }
+    return NextResponse.json({ ok: true, changed: changedHotels.length, auditWarning });
+  }
 
   if (action === "role") {
     const role = String(body.role ?? "");

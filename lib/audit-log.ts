@@ -1,3 +1,4 @@
+// PROPPERM2-20261221 — them action hotel_roles_updated (doi phan quyen tung toa).
 // CURR3-20261218 — them action currency_changed (doi tien te khach san).
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -46,6 +47,7 @@ export type AuditAction =
   | "booking_combined" // gop 2 doan tach ky lai thanh 1 (SPLIT1)
   | "room_moved" // khach chuyen phong giua ky tach (SPLIT1)
   | "email_sent" // EMAIL1-20261216
+  | "hotel_roles_updated" // PROPPERM2-20261221: doi phan quyen nguoi dung theo tung toa
   | "currency_changed"; // CURR3-20261218: doi tien te chinh cua khach san
 
 export type AuditEntityType = "reservation" | "rate_price" | "room_block" | "room" | "inventory_block" | "ar_entry" | "room_hold" | "hotel";

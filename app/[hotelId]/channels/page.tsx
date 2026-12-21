@@ -1,4 +1,5 @@
 "use client";
+// HEALTHPAGE1-20261221 — the Suc khoe he thong len dau trang Kenh ban.
 // MVP1A-20261218 — them the Tu dong hoa may chu (ChannexHealth).
 
 // RATES11 + CHANSYNC19 — app/[hotelId]/channels/page.tsx (Kenh ban)
@@ -165,6 +166,8 @@ export default function ChannelsPage() {
         Các OTA nối qua Channex — một kết nối tới Channex là đủ cho mọi OTA. Website và Lễ tân bán trực tiếp trong PMS.
       </p>
 
+      <ChannexHealth />
+
       {/* Channex account box */}
       <div className="cb-card mt-5 p-5">
         <div className="flex items-center justify-between">
@@ -216,7 +219,6 @@ export default function ChannelsPage() {
       <ChannexSetup />
       <ChannexSync />
       <ChannexBookings />
-      <ChannexHealth />
 
       {/* one card per channel — real state from the DB */}
       {loading ? (

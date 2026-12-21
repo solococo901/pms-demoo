@@ -1,23 +1,32 @@
 "use client";
-// HEALTHFIX3-20261218 — components/ChannexHealth.tsx
-// The trang thai tu dong hoa may chu tren trang Kênh bán: hang doi gui,
-// hop thu don kenh, lan nhan/gui cuoi + cau hinh may chu (/api/health).
-// Hang doi trong KHONG duoc bao xanh neu may chu thieu khoa.
+// HEALTHPAGE2-20261221 — components/ChannexHealth.tsx
+// Suc khoe he thong theo toa dang chon tren trang Kenh ban: hang doi/lỗi
+// kenh, tu dong hoa may chu, kiem dem, email, sao luu. Trang thai doc tu
+// du lieu that; chua co bang chung thi vang "chua chung minh", khong bia xanh.
 
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
-import { useParams } from "next/navigation";
+import { useToast } from "@/components/Toast";
 
 type ServerConfig = {
   channexApiKey: boolean;
+  channexEnv?: string;
   serviceRoleKey: boolean;
   webhookSecret: boolean;
   webhookHmacSecret: boolean;
   cronSecret: boolean;
+  smtpConfigured?: boolean;
+  publicAppUrl?: boolean;
 };
 
 type Health = {
+  hotelName: string;
+  businessDate: string | null;
+  timezone: string;
+  connected: boolean;
   outPending: number;
   outSending: number;
   outFailed: number;
@@ -28,6 +37,24 @@ type Health = {
   lastSyncAt: string | null;
   alertLines: string[];
   needsSql: boolean;
+  lastAuditRunAt: string | null;
+  lastAuditRunAuto: boolean | null;
+  nightAuditUnknown: boolean;
+  emailFailed7d: number;
+  emailWaiting: number;
+  lastEmailSentAt: string | null;
+  lastEmailError: string | null;
+  lastEmailFailedAt: string | null;
+  emailUnknown: boolean;
+  lastActivityAt: string | null;
+};
+
+type Tone = "green" | "yellow" | "red";
+
+const TONE_STYLE: Record<Tone, { bg: string; fg: string; border: string; dot: string }> = {
+  green: { bg: "#e6f7f0", fg: "#067647", border: "#a6e8c8", dot: "#12b76a" },
+  yellow: { bg: "#fef3c7", fg: "#92400e", border: "#f59e0b", dot: "#f59e0b" },
+  red: { bg: "#fdecec", fg: "#b42318", border: "#f5b5b5", dot: "#e5484d" },
 };
 
 function relTime(iso: string | null): string {
@@ -40,12 +67,28 @@ function relTime(iso: string | null): string {
   return `${Math.floor(hours / 24)} ngày trước`;
 }
 
+function todayInTz(tz: string): string {
+  try {
+    return new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date());
+  } catch {
+    return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh" }).format(new Date());
+  }
+}
+
+function fmtDate(iso: string | null): string {
+  if (!iso) return "chưa có";
+  const [y, m, d] = iso.split("-");
+  return d && m && y ? `${d}/${m}/${y}` : iso;
+}
+
 export default function ChannexHealth() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const { showToast } = useToast();
   const [health, setHealth] = useState<Health | null>(null);
   const [config, setConfig] = useState<ServerConfig | "unknown">("unknown");
   const [busy, setBusy] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
 
   const load = useCallback(async () => {
     // Chi doc co/khong co khoa (boolean), khong bao gio co gia tri khoa.
@@ -62,23 +105,41 @@ export default function ChannexHealth() {
       );
       return { count: count ?? 0, error };
     };
-    const [outPending, outSending, outFailed, inboxPending, inboxAlert, inboxFailed, lastInbox, alerts, conn] =
-      await Promise.all([
-        countOf("channex_outbox", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "pending")),
-        countOf("channex_outbox", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "sending")),
-        countOf("channex_outbox", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "failed")),
-        countOf("channex_inbox", (q) => q.eq("hotel_id", HOTEL_ID).in("status", ["pending", "processing"])),
-        countOf("channex_inbox", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "alert")),
-        countOf("channex_inbox", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "failed")),
-        supabase.from("channex_inbox").select("received_at").eq("hotel_id", HOTEL_ID)
-          .order("received_at", { ascending: false }).limit(1).maybeSingle(),
-        supabase.from("channex_inbox").select("last_error, received_at").eq("hotel_id", HOTEL_ID)
-          .eq("status", "alert").order("received_at", { ascending: false }).limit(5),
-        supabase.from("channel_connections").select("settings").eq("hotel_id", HOTEL_ID)
-          .eq("provider", "channex").maybeSingle(),
-      ]);
+    const since7d = new Date(Date.now() - 7 * 86400000).toISOString();
+    const [
+      hotel, outPending, outSending, outFailed, inboxPending, inboxAlert, inboxFailed,
+      lastInbox, alerts, conn, lastRun, emailFailed, emailWaiting, lastSent, lastFailed, lastActivity,
+    ] = await Promise.all([
+      supabase.from("hotels").select("name, business_date, timezone").eq("id", HOTEL_ID).maybeSingle(),
+      countOf("channex_outbox", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "pending")),
+      countOf("channex_outbox", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "sending")),
+      countOf("channex_outbox", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "failed")),
+      countOf("channex_inbox", (q) => q.eq("hotel_id", HOTEL_ID).in("status", ["pending", "processing"])),
+      countOf("channex_inbox", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "alert")),
+      countOf("channex_inbox", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "failed")),
+      supabase.from("channex_inbox").select("received_at").eq("hotel_id", HOTEL_ID)
+        .order("received_at", { ascending: false }).limit(1).maybeSingle(),
+      supabase.from("channex_inbox").select("last_error, received_at").eq("hotel_id", HOTEL_ID)
+        .eq("status", "alert").order("received_at", { ascending: false }).limit(5),
+      supabase.from("channel_connections").select("settings, external_property_id").eq("hotel_id", HOTEL_ID)
+        .eq("provider", "channex").maybeSingle(),
+      supabase.from("night_audit_runs").select("created_at, auto").eq("hotel_id", HOTEL_ID)
+        .order("created_at", { ascending: false }).limit(1).maybeSingle(),
+      countOf("email_messages", (q) => q.eq("hotel_id", HOTEL_ID).eq("status", "failed").gte("updated_at", since7d)),
+      countOf("email_messages", (q) => q.eq("hotel_id", HOTEL_ID).in("status", ["queued", "sending"])),
+      supabase.from("email_messages").select("sent_at").eq("hotel_id", HOTEL_ID).eq("status", "sent")
+        .order("sent_at", { ascending: false }).limit(1).maybeSingle(),
+      supabase.from("email_messages").select("error, updated_at").eq("hotel_id", HOTEL_ID).eq("status", "failed")
+        .order("updated_at", { ascending: false }).limit(1).maybeSingle(),
+      supabase.from("audit_logs").select("created_at").eq("hotel_id", HOTEL_ID)
+        .order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    ]);
     const settings = (conn.data?.settings ?? {}) as Record<string, unknown>;
     setHealth({
+      hotelName: (hotel.data?.name as string | undefined) ?? HOTEL_ID,
+      businessDate: (hotel.data?.business_date as string | null | undefined) ?? null,
+      timezone: (hotel.data?.timezone as string | undefined) || "Asia/Ho_Chi_Minh",
+      connected: !!conn.data?.external_property_id,
       outPending: outPending.count,
       outSending: outSending.count,
       outFailed: outFailed.count,
@@ -89,7 +150,18 @@ export default function ChannexHealth() {
       lastSyncAt: (settings.last_sync_at as string | undefined) ?? null,
       alertLines: (alerts.data ?? []).map((a: any) => String(a.last_error ?? "Đơn kênh cần xử lý tay")),
       needsSql: !!inboxPending.error,
+      lastAuditRunAt: (lastRun.data?.created_at as string | undefined) ?? null,
+      lastAuditRunAuto: (lastRun.data?.auto as boolean | undefined) ?? null,
+      nightAuditUnknown: !!lastRun.error || !!hotel.error,
+      emailFailed7d: emailFailed.count,
+      emailWaiting: emailWaiting.count,
+      lastEmailSentAt: (lastSent.data?.sent_at as string | undefined) ?? null,
+      lastEmailError: (lastFailed.data?.error as string | undefined) ?? null,
+      lastEmailFailedAt: (lastFailed.data?.updated_at as string | undefined) ?? null,
+      emailUnknown: !!(emailFailed.error || emailWaiting.error || lastSent.error || lastFailed.error),
+      lastActivityAt: (lastActivity.data?.created_at as string | undefined) ?? null,
     });
+    setUpdatedAt(new Date());
   }, [HOTEL_ID]);
 
   useEffect(() => {
@@ -98,82 +170,193 @@ export default function ChannexHealth() {
     return () => clearInterval(t);
   }, [load]);
 
-  const problems = health
-    ? health.outFailed + health.inboxAlert + health.inboxFailed
-    : 0;
-  const waiting = health ? health.outPending + health.outSending + health.inboxPending : 0;
-  // Thieu khoa nhan don = hong that (do). Thieu webhook/cron = keo tay duoc,
-  // tu dong chua bat (vang, cho VPS). Khong doc duoc cau hinh = khong bao xanh.
   const cfg = config && config !== "unknown" ? config : null;
-  const configCritical = !!cfg && (!cfg.channexApiKey || !cfg.serviceRoleKey);
-  const configAutoMissing =
-    !!cfg && (!cfg.cronSecret || (!cfg.webhookSecret && !cfg.webhookHmacSecret));
   const configUnknown = config === "unknown";
-  const configLine = configCritical
-    ? `⛔ Máy chủ chưa nhận được đơn kênh: thiếu ${[
-        cfg && !cfg.channexApiKey ? "khóa Channex" : "",
-        cfg && !cfg.serviceRoleKey ? "khóa máy chủ (SUPABASE_SERVICE_ROLE_KEY)" : "",
-      ].filter(Boolean).join(" + ")} trong .env.local — thêm khóa rồi khởi động lại máy chủ.`
-    : configAutoMissing
-      ? "🟡 Kéo đơn tay được, tự động chưa bật: máy chủ còn thiếu khóa webhook/cron (phần này chờ VPS + HTTPS). Đóng tab PMS thì đơn chưa tự về."
-      : configUnknown
-        ? "🟡 Chưa đọc được cấu hình máy chủ (/api/health) nên chưa khẳng định tự động hoá đã sẵn sàng."
-        : null;
+  const configCritical = !!cfg && (!cfg.channexApiKey || !cfg.serviceRoleKey);
+  const autoMissing = !!cfg && (!cfg.cronSecret || (!cfg.webhookSecret && !cfg.webhookHmacSecret));
+  const smtpMissing = !!cfg && cfg.smtpConfigured === false;
+  const smtpUnknown = !!cfg && cfg.smtpConfigured === undefined;
+  const emailNeverSent = !!health && !health.lastEmailSentAt && !health.emailUnknown;
+  const emailWaitingNow = !!health && health.emailWaiting > 0;
+  const emailErrorIsLatest = !!health?.lastEmailError && (!health.lastEmailSentAt || (!!health.lastEmailFailedAt && health.lastEmailFailedAt > health.lastEmailSentAt));
+  const today = health ? todayInTz(health.timezone) : "";
+  const nightOverdue = !!health?.businessDate && health.businessDate < today;
+  const nightFuture = !!health?.businessDate && health.businessDate > today;
+  const channexProblems = health ? health.outFailed + health.inboxAlert + health.inboxFailed : 0;
+  const channexWaiting = health ? health.outPending + health.outSending + health.inboxPending : 0;
+
+  // Viec can lam, theo thu tu nghiem trong. Sao luu luon vang den khi co
+  // bang chung sao luu + khoi phuc that (hien chua co nguon doc duoc).
+  const todos: { tone: Tone; text: string }[] = [];
+  if (health && !health.connected)
+    todos.push({ tone: "yellow", text: "Tòa này chưa gắn mã property Channex — kênh OTA chưa bán được, tạo cấu trúc ở thẻ phía trên." });
+  if (configCritical)
+    todos.push({ tone: "red", text: `Máy chủ chưa nhận được đơn kênh: thiếu ${[cfg && !cfg.channexApiKey ? "khóa Channex" : "", cfg && !cfg.serviceRoleKey ? "khóa máy chủ (SUPABASE_SERVICE_ROLE_KEY)" : ""].filter(Boolean).join(" + ")} trong .env.local — thêm khóa rồi khởi động lại máy chủ.` });
+  if (channexProblems > 0)
+    todos.push({ tone: "red", text: `Có ${channexProblems} việc kênh cần xử lý tay (gửi lỗi hẳn / đơn kênh cảnh báo) — xem dòng cảnh báo bên dưới, lỗi kênh ảnh hưởng trực tiếp giá, tồn và đơn.` });
+  if (nightOverdue)
+    todos.push({ tone: "red", text: `Kiểm đêm quá hạn: ngày làm việc đang ${fmtDate(health?.businessDate ?? null)}, hôm nay ${fmtDate(today)} — vào Kiểm đêm chạy chốt ngày.` });
+  if (autoMissing)
+    todos.push({ tone: "yellow", text: "Kéo đơn tay được, tự động chưa bật: máy chủ còn thiếu khóa webhook/cron (chờ VPS + HTTPS). Đóng tab PMS thì đơn chưa tự về, kiểm đêm chưa tự chạy 2 giờ sáng." });
+  if (configUnknown)
+    todos.push({ tone: "yellow", text: "Chưa đọc được cấu hình máy chủ (/api/health) nên chưa khẳng định tự động hoá đã sẵn sàng." });
+  if (health?.needsSql)
+    todos.push({ tone: "yellow", text: "Chưa chạy SQL 56 nên chưa có hộp thư đơn kênh." });
+  if (health && !health.businessDate && !health.nightAuditUnknown)
+    todos.push({ tone: "yellow", text: "Chưa có ngày làm việc — kiểm đêm chưa thiết lập cho tòa này." });
+  if (nightFuture)
+    todos.push({ tone: "yellow", text: `Ngày làm việc ${fmtDate(health?.businessDate ?? null)} đang ở tương lai so với hôm nay ${fmtDate(today)} — kiểm tra lại kiểm đêm.` });
+  if (smtpMissing)
+    todos.push({ tone: "yellow", text: "Máy chủ chưa cấu hình gửi email (SMTP_PASS) — thư xác nhận/hóa đơn chưa gửi được từ máy này." });
+  if (smtpUnknown)
+    todos.push({ tone: "yellow", text: "Chưa đọc được trạng thái cấu hình email của máy chủ." });
+  if (health && health.emailFailed7d > 0)
+    todos.push({ tone: "yellow", text: `${health.emailFailed7d} email gửi lỗi trong 7 ngày qua — mở đơn liên quan, tab Email, bấm gửi lại.` });
+  if (health?.emailUnknown)
+    todos.push({ tone: "yellow", text: "Chưa đọc được nhật ký email của tòa này." });
+  if (emailNeverSent && !smtpMissing && !smtpUnknown)
+    todos.push({ tone: "yellow", text: "Email chưa chứng minh gửi được: tòa này chưa có lần gửi thành công nào — gửi thử một thư xác nhận/hóa đơn rồi kiểm tra hộp thư nhận." });
+  if (emailWaitingNow)
+    todos.push({ tone: "yellow", text: `Có ${health?.emailWaiting} email đang chờ gửi — nếu đứng lâu, kiểm tra cấu hình email máy chủ.` });
+  if (channexWaiting > 0)
+    todos.push({ tone: "yellow", text: `Đang chờ xử lý ${channexWaiting} việc kênh — hệ thống tự làm, nếu đứng lâu hơn vài phút thì kiểm tra kết nối Channex.` });
+  todos.push({ tone: "yellow", text: "Sao lưu: chưa chứng minh — PMS chưa có bằng chứng sao lưu/khôi phục tự động (chờ VPS + Supabase Pro và diễn tập khôi phục), nên chưa báo xanh phần này." });
+
+  const overall: Tone = todos.some((t) => t.tone === "red") ? "red" : todos.length > 0 ? "yellow" : "green";
+  const overallText = !health
+    ? "Đang tải trạng thái..."
+    : overall === "red"
+      ? "Có việc đỏ cần xử lý ngay — xem danh sách việc cần làm bên dưới."
+      : overall === "yellow"
+        ? "Chưa xanh hẳn: còn việc vàng bên dưới (gồm phần chưa chứng minh)."
+        : "Mọi phần đã xanh.";
+
+  const section = (tone: Tone, title: string, lines: string[], href?: string, hrefLabel?: string) => (
+    <div style={{ border: `1px solid ${TONE_STYLE[tone].border}`, borderRadius: 10, padding: "10px 12px", fontSize: 13, lineHeight: 1.65 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
+        <span style={{ width: 10, height: 10, borderRadius: 999, background: TONE_STYLE[tone].dot, display: "inline-block", flexShrink: 0 }} />
+        {title}
+      </div>
+      {lines.map((l, i) => <div key={i} style={{ color: "var(--nui-text-muted)" }}>{l}</div>)}
+      {href && hrefLabel && (
+        <Link href={href} style={{ color: "var(--cb-blue, #2563eb)", fontWeight: 600 }}>{hrefLabel}</Link>
+      )}
+    </div>
+  );
 
   return (
-    <div className="cb-card" style={{ padding: 16, marginTop: 16 }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <div style={{ fontWeight: 700, fontSize: 15 }}>Tự động hoá máy chủ</div>
-        <button
-          className="cb-btn-ghost"
-          disabled={busy}
-          style={{ padding: "6px 12px", fontSize: 13 }}
-          onClick={async () => { setBusy(true); await load(); setBusy(false); }}
-        >
-          {busy ? "Đang tải..." : "Làm mới"}
-        </button>
+    <div className="cb-card" style={{ padding: 16, marginTop: 16 }} id="suc-khoe-he-thong">
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ fontWeight: 700, fontSize: 15 }}>
+          Sức khỏe hệ thống{health ? ` — ${health.hotelName}` : ""}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {updatedAt && (
+            <span style={{ fontSize: 12, color: "var(--nui-text-muted)" }}>
+              Cập nhật {updatedAt.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+            </span>
+          )}
+          <button
+            className="cb-btn-ghost"
+            disabled={busy}
+            style={{ padding: "6px 12px", fontSize: 13 }}
+            onClick={async () => {
+              setBusy(true);
+              try { await load(); showToast("Đã làm mới trạng thái hệ thống."); }
+              catch { showToast("Làm mới trạng thái không thành công.", "error"); }
+              setBusy(false);
+            }}
+          >
+            {busy ? "Đang tải..." : "Làm mới"}
+          </button>
+        </div>
       </div>
       <p style={{ color: "var(--nui-text-muted)", fontSize: 13, margin: "6px 0 12px" }}>
-        Đơn kênh tự về qua webhook + kéo bù 15 phút/lần, giá/tồn tự gửi từ máy chủ —
-        đóng tab PMS vẫn chạy (khi máy chủ đã cấu hình cron + webhook).
+        Một chỗ xem hàng đợi kênh, lỗi kênh, tự động hoá máy chủ, kiểm đêm, email và sao lưu của tòa đang chọn.
+        Phần nào chưa có bằng chứng thật sẽ hiện vàng “chưa chứng minh”, không báo xanh.
       </p>
       {!health ? (
         <div style={{ fontSize: 13, color: "var(--nui-text-muted)" }}>Đang tải trạng thái...</div>
-      ) : health.needsSql ? (
-        <div style={{ fontSize: 13, color: "var(--nui-warning)" }}>
-          Chưa chạy SQL 56 nên chưa có hộp thư đơn kênh — chạy SQL 56 trước, rồi dán các file MVP1A.
-        </div>
       ) : (
         <>
-          <div
-            style={{
-              borderRadius: 8, padding: "8px 10px", fontSize: 13,
-              background: configCritical || problems > 0 ? "#fdecec" : waiting > 0 || configLine ? "#fef3c7" : "#e6f7f0",
-              color: configCritical || problems > 0 ? "#b42318" : waiting > 0 || configLine ? "#92400e" : "#067647", border: `1px solid ${configCritical || problems > 0 ? "#f5b5b5" : waiting > 0 || configLine ? "#f59e0b" : "#a6e8c8"}`, fontWeight: 600,
-            }}
-          >
-            {configCritical
-              ? configLine
-              : problems > 0
-                ? `⚠️ Có ${problems} việc cần xử lý tay (xem bên dưới).`
-                : waiting > 0
-                  ? `⏳ Đang chờ xử lý ${waiting} việc — máy chủ tự làm, không cần bấm gì.`
-                  : configLine
-                    ? configLine
-                    : "✓ Mọi việc đã xong: không có đơn chờ, không có mục gửi chờ."}
+          <div style={{ borderRadius: 8, padding: "8px 10px", fontSize: 13, background: TONE_STYLE[overall].bg, color: TONE_STYLE[overall].fg, border: `1px solid ${TONE_STYLE[overall].border}`, fontWeight: 600 }}>
+            {overallText}
           </div>
-          {configLine && !configCritical && (
-            <div style={{ fontSize: 13, color: "#92400e", marginTop: 8, fontWeight: 600 }}>{configLine}</div>
-          )}
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 8, marginTop: 12, fontSize: 13 }}>
-            <div>Hàng đợi gửi giá/tồn: <b>{health.outPending} chờ</b>{health.outSending ? `, ${health.outSending} đang gửi` : ""}{health.outFailed ? `, ${health.outFailed} lỗi hẳn` : ""}</div>
-            <div>Hộp thư đơn kênh: <b>{health.inboxPending} chờ</b>{health.inboxAlert ? `, ${health.inboxAlert} cần xử lý tay` : ""}{health.inboxFailed ? `, ${health.inboxFailed} đang thử lại` : ""}</div>
-            <div>Nhận đơn kênh gần nhất: <b>{relTime(health.lastReceivedAt)}</b></div>
-            <div>Gửi giá/tồn gần nhất: <b>{relTime(health.lastSyncAt)}</b></div>
+          <div style={{ marginTop: 10, fontSize: 13, lineHeight: 1.7 }}>
+            <div style={{ fontWeight: 700 }}>Việc cần làm</div>
+            {todos.map((t, i) => (
+              <div key={i} style={{ display: "flex", gap: 8 }}>
+                <span style={{ width: 10, height: 10, borderRadius: 999, background: TONE_STYLE[t.tone].dot, display: "inline-block", flexShrink: 0, marginTop: 6 }} />
+                <span>{t.text}</span>
+              </div>
+            ))}
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 10, marginTop: 12 }}>
+            {section(
+              channexProblems > 0 ? "red" : channexWaiting > 0 || !health.connected || health.needsSql ? "yellow" : "green",
+              "Kênh bán / Channex",
+              [
+                health.connected ? "Đã gắn mã property Channex." : "Chưa gắn mã property Channex.",
+                `Hàng đợi gửi giá/tồn: ${health.outPending} chờ${health.outSending ? `, ${health.outSending} đang gửi` : ""}${health.outFailed ? `, ${health.outFailed} lỗi hẳn` : ""}.`,
+                `Hộp thư đơn kênh: ${health.inboxPending} chờ${health.inboxAlert ? `, ${health.inboxAlert} cần xử lý tay` : ""}${health.inboxFailed ? `, ${health.inboxFailed} đang thử lại` : ""}.`,
+                `Nhận đơn kênh gần nhất: ${relTime(health.lastReceivedAt)}. Gửi giá/tồn gần nhất: ${relTime(health.lastSyncAt)}.`,
+              ]
+            )}
+            {section(
+              configCritical ? "red" : autoMissing || configUnknown ? "yellow" : "green",
+              "Tự động hoá máy chủ",
+              [
+                configUnknown
+                  ? "Chưa đọc được cấu hình máy chủ."
+                  : `Khóa Channex: ${cfg?.channexApiKey ? "đã có" : "thiếu"} (${cfg?.channexEnv ?? "staging"}). Khóa máy chủ: ${cfg?.serviceRoleKey ? "đã có" : "thiếu"}.`,
+                configUnknown ? "" : `Webhook: ${cfg?.webhookSecret || cfg?.webhookHmacSecret ? "đã cấu hình" : "chưa cấu hình"}. Lịch tự động (cron): ${cfg?.cronSecret ? "đã cấu hình" : "chưa cấu hình"}.`,
+                autoMissing ? "Đóng tab PMS thì đơn chưa tự về (chờ VPS + HTTPS)." : configUnknown ? "" : "Đóng tab PMS vẫn tự nhận đơn và gửi giá/tồn.",
+              ].filter(Boolean)
+            )}
+            {section(
+              nightOverdue ? "red" : !health.businessDate || nightFuture || health.nightAuditUnknown ? "yellow" : "green",
+              "Kiểm đêm",
+              [
+                `Ngày làm việc: ${fmtDate(health.businessDate)} (hôm nay ${fmtDate(today)}, giờ ${health.timezone}).`,
+                health.lastAuditRunAt
+                  ? `Lần chốt gần nhất: ${relTime(health.lastAuditRunAt)}${health.lastAuditRunAuto ? " (tự động)" : " (chạy tay)"}.`
+                  : "Chưa có lần chốt kiểm đêm nào được ghi lại.",
+                autoMissing ? "Chưa tự chạy 2 giờ sáng vì máy chủ chưa có lịch tự động." : "Tự chạy 2 giờ sáng theo giờ tòa khi máy chủ đã cấu hình.",
+              ],
+              `/${HOTEL_ID}/night-audit`,
+              "Mở Kiểm đêm"
+            )}
+            {section(
+              smtpMissing || health.emailFailed7d > 0 || health.emailUnknown || smtpUnknown || emailNeverSent || emailWaitingNow ? "yellow" : "green",
+              "Email khách",
+              [
+                smtpMissing ? "Máy chủ chưa cấu hình gửi email (SMTP_PASS)." : smtpUnknown ? "Chưa đọc được cấu hình email máy chủ." : "Máy chủ đã cấu hình gửi email.",
+                `Email lỗi 7 ngày qua: ${health.emailFailed7d}. Đang chờ gửi: ${health.emailWaiting}.`,
+                health.lastEmailSentAt ? `Gửi thành công gần nhất: ${relTime(health.lastEmailSentAt)}.` : "Chưa từng gửi thành công từ tòa này — chưa chứng minh email hoạt động.",
+                emailErrorIsLatest ? `Lỗi gần nhất: ${health.lastEmailError}` : "",
+              ].filter(Boolean),
+              `/${HOTEL_ID}/settings`,
+              "Mở Cài đặt email"
+            )}
+            {section("yellow", "Sao lưu dữ liệu", [
+              "Chưa chứng minh: chưa có bằng chứng sao lưu/khôi phục tự động đọc được trong PMS.",
+              "Việc cần làm: lên VPS + Supabase Pro, bật sao lưu hằng ngày và diễn tập khôi phục một lần.",
+            ])}
+            {section(
+              health.lastActivityAt ? "green" : "yellow",
+              "Nhật ký thao tác",
+              [
+                health.lastActivityAt
+                  ? `Hoạt động gần nhất được ghi: ${relTime(health.lastActivityAt)}.`
+                  : "Chưa đọc được hoạt động gần nhất của tòa này.",
+              ],
+              `/${HOTEL_ID}/audit`,
+              "Mở Nhật ký thao tác"
+            )}
           </div>
           {health.alertLines.length > 0 && (
             <div style={{ marginTop: 10, fontSize: 13, color: "var(--nui-danger)", lineHeight: 1.7 }}>
-              {health.alertLines.map((l, i) => <div key={i}>⚠️ {l}</div>)}
+              {health.alertLines.map((l, i) => <div key={i}>Cảnh báo đơn kênh: {l}</div>)}
             </div>
           )}
         </>

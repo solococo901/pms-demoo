@@ -279,7 +279,7 @@ export default function HotelsPage() {
             {!loading && visible.length === 0 && (
               <tr>
                 <td colSpan={6} className="px-4 py-8 text-center text-muted">
-                  Không tìm thấy khách sạn nào khớp với ô tìm kiếm.
+                  {hotels.length === 0 ? "Bạn chưa được phân quyền vào khách sạn nào. Nhờ quản trị viên gán quyền ở trang Người dùng." : "Không tìm thấy khách sạn nào khớp với ô tìm kiếm."} {/* PROPPERM1-20261221 */}
                 </td>
               </tr>
             )}
