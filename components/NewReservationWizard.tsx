@@ -1,3 +1,4 @@
+// AUDIT1234-20261222 — mac dinh 1 nguoi lon.
 "use client";
 // AUDIT1233-20261222 — panel sua gia ro rang/dong nhat theme: nhan tieng Viet, ngay/thu, gia goc-sau sua-chenh lech, o gia co vien.
 // AUDIT1232-20261222 — Select Source nhom Direct / Third Party OTA, ben thu tien theo lua chon, mau theme PMS.
@@ -194,7 +195,7 @@ export default function NewReservationWizard({
   const [isLongStayTab, setIsLongStayTab] = useState(false);
   const [checkIn, setCheckIn] = useState("");
   const [checkOut, setCheckOut] = useState("");
-  const [adults, setAdults] = useState(2);
+  const [adults, setAdults] = useState(1); // AUDIT1234-20261222
   const [children, setChildren] = useState(0);
   const [searched, setSearched] = useState(false);
   // So khach rieng tung dong loai phong o buoc 1 (mac dinh = so khach o form tim).
@@ -311,13 +312,13 @@ export default function NewReservationWizard({
         if (!room) return;
         const plan = standardPlanFor("frontdesk", room.roomTypeId);
         if (!plan) return;
-        const bd = priceBreakdown(plan, ratePlans, hold.from, addDays(hold.to, 1), 2, 0, priceOverrides, baseRatePeriods, currency);
+        const bd = priceBreakdown(plan, ratePlans, hold.from, addDays(hold.to, 1), 1, 0, priceOverrides, baseRatePeriods, currency);
         if (!bd || bd.unpriced.length > 0) return;
         setCart([{
           key: `ci-${Date.now()}`,
           roomTypeId: room.roomTypeId,
           planId: plan.id,
-          adults: 2,
+          adults: 1,
           children: 0,
           roomNumber: hold.roomNumber,
           status: dflt,

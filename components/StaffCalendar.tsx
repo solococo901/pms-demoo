@@ -1,4 +1,7 @@
+// AUDIT1238-20261222 — Quick Edit gia han/giam dem; don kenh chi xem.
+// AUDIT1235-20261222 — sua thu tu holds/companion bi dao trong Promise.all (gach do holdsRes).
 "use client";
+// STOPSYN1-20261219 — loader nap ca stop_sell theo goi (chan keo-tha) + dong Ngung ban hien ca dong theo goi lan theo kenh.
 // FREEZE2-20261217 — Quick Edit tai lich + Override chi admin.
 // QUICKEDIT4-20261217 — Quick Edit mot lan luu Add/Remove/chuyen dem/doi phong.
 // QUICKEDIT3-20261217 — Quick Edit mo tat ca doan, Add/Remove trong mot popup; bo Edit/Remove Split rieng.
@@ -158,6 +161,7 @@ export default function StaffCalendar() {
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]);
   // Giu phong tam (muc 1): phong dang giu cho khach can nhac.
   const [holds, setHolds] = useState<RoomHold[]>([]);
+  const [companionCount, setCompanionCount] = useState<Record<string, number>>({}); // AUDIT1235-20261222
   const [showHoldForm, setShowHoldForm] = useState(false);
   const [hfRoom, setHfRoom] = useState("");
   const [hfFrom, setHfFrom] = useState(TODAY);
@@ -314,7 +318,7 @@ export default function StaffCalendar() {
   useEffect(() => {
     (async () => {
       void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
-      const [roomsRes, resRes, rrRes, blocksRes, typesRes, hotelRes, plansRes, invRes, baseRes, arRes, folioRes, gpRes, holdsRes] = await Promise.all([
+      const [roomsRes, resRes, rrRes, blocksRes, typesRes, hotelRes, plansRes, invRes, baseRes, arRes, folioRes, gpRes, holdsRes, companionRes] = await Promise.all([
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID).order("number"),
         // Phan trang + thu tu on dinh: vuot 1000 dong khong duoc mat doan anh em / dong folio.
         fetchAllPages((from, to) => supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
@@ -329,7 +333,9 @@ export default function StaffCalendar() {
         fetchAllPages((from, to) => supabase.from("ar_entries").select("id, reservation_id, amount, status, debtor_type").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("guest_profiles").select("key, tags").eq("hotel_id", HOTEL_ID).order("key").range(from, to)),
+        // AUDIT1235: thu tu phai khop holdsRes, companionRes o tren — dao la gach do + mat giu phong.
         fetchAllPages((from, to) => supabase.from("room_holds").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("reservation_guests").select("reservation_id").eq("hotel_id", HOTEL_ID).eq("is_booker", false).order("reservation_id").range(from, to)),
       ]);
       const err = roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error;
       if (err) return setDbError((err as { message: string }).message);
@@ -372,6 +378,7 @@ export default function StaffCalendar() {
         if (row.locked) locked.add(`${row.reservation_id}|${row.room_number}`);
       }
       setLockedSet(locked);
+      const companionMap: Record<string, number> = {}; for (const row of companionRes.data ?? []) companionMap[row.reservation_id] = (companionMap[row.reservation_id] ?? 0) + 1; setCompanionCount(companionMap); // AUDIT1235-20261222
       const arMap = new Map<string, number>();
     const arChannelMap = new Map<string, number>();
       // FOLIOFIX2 B3: khoan AR da huy = XOA NO — tien da chuyen khoi folio
@@ -505,14 +512,14 @@ export default function StaffCalendar() {
         const priceRes = allPlanIds.length > 0
           ? await fetchAllPages((from, to) => supabase
               .from("rate_prices")
-              .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
+              .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd, stop_sell") // STOPSYN1-20261219
               .in("rate_plan_id", allPlanIds)
               .order("rate_plan_id")
               .order("date")
               .range(from, to))
           : { data: [], error: null };
         if (priceRes.error) { setDbError((priceRes.error as { message: string }).message); return; }
-        const priceRows = (priceRes.data ?? []) as { rate_plan_id: string; date: string; price: number | null; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[];
+        const priceRows = (priceRes.data ?? []) as { rate_plan_id: string; date: string; price: number | null; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null; stop_sell: boolean | null }[]; // STOPSYN1-20261219
         const overrides: Record<string, number> = {};
         const restr: StayRestrictions = {};
         for (const row of priceRows) {
@@ -520,12 +527,13 @@ export default function StaffCalendar() {
           if (!pl) continue;
           // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides / plan.prices.
           if (row.price != null && !pl.derivedFromId) pl.prices[row.date] = Number(row.price);
-          if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd) {
+          if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd || row.stop_sell) { // STOPSYN1-20261219
             restr[`${row.rate_plan_id}|${row.date}`] = {
               minStay: row.min_stay ?? undefined,
               maxStay: row.max_stay ?? undefined,
               cta: row.cta ?? undefined,
               ctd: row.ctd ?? undefined,
+              stopSell: row.stop_sell ?? undefined,
             };
           }
         }
@@ -821,7 +829,7 @@ export default function StaffCalendar() {
   // tat ca doan; don kenh/ket thuc mo chi xem kem ly do trong popup.
   const quickEditViewReason = !selected ? undefined
     : selectedSplitSegments.some((seg) => isTrueChannelBooking(seg))
-      ? `Đơn kênh ${getChannelName(selected.channelCode)} không tách/gộp/đổi loại phòng trong PMS — sửa trên kênh rồi kéo revision về; trong PMS chỉ gán phòng vật lý cùng loại.`
+      ? `Đơn kênh ${getChannelName(selected.channelCode)} không tách/gộp/đổi loại phòng/gia hạn/giảm đêm trong PMS — sửa trên kênh rồi kéo revision về; trong PMS chỉ gán phòng vật lý cùng loại.`
       : selectedSplitSegments.every((seg) => ["checked_out", "cancelled", "no_show"].includes(seg.status))
         ? "Đơn đã trả phòng / đã huỷ / khách không đến — Quick Edit chỉ xem các đoạn, không sửa tách kỳ được."
         : selectedSplitSegments.some((seg) => seg.roomNumbers.length > 1)
@@ -1542,6 +1550,22 @@ export default function StaffCalendar() {
     return map;
   }, [groups, days, invBlocks]);
 
+  // STOPSYN1-20261219: dong ban THEO GOI (rate_prices.stop_sell) theo loai + ngay,
+  // gom ten kenh cua cac goi dang dong — hien chung dong Ngung ban voi dong theo kenh.
+  const planStopByType = useMemo(() => {
+    const map: Record<string, Record<string, string[]>> = {};
+    for (const p of planObjs) {
+      for (const d of days) {
+        if (!restrictions[`${p.id}|${d}`]?.stopSell) continue;
+        if (!map[p.roomTypeId]) map[p.roomTypeId] = {};
+        const list = map[p.roomTypeId][d] ?? (map[p.roomTypeId][d] = []);
+        const name = getChannelName(p.channelCode);
+        if (!list.includes(name)) list.push(name);
+      }
+    }
+    return map;
+  }, [planObjs, restrictions, days]);
+
   // occupancy % per visible day (whole hotel)
   const occByDay = useMemo(
     () =>
@@ -1969,7 +1993,7 @@ export default function StaffCalendar() {
                   <div onClick={() => setCollapsedTypes((c) => ({ ...c, [g.typeId]: !c[g.typeId] }))} title={collapsedTypes[g.typeId] ? "Mở rộng loại phòng" : "Thu gọn loại phòng"} className="flex h-8 cursor-pointer items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-2 hover:bg-primary-soft">
                     <span className="whitespace-nowrap text-xs font-bold text-ink">{collapsedTypes[g.typeId] ? "▸" : "▾"} {g.name}</span>
                   </div>
-                  {stopSellByType[g.typeId] && (
+                  {(stopSellByType[g.typeId] || planStopByType[g.typeId]) && (
                     <div className="flex h-6 items-center border-b border-[var(--nui-bg)] bg-surface px-2">
                       <span className="whitespace-nowrap text-[11px] font-bold text-warning">⊘ Ngừng bán</span>
                     </div>
@@ -2034,7 +2058,7 @@ export default function StaffCalendar() {
                         </div>
                       );
                     })}
-                    {stopSellByType[g.typeId] && (
+                    {(stopSellByType[g.typeId] || planStopByType[g.typeId]) && (
                       <>
                         {days.map((d) => {
                           const bl = stopSellByType[g.typeId]?.[d] ?? [];
@@ -2042,11 +2066,17 @@ export default function StaffCalendar() {
                           const chs = bl.filter((b) => b.scope === "channel");
                           const names = full ? ["Toàn bộ kênh"] : chs.map((b) => getChannelName(b.channelCode ?? ""));
                           const reason = bl.find((b) => b.reason)?.reason;
-                          const title = bl.length === 0 ? undefined : `Ngừng bán: ${names.join(", ")}${reason ? ` — ${reason}` : ""}`;
+                          // STOPSYN1-20261219: phan biet dong theo kenh (inventory_blocks) vs theo goi (rate_prices.stop_sell).
+                          const planChs = planStopByType[g.typeId]?.[d] ?? [];
+                          const titleParts: string[] = [];
+                          if (bl.length > 0) titleParts.push(`Đóng bán theo kênh: ${names.join(", ")}${reason ? ` — ${reason}` : ""}`);
+                          if (planChs.length > 0) titleParts.push(`Đóng bán theo gói: ${planChs.join(", ")}`);
+                          const title = titleParts.length === 0 ? undefined : titleParts.join(" · ");
                           const short = chs.length === 0 ? "" : chs.length === 1 ? (CH_SHORT[chs[0].channelCode ?? ""] ?? chs[0].channelCode ?? "") : `${CH_SHORT[chs[0].channelCode ?? ""] ?? chs[0].channelCode ?? ""} +${chs.length - 1}`;
+                          const cellText = full ? "ĐÓNG BÁN" : short || (planChs.length > 0 ? "Gói" : "");
                           return (
-                            <div key={d} title={title} className={`flex h-6 items-center justify-center border-b border-l border-[var(--nui-bg)] px-0.5 text-center text-[10px] font-bold leading-tight ${bl.length > 0 ? "bg-warning-soft text-warning" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}>
-                              {full ? "ĐÓNG BÁN" : short}
+                            <div key={d} title={title} className={`flex h-6 items-center justify-center border-b border-l border-[var(--nui-bg)] px-0.5 text-center text-[10px] font-bold leading-tight ${bl.length > 0 || planChs.length > 0 ? "bg-warning-soft text-warning" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}>
+                              {cellText}
                             </div>
                           );
                         })}
@@ -2173,6 +2203,7 @@ export default function StaffCalendar() {
                                     currency={currency}
                                     balanceOverride={isCancelledOrNoShow(r) ? terminalFolioTotals(r, folioItems.filter((f) => f.reservationId === r.id)).balance : undefined}
                                     isGroup={!!r.groupId && reservations.filter((x) => x.groupId === r.groupId).length > 1}
+                                    hasCompanion={(companionCount[r.id] ?? 0) > 0}
                                     isSplit={!!splitMeta}
                                     splitLabel={splitMeta?.label}
                                     splitDetail={splitMeta?.detail}

@@ -1,3 +1,4 @@
+// AUDIT1236-20261222 — dau + chi cho don nhom nhu Cloudbeds Classic; khach di cung khong hien +.
 // QUICKEDIT4-20261217 — bo file cuoi Quick Edit Cloudbeds; vien den tach ky giu nguyen.
 // SPLITEDGE3-20261217 — bo bieu tuong tach ky; chi vien den o cho chuyen doan.
 // SPLITEDGE2-20261217 — vien den: doan truoc o canh phai, doan sau o canh trai, doan giua ca hai canh.
@@ -52,8 +53,9 @@ type Props = {
   locked?: boolean;
   /** true = thanh dang duoc keo (mo di de phan biet voi bong xem truoc) */
   dimmed?: boolean;
-  /** true = don thuoc nhom nhieu phong (hien dau + truoc ten khach, kieu Cloudbeds) */
+  /** true = don thuoc nhom (hien dau + truoc ten khach, nhu Cloudbeds Classic) */
   isGroup?: boolean;
+  hasCompanion?: boolean; // AUDIT1236-20261222: chi ghi trong tooltip, khong hien dau +
   /** true = doan cua ky tach (chi vien den o cho chuyen doan, khong bieu tuong) */
   isSplit?: boolean;
   /** SPLITICON1: nhan doan "1/2" chi con dung trong tooltip, khong hien tren thanh */
@@ -79,12 +81,12 @@ type Props = {
   onClick: (e: { clientX: number; clientY: number }) => void;
 };
 
-export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, isSplit, splitLabel, splitDetail, roomNumber, startsBeforeWindow, endsAfterWindow, splitHighlighted, splitEdgeStart, splitEdgeEnd, splitMuted, balanceOverride, currency, earlyCheckoutLabel, lane = 0, collapsedCheckedOutCount = 0, onDragStart, onDragEnd, onClick }: Props) {
+export default function ReservationBar({ reservation, span, startHalf, hasNotes, draggable = true, locked, dimmed, isGroup, hasCompanion, isSplit, splitLabel, splitDetail, roomNumber, startsBeforeWindow, endsAfterWindow, splitHighlighted, splitEdgeStart, splitEdgeEnd, splitMuted, balanceOverride, currency, earlyCheckoutLabel, lane = 0, collapsedCheckedOutCount = 0, onDragStart, onDragEnd, onClick }: Props) {
   const balance = balanceOverride ?? (reservation.totalAmount + (reservation.extrasTotal ?? 0) - reservation.paidAmount - (reservation.transferredAmount ?? 0));
   const showRight = balance > 0 || !!hasNotes || locked;
   const shortBar = span < 1.5;
-  // Cloudbeds: dau + truoc ten khi don nhieu phong hoac co khach di cung.
-  const showPlus = !!isGroup || reservation.guests > 1;
+  // Cloudbeds Classic: dau + chi danh cho don nhom; so khach/khach di cung khong hien +.
+  const showPlus = !!isGroup; // AUDIT1236-20261222
   const fmtDate = (iso: string) => iso.split("-").reverse().join("/");
   const tooltip = [
     `${showPlus ? "+ " : ""}${reservation.guestName} · ${reservation.id}`,
@@ -94,7 +96,7 @@ export default function ReservationBar({ reservation, span, startHalf, hasNotes,
     collapsedCheckedOutCount > 0 ? `+${collapsedCheckedOutCount} đã trả (bấm để chọn đơn)` : undefined,
     earlyCheckoutLabel,
     locked ? "Phòng đã khoá" : undefined,
-    isGroup ? "Đơn nhóm nhiều phòng" : reservation.guests > 1 ? "Có khách đi cùng" : undefined,
+    isGroup ? "Đơn nhóm nhiều phòng" : hasCompanion ? "Có khách đi cùng" : undefined,
   ].filter(Boolean).join("\n");
   // CALENDARCB3-20261216: hinh binh hanh Cloudbeds — hai dau xien
   // cung chieu, khong phai mui ten/hinh thoi. Canh bi cat boi khung

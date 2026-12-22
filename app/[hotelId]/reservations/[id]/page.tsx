@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1238-20261222 — Quick Edit gia han/giam dem; don kenh chi xem.
 // AUDIT1222-20261221 — khoan thu giong het trong 10 giay phai xac nhan lai moi ghi tiep.
 // STOPLOAD2-20261219 — phat sinh sau tra phong mac dinh ngay lam viec hom nay.
 // POSTFIX1-20261218 — chip thua tien theo nguon (kenh khong hoan khach), phat sinh sau tra phong khong dang phi ngay tuong lai.
@@ -3883,7 +3884,7 @@ export default function ReservationDetailPage() {
           restrictions={restrictions} availData={availData} currency={currency}
           today={todayStr || localToday()}
           canOverride={role === "admin" && !isTrueChannelBooking(detail)}
-          readOnlyReason={isTrueChannelBooking(detail) ? "Đơn kênh không tách/gộp/đổi loại phòng trong PMS — sửa trên kênh rồi kéo revision về; trong PMS chỉ gán phòng vật lý cùng loại." : undefined}
+          readOnlyReason={isTrueChannelBooking(detail) ? "Đơn kênh không tách/gộp/đổi loại phòng/gia hạn/giảm đêm trong PMS — sửa trên kênh rồi kéo revision về; trong PMS chỉ gán phòng vật lý cùng loại." : undefined}
           onClose={() => setQuickEditOpen(false)}
           onQuickEditSaved={(segments, removedIds, quickFolio) => {
             const byId = new Map(segments.map((x) => [x.id, x]));

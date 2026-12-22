@@ -1,4 +1,7 @@
 "use client";
+// AUDIT1239-20261222 — NEXT/PREVIOUS cong them 1 o ngay, dai thi cuon
+// ngang trong khung nhu Cloudbeds; tick them dem = gia han (AUDIT1238).
+// AUDIT1236-20261222 — o gia doan cu hien gia DA CHOT; Remove ve 1 doan ap gia loai moi.
 // FREEZE2-20261217 — Override + mo tu chi tiet/keo tha voi doan dinh san.
 // FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // QUICKEDIT5-20261217 — Quick Edit mot lan SAVE UPDATES nhu Cloudbeds.
@@ -69,7 +72,11 @@ export default function QuickEditDialog(props: {
   const [removedSegmentIds, setRemovedSegmentIds] = useState<string[]>([]);
   const [idempotencyKey, setIdempotencyKey] = useState(() =>
     globalThis.crypto?.randomUUID?.() ?? `qe-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  const [weekStart, setWeekStart] = useState(() => stayCheckIn);
+  // AUDIT1239: khoang ngay hien thi chi mo rong, khong nhay trang 7 ngay.
+  const [rangeStart, setRangeStart] = useState(() => stayCheckIn);
+  const [rangeEnd, setRangeEnd] = useState(() => addDays(stayCheckIn, Math.max(6, nights.length - 1)));
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pendingScroll = useRef<"start" | "end" | null>(null);
   const [replaceReq, setReplaceReq] = useState<{ rowKey: string; date: string; fromKey: string } | null>(null);
   const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
   const [businessDate, setBusinessDate] = useState<string | null>(null);
@@ -124,7 +131,22 @@ export default function QuickEditDialog(props: {
     })();
   }, [props.hotelId, r.id]);
 
-  const week = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
+  const dayCount = Math.round((toTime(rangeEnd) - toTime(rangeStart)) / DAY) + 1;
+  const week = Array.from({ length: dayCount }, (_, i) => addDays(rangeStart, i));
+  const monthSegments = week.reduce<{ label: string; span: number }[]>((acc, d) => {
+    const label = `${MONTH[Number(d.slice(5, 7)) - 1]} ${d.slice(0, 4)}`;
+    if (acc[acc.length - 1]?.label === label) acc[acc.length - 1].span += 1;
+    else acc.push({ label, span: 1 });
+    return acc;
+  }, []);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !pendingScroll.current) return;
+    el.scrollLeft = pendingScroll.current === "end" ? el.scrollWidth : 0;
+    pendingScroll.current = null;
+  }, [rangeStart, rangeEnd]);
+  const expandPrevious = () => { pendingScroll.current = "start"; setRangeStart((d) => addDays(d, -1)); };
+  const expandNext = () => { pendingScroll.current = "end"; setRangeEnd((d) => addDays(d, 1)); };
   const ownerOf = (date: string) => rows.find((x) => x.dates.includes(date));
   const planFor = (typeId: string) => originalPlan ? equivalentPlanFor(props.plans, originalPlan, typeId) : undefined;
   const planCellPrice = (row: DraftRow, date: string): number | null => {
@@ -179,30 +201,45 @@ export default function QuickEditDialog(props: {
   const cellPrice = (row: DraftRow, date: string): number | null => {
     const block = preview.blocks.find((b) => b.key === row.key);
     if (block?.nightlyTotals[date] != null) return block.nightlyTotals[date];
-    const plan = planFor(row.roomTypeId);
-    if (!plan || !originalPlan) return null;
-    const bd = priceBreakdown(plan, props.plans, date, addDays(date, 1), r.adults ?? r.guests, r.children ?? 0, props.overrides, props.basePeriods, props.currency);
-    const price = bd.perNight[0]?.price;
-    return price == null ? null : price + bd.feesTotal;
+    // AUDIT1236-20261222: dem cua doan cu chua doi loai hien gia DA
+    // CHOT cua dem do, khong hien gia goi hom nay (doan Deluxe tung
+    // Override 890.000 ma o gia hien 1.271.000, lech NEW TOTAL).
+    const seg = row.segmentId ? segmentById.get(row.segmentId) : undefined;
+    if (seg && seg.roomTypeId === row.roomTypeId && seg.checkIn <= date && date < seg.checkOut
+      && bookedNightly[date] != null) return bookedNightly[date];
+    return planCellPrice(row, date);
   };
+  const selectedDates = rows.flatMap((x) => x.dates);
+  const addedCount = selectedDates.filter((d) => !nights.includes(d)).length;
+  const removedCount = nights.filter((d) => !selectedDates.includes(d)).length;
   const totalNote = viewMode
     ? "Chỉ xem các đoạn tách kỳ: không đổi loại phòng, số phòng hay đêm trong popup này."
     : partitionError
       ? "Đang chọn dở hoặc còn lỗi ở trên — sửa xong rồi SAVE UPDATES một lần."
-      : !preview.changed
+        : !preview.changed
         ? segments.length > 1
-          ? "Đang xem tất cả đoạn: ADD SPLIT, Remove, chuyển đêm giữa các đoạn hoặc đổi loại/phòng, rồi SAVE UPDATES một lần."
-          : "Chưa tách: giữ nguyên tổng đã chốt (gồm override/giảm giá trong tổng đơn). Bấm ADD SPLIT rồi chọn các đêm thuộc đoạn mới."
-        : `Một lần SAVE UPDATES áp dụng tất cả thay đổi: ${preview.blocks.length} đoạn, tổng tiền phòng ${money(bookedTotal)} → ${money(newTotal)}${totalDelta !== 0 ? ` (chênh ${totalDelta > 0 ? "+" : "−"}${money(Math.abs(totalDelta))} do đêm đổi loại phòng/đoạn)` : " (không đổi tổng, override/giảm giá được giữ)"}. Đã thu ${money(preview.paid)} giữ nguyên; ${preview.balance < 0 ? `thừa ${money(-preview.balance)}, hoàn lại cho khách sau khi lưu` : preview.balance > 0 ? `còn nợ ${money(preview.balance)}` : "đủ tiền"}. Folio/khách đi cùng/ghi chú/phải thu của đoạn bị Remove chuyển về đoạn giữ lại.`;
+          ? "Đang xem tất cả đoạn: tick thêm đêm để gia hạn, bỏ tick đêm đầu/cuối để giảm ngày ở, ADD SPLIT, Remove, chuyển đêm giữa các đoạn hoặc đổi loại/phòng, rồi SAVE UPDATES một lần."
+          : "Tick thêm đêm trước/sau kỳ ở để gia hạn, bỏ tick đêm đầu/cuối để giảm ngày ở, hoặc ADD SPLIT rồi chọn các đêm thuộc đoạn mới. Chưa đổi gì thì giữ nguyên tổng đã chốt."
+        : `Một lần SAVE UPDATES áp dụng tất cả thay đổi: ${preview.blocks.length} đoạn${addedCount ? `, gia hạn thêm ${addedCount} đêm` : ""}${removedCount ? `, giảm ${removedCount} đêm` : ""}, tổng tiền phòng ${money(bookedTotal)} → ${money(newTotal)}${totalDelta !== 0 ? ` (chênh ${totalDelta > 0 ? "+" : "−"}${money(Math.abs(totalDelta))})` : " (không đổi tổng, override/giảm giá được giữ)"}. Đã thu ${money(preview.paid)} giữ nguyên; ${preview.balance < 0 ? `thừa ${money(-preview.balance)}, hoàn lại cho khách sau khi lưu` : preview.balance > 0 ? `còn nợ ${money(preview.balance)}` : "đủ tiền"}. Folio/khách đi cùng/ghi chú/phải thu của đoạn bị Remove chuyển về đoạn giữ lại.`;
 
   const lockedNight = (date: string) => {
     const seg = segments.find((x) => x.status === "in_house");
     return !!seg && date < minSplitDate(seg, businessDate, props.today);
   };
+  // AUDIT1238-20261222: dem ngoai ky o cu ma het phong/dong ban/da qua
+  // thi bam khong an nhu Cloudbeds (khong bao loi, khong doi tong).
+  const earliestAdded = businessDate && businessDate > props.today ? businessDate : props.today;
+  const blockedCell = (row: DraftRow, date: string) => {
+    if (nights.includes(date) || ownerOf(date)) return false;
+    if (date < earliestAdded) return true;
+    const plan = planFor(row.roomTypeId);
+    if (plan && props.restrictions[`${plan.id}|${date}`]?.stopSell) return true;
+    return cellLeft(row, date) <= 0;
+  };
   function toggleDate(row: DraftRow, date: string) {
     if (saving) return; // FREEZE1-20261217: dang luu thi khoa thao tac
     if (viewMode) { showToast(props.readOnlyReason ?? "Chỉ xem các đoạn tách kỳ.", "error"); return; }
-    if (!nights.includes(date)) return;
+    if (blockedCell(row, date)) return;
     if (lockedNight(date)) {
       showToast("Đêm này khách đã ở/đã chốt kiểm đêm — giữ nguyên đoạn đầu, chỉ tách các đêm còn lại.", "error");
       return;
@@ -252,12 +289,12 @@ export default function QuickEditDialog(props: {
     }
     if (partitionError) { showToast(partitionError, "error"); return; }
     if (!preview.changed) {
-      showToast("Chưa thay đổi gì — ADD SPLIT, Remove, chuyển đêm hoặc đổi loại/phòng rồi SAVE UPDATES.", "error");
+      showToast("Chưa thay đổi gì — tick thêm/bỏ tick đêm, ADD SPLIT, Remove, chuyển đêm hoặc đổi loại/phòng rồi SAVE UPDATES.", "error");
       return;
     }
     setSaving(true);
     try {
-      const summary = `Quick Edit tách kỳ ${r.guestName}: ${preview.blocks.map((b, i) =>
+      const summary = `Quick Edit ${r.guestName}: ${preview.blocks.map((b, i) =>
         `đoạn ${i + 1} ${fmtD(b.checkIn)}→${fmtD(b.checkOut)} ${props.typeNames[b.roomTypeId] ?? b.roomTypeId}${b.roomNumber ? ` phòng ${b.roomNumber}` : " chưa gán phòng"} ${money(b.totalAmount)}`).join(" · ")} · Tổng mới ${money(newTotal)}`;
       for (const row of rows) if (!row.segmentId && row.dates.length > 0 && !stableSegmentIds.current[row.key])
         stableSegmentIds.current[row.key] = Array.from({ length: 10 }, () => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[Math.floor(Math.random() * 31)]).join("");
@@ -286,7 +323,6 @@ export default function QuickEditDialog(props: {
     } finally { setSaving(false); }
   }
 
-  const monthLabel = `${MONTH[Number(week[0].slice(5, 7)) - 1]} ${week[0].slice(0, 4)}`;
   return (
     <div className="fixed inset-0 z-[80] flex items-center justify-center p-4" onClick={() => { if (!saving) props.onClose(); }}>
       <div className="max-h-[92vh] w-full max-w-5xl overflow-y-auto rounded-xl bg-surface shadow-2xl"
@@ -305,15 +341,19 @@ export default function QuickEditDialog(props: {
             </button>
           )}
           {viewMode && <p className="rounded-lg bg-warning-soft px-3 py-2 text-sm font-medium text-warning">{props.readOnlyReason ?? "Chỉ xem các đoạn tách kỳ."}</p>}
-          {!viewMode && <p className="text-sm text-muted"><b>ADD SPLIT</b> để tách thêm · <b>Remove</b> để bỏ đoạn · tick lại/chuyển đêm, đổi loại/phòng · rồi <b>SAVE UPDATES</b> một lần.</p>}
+          {!viewMode && <p className="text-sm text-muted">Tick thêm đêm để <b>gia hạn</b> · bỏ tick đêm đầu/cuối để <b>giảm ngày ở</b> · <b>ADD SPLIT</b> để tách thêm · <b>Remove</b> để bỏ đoạn · rồi <b>SAVE UPDATES</b> một lần.</p>}
           <div className="ml-auto flex gap-2">
-            <button onClick={() => setWeekStart(addDays(weekStart, -7))} disabled={saving} className="cb-btn-ghost px-4 py-2 text-sm font-semibold">‹ PREVIOUS</button>
-            <button onClick={() => setWeekStart(addDays(weekStart, 7))} disabled={saving} className="cb-btn-ghost px-4 py-2 text-sm font-semibold">NEXT ›</button>
+            <button onClick={expandPrevious} disabled={saving || dayCount >= 366} title="Thêm 1 ngày ở đầu" className="cb-btn-ghost px-4 py-2 text-sm font-semibold transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50">‹ PREVIOUS</button>
+            <button onClick={expandNext} disabled={saving || dayCount >= 366} title="Thêm 1 ngày ở cuối" className="cb-btn-ghost px-4 py-2 text-sm font-semibold transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50">NEXT ›</button>
           </div>
         </div>
         <div className="px-6 pb-2">
-          <div className="grid grid-cols-7 rounded-t-lg bg-surface-muted text-center">
-            <div className="col-span-7 px-3 pt-2 text-left text-xs font-bold text-muted">{monthLabel}</div>
+          <div ref={scrollRef} className="overflow-x-auto">
+          <div style={{ minWidth: `max(100%, ${dayCount * 112}px)` }}>
+          <div className="grid rounded-t-lg bg-surface-muted text-center" style={{ gridTemplateColumns: `repeat(${dayCount}, minmax(104px, 1fr))` }}>
+            {monthSegments.map((m, i) => (
+              <div key={m.label + i} className="px-3 pt-2 text-left text-xs font-bold text-muted" style={{ gridColumn: `span ${m.span}` }}>{m.label}</div>
+            ))}
             {week.map((d) => (
               <div key={d} className="py-2">
                 <div className="text-xs font-semibold text-muted">{WEEKDAY[new Date(d + "T00:00:00Z").getUTCDay()]}</div>
@@ -323,7 +363,7 @@ export default function QuickEditDialog(props: {
           </div>
           {rows.map((row, rowIndex) => (
             <div key={row.key} className="border-t border-line bg-surface-muted/60 px-3 py-3">
-              <div className="grid grid-cols-[1fr_90px_1fr_auto] items-end gap-3">
+              <div className="grid max-w-[920px] grid-cols-[1fr_90px_1fr_auto] items-end gap-3">
                 <label className="text-xs font-semibold text-muted">Accommodation Type
                   <select value={row.roomTypeId} disabled={saving || viewMode || segmentById.get(row.segmentId ?? "")?.status === "in_house"}
                     title={segmentById.get(row.segmentId ?? "")?.status === "in_house" ? "Khách đang ở đoạn này: giữ nguyên loại phòng, ADD SPLIT cho các đêm còn lại" : undefined}
@@ -357,17 +397,19 @@ export default function QuickEditDialog(props: {
                   </button>
                 ) : <span className="pb-2 text-sm text-muted" title={segmentById.get(row.segmentId ?? "")?.status === "in_house" ? "Khách đang ở đoạn này — không Remove được" : "Cần ít nhất 1 đoạn"}>Remove</span>}
               </div>
-              <div className="mt-3 grid grid-cols-7 gap-px overflow-hidden rounded-lg bg-line">
+              <div className="mt-3 grid gap-px overflow-hidden rounded-lg bg-line" style={{ gridTemplateColumns: `repeat(${dayCount}, minmax(104px, 1fr))` }}>
                 {week.map((date) => {
-                  const inStay = nights.includes(date) && !lockedNight(date);
                   const selected = row.dates.includes(date);
+                  const blocked = blockedCell(row, date);
+                  const clickable = !lockedNight(date) && !blocked;
                   const price = cellPrice(row, date);
                   return (
-                    <button key={date} disabled={saving || viewMode || !inStay} onClick={() => toggleDate(row, date)}
+                    <button key={date} disabled={saving || viewMode || !clickable} onClick={() => toggleDate(row, date)}
+                      title={blocked ? "Đêm này hết phòng / đang đóng bán — không gia hạn vào được" : undefined}
                       className={`min-h-[76px] px-1 py-2 text-center transition active:scale-[0.96] ${
                         selected ? "bg-primary-soft" : "bg-surface hover:brightness-95"
-                      } ${inStay && !viewMode ? "cursor-pointer" : "cursor-not-allowed opacity-45"}`}>
-                      <div className="text-xs text-muted">{cellLeft(row, date)}</div>
+                      } ${clickable && !viewMode ? "cursor-pointer" : "cursor-not-allowed"} ${blocked || (lockedNight(date) && !selected) ? "opacity-45" : ""}`}>
+                      <div className={`text-xs ${cellLeft(row, date) <= 0 ? "font-bold text-danger" : "text-muted"}`}>{cellLeft(row, date) <= 0 ? "⊘" : cellLeft(row, date)}</div>
                       <div className="mt-1 text-xs font-medium text-ink">{price == null ? "—" : money(price)}</div>
                       <div className={`mt-1 text-base font-bold ${selected ? "text-primary" : "text-muted"}`}>
                         {selected ? "✓" : "☐"}
@@ -378,6 +420,8 @@ export default function QuickEditDialog(props: {
               </div>
             </div>
           ))}
+          </div>
+          </div>
           {!viewMode && preview.changed && !partitionError && (
             <div className="flex flex-wrap gap-4 bg-surface-muted px-3 py-2 text-sm">
               <label className="flex cursor-pointer items-center gap-2">
@@ -388,7 +432,7 @@ export default function QuickEditDialog(props: {
                 title={props.canOverride ? "Đổi loại phòng nhưng giữ nguyên tổng tiền đã chốt" : "Chỉ admin mới Override được, và chỉ với đơn trực tiếp"}>
                 <input type="radio" name="qe-price-mode" checked={priceMode === "override"} disabled={!props.canOverride}
                   onChange={() => setPriceMode("override")} />
-                Override — giữ nguyên tổng đã chốt {money(bookedTotal)}
+                Override — giữ giá đã chốt các đêm cũ{addedCount || removedCount ? " (đêm thêm tính giá gói, đêm bỏ trừ giá đã chốt)" : `, tổng ${money(bookedTotal)}`}
               </label>
             </div>
           )}

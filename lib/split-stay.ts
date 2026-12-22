@@ -1,3 +1,4 @@
+// AUDIT1236-20261222 — gop doan: dem doan sau ap gia goi doan truoc, khong nhan ti le gia doan sau.
 // CURR3-20261218 — chia tien tach ky + thong bao theo tien te khach san.
 // FREEZE2-20261217 — Split Cloudbeds co ban: Quick Edit moi cua, Override, tra toan ky khong huy doan sau.
 // QUICKEDIT4-20261217 — xuat gia da chot tung dem cho Quick Edit mot lan luu.
@@ -732,10 +733,10 @@ export type CombinePricing = {
 };
 
 // Tong tien sau khi gop: dem doan truoc theo gia DA CHOT cua doan
-// truoc; dem doan sau theo gia goi doan truoc nhung neo theo tong da
-// chot cua doan sau (ti le gia goi truoc/goi sau hien tai) neu co
-// secondPlan — gia goi doi sau luc dat khong lam nhay tong gop.
-// Khong co secondPlan thi dem doan sau tinh theo gia goi truoc hien tai.
+// truoc; dem doan sau theo gia goi doan truoc hien tai (Apply new
+// rate nhu Cloudbeds). AUDIT1236: khong neo theo ti le tong da chot
+// doan sau / gia goi doan sau — doan sau tung Override gia thap thi
+// dem gop bi keo xuong gia le (553.186) khong phai gia loai nao.
 export function combinePricingDetailed(opts: {
   first: Reservation;
   second: Reservation;
@@ -755,22 +756,12 @@ export function combinePricingDetailed(opts: {
   let secondPerNight = secondAtFirstPlan.perNight;
   let preserved = bookedFirst.preserved;
   if (opts.secondPlan) {
+    // Chi de bao tong co duoc giu nguyen khong; gia dem doan sau van
+    // theo goi doan truoc o tren, khong nhan ti le.
     const bookedSecond = bookedNightlyRoomPrices({ booking: second, plan: opts.secondPlan, allPlans, overrides, baseRatePeriods, folioItems: opts.folioItems, currency: opts.currency });
     const bookedRoom = bookedSecond.perNight.reduce((a, n) => a + (n.price ?? 0), 0);
-    const secondPlanNow = priceBreakdown(opts.secondPlan, allPlans, second.checkIn, second.checkOut, adults, children, overrides, baseRatePeriods, opts.currency);
-    const ratio = secondPlanNow.roomTotal > 0 ? secondAtFirstPlan.roomTotal / secondPlanNow.roomTotal : 1;
-    const targetRoom = roundMoney(bookedRoom * ratio, opts.currency);
-    const currentSum = secondAtFirstPlan.roomTotal;
-    let assigned = 0;
-    secondPerNight = secondAtFirstPlan.perNight.map((n, i) => {
-      if (n.price === null) return n;
-      const v = i === secondAtFirstPlan.perNight.length - 1
-        ? roundMoney(targetRoom - assigned, opts.currency)
-        : currentSum > 0 ? roundMoney((n.price * targetRoom) / currentSum, opts.currency) : roundMoney(targetRoom / secondAtFirstPlan.perNight.length, opts.currency);
-      assigned += v;
-      return { date: n.date, price: v };
-    });
-    preserved = preserved && bookedSecond.preserved;
+    const secondRoom = secondPerNight.reduce((a, n) => a + (n.price ?? 0), 0);
+    preserved = preserved && bookedSecond.preserved && secondRoom === bookedRoom;
   }
   const breakdown = breakdownFrom([...bookedFirst.perNight, ...secondPerNight], bookedFirst.feesPerNight);
   return { breakdown, nightlyRates: nightlyRecord(breakdown), total: breakdown.grandTotal, bookedTotalPreserved: preserved };

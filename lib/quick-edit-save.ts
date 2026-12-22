@@ -1,3 +1,7 @@
+// AUDIT1238-20261222 — Quick Edit gia han/giam dem nhu Cloudbeds: tick them
+// dem ngoai ky o = gia han (gia goi), bo tick dem dau/cuoi = giam (tru gia
+// da chot); dem het phong/dong ban bam khong an o hop thoai.
+// AUDIT1236-20261222 — Remove ve 1 doan: dem doi loai ap gia loai moi, khong nhan ti le gia doan bi Remove.
 // CURR3-20261218 — Quick Edit chia tien/thue theo tien te khach san.
 // FREEZE2-20261217 — Override giu tong da chot khi doi loai phong trong Quick Edit.
 // FREEZE1-20261217 — code freeze fixes (see delivery notes).
@@ -9,7 +13,7 @@ import { extraFeesPerNight, getChannelName, inventoryBlockOn, type BaseRatePerio
 import { roundMoney } from "@/lib/money"; // CURR3-20261218
 import {
   arrivalError, computeTaxLines, departureError, folioExtrasTotal, folioServiceVatTotal,
-  isTrueChannelBooking, liveFolioItems, nightsBetween, priceBreakdown, roomFits, roomsLeftOn,
+  isTrueChannelBooking, liveFolioItems, priceBreakdown, roomFits, roomsLeftOn,
   stayLengthError, type AvailabilityData, type StayRestrictions,
 } from "@/lib/booking-rules";
 import {
@@ -83,13 +87,32 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
     return { ...r, dates, checkIn: dates[0], checkOut: addDays(dates[dates.length - 1], 1) };
   }).sort((a, b) => a.checkIn.localeCompare(b.checkIn));
   const selected = draftBlocks.flatMap((b) => b.dates);
-  if (selected.length !== nights.length || nights.some((d) => !selected.includes(d)))
-    return fail("Mỗi đêm phải thuộc đúng 1 đoạn — còn đêm chưa chọn hoặc chọn trùng.");
+  // AUDIT1238-20261222: ky o moi = cac dem da tick, noi lien nhau; co the
+  // dai hon (gia han) hoac ngan hon (giam dem) ky o cu nhu Cloudbeds.
+  // Loi cau truc van tinh tong cac dem da chon de NEW TOTAL dung, chi
+  // chan SAVE UPDATES.
+  let structuralError = "";
+  if (selected.length === 0)
+    return fail("Quick Edit phải còn ít nhất 1 đêm — muốn huỷ cả đơn thì dùng Huỷ đơn, không bỏ hết đêm ở đây.");
+  if (new Set(selected).size !== selected.length)
+    structuralError = "Một đêm đang thuộc 2 đoạn — mỗi đêm chỉ thuộc đúng 1 đoạn.";
   for (const b of draftBlocks) {
     const expected = stayDates(b.checkIn, b.checkOut);
-    if (expected.length !== b.dates.length || expected.some((d, i) => d !== b.dates[i]))
-      return fail("Các đêm của một đoạn phải liên tiếp, không có khoảng trống giữa các đoạn.");
+    if (expected.length !== b.dates.length || expected.some((d, i) => d !== b.dates[i])) {
+      const missing = expected.find((d) => !b.dates.includes(d));
+      structuralError = `Còn đêm ${missing ? fmtD(missing) : ""} chưa chọn — các đoạn phải nối liền nhau, không có khoảng trống giữa kỳ ở. Tick lại đêm đó, hoặc bỏ tick các đêm phía sau để giảm ngày ở.`;
+    }
   }
+  for (let i = 1; i < draftBlocks.length; i++) {
+    if (draftBlocks[i].checkIn !== draftBlocks[i - 1].checkOut) {
+      const missing = draftBlocks[i - 1].checkOut;
+      structuralError = `Còn đêm ${fmtD(missing)} chưa chọn — các đoạn phải nối liền nhau, không có khoảng trống giữa kỳ ở. Tick lại đêm đó, hoặc bỏ tick các đêm phía sau để giảm ngày ở.`;
+    }
+  }
+  const newStayCheckIn = draftBlocks[0].checkIn;
+  const newStayCheckOut = draftBlocks[draftBlocks.length - 1].checkOut;
+  const addedNights = selected.filter((d) => !nights.includes(d));
+  const removedNights = nights.filter((d) => !selected.includes(d));
   const retainedIds = new Set(draftBlocks.map((b) => b.segmentId).filter((x): x is string => !!x));
   const removedIds = segments.filter((s) => !retainedIds.has(s.id)).map((s) => s.id);
   const blocks: QuickEditBlock[] = draftBlocks.map((b) => ({
@@ -102,7 +125,8 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
   const keeperByRemoved: Record<string, string> = {};
   for (const id of removedIds) {
     const seg = segmentById.get(id);
-    const keeper = (seg ? blockByDate.get(seg.checkIn) : undefined) ?? blocks[blocks.length - 1];
+    const keeper = (seg ? blockByDate.get(seg.checkIn)
+      ?? blocks.find((b) => b.checkOut > seg.checkIn) : undefined) ?? blocks[blocks.length - 1];
     if (seg && keeper) keeperByRemoved[id] = keeper.id;
   }
   // FREEZE1-20261217: ngay trong khoang trong / ngoai ky o khong co chu
@@ -113,24 +137,37 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
     if (!owner || !block) return true;
     return block.id !== owner.id || block.roomTypeId !== owner.roomTypeId;
   };
-  const changed = removedIds.length > 0 || blocks.some((b) => {
+  const identicalSingle = blocks.length === 1 && segments.length === 1
+    && blocks[0].checkIn === segments[0].checkIn && blocks[0].checkOut === segments[0].checkOut
+    && blocks[0].roomTypeId === segments[0].roomTypeId
+    && blocks[0].roomNumber === (segments[0].roomNumbers[0] ?? "");
+  const changed = !identicalSingle && (addedNights.length > 0 || removedNights.length > 0
+    || removedIds.length > 0 || blocks.some((b) => {
     const seg = b.segmentId ? segmentById.get(b.segmentId) : undefined;
     return !seg || b.checkIn !== seg.checkIn || b.checkOut !== seg.checkOut
       || b.roomTypeId !== seg.roomTypeId || b.roomNumber !== (seg.roomNumbers[0] ?? "");
-  });
+  }));
   const preview: QuickEditPreview = { ...base, blocks, removedIds, keeperByRemoved, changed };
-  if (!changed) return preview;
+  if (!changed) return structuralError ? { ...preview, error: structuralError } : preview;
   if (segments.some((s) => isTrueChannelBooking(s)))
-    return { ...preview, error: `Đơn kênh ${getChannelName(segments[0].channelCode)} không tách/gộp/đổi loại phòng trong PMS — sửa trên kênh rồi kéo revision về; trong PMS chỉ gán phòng vật lý cùng loại.` };
+    return { ...preview, error: `Đơn kênh ${getChannelName(segments[0].channelCode)} không tách/gộp/đổi loại phòng/gia hạn/giảm đêm trong PMS — sửa trên kênh rồi kéo revision về; trong PMS chỉ gán phòng vật lý cùng loại.` };
   if (segments.some((s) => s.roomNumbers.length > 1))
     return { ...preview, error: "Đoạn nhiều phòng chưa Quick Edit tách kỳ được — mỗi phòng cần là 1 đơn riêng rồi tách từng đơn." };
-  if (nights.length < 2 && segments.length < 2)
-    return { ...preview, error: "Đơn chỉ có 1 đêm — không tách kỳ được." };
   const originalPlan = opts.plans.find((p) => p.id === segments[0].ratePlanId);
   if (!originalPlan) return { ...preview, error: "Không tìm thấy gói giá của đơn này — không tính được tiền các đoạn." };
 
   const inHouse = segments.find((s) => s.status === "in_house");
   const lockedBefore = inHouse ? minSplitDate(inHouse, opts.businessDate, opts.today) : stayCheckIn;
+  // AUDIT1238-20261222: dem gia han khong duoc nam o qua khu/ngay da chot
+  // kiem dem; khach dang o khong nhan phong som hon ngay den cu.
+  const earliestAdded = opts.businessDate && opts.businessDate > opts.today ? opts.businessDate : opts.today;
+  const pastAdded = addedNights.find((d) => d < earliestAdded);
+  if (pastAdded)
+    return { ...preview, error: `Đêm ${fmtD(pastAdded)} đã qua / đã chốt kiểm đêm — không gia hạn ngược về đêm đó được.` };
+  if (inHouse && newStayCheckIn < stayCheckIn)
+    return { ...preview, error: "Khách đang ở — không đổi ngày đến sớm hơn được; chỉ gia hạn thêm đêm ở cuối hoặc tách các đêm còn lại." };
+  if (inHouse && removedNights.some((d) => d < lockedBefore))
+    return { ...preview, error: `Đêm trước ${fmtD(lockedBefore)} khách đã ở/đã chốt — không giảm/bỏ các đêm đó được.` };
   for (const seg of segments) {
     if (terminal(seg.status) && (removedIds.includes(seg.id)
       || blocks.some((b) => b.id === seg.id && (b.checkIn !== seg.checkIn || b.checkOut !== seg.checkOut
@@ -222,7 +259,11 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
     if (blockChanged) {
       for (const d of b.dates) {
         const owner = ownerByDate.get(d);
-        if (!owner || b.roomTypeId === owner.roomTypeId) continue;
+        // AUDIT1238-20261222: dem gia han (chua co chu) kiem ton/dong ban
+        // nhu dem doi loai; dem cu giu nguyen loai thi khong chan nguoc.
+        if (owner && b.roomTypeId === owner.roomTypeId) continue;
+        if (opts.restrictions[`${plan.id}|${d}`]?.stopSell)
+          return { ...preview, error: `Đêm ${fmtD(d)} đang đóng bán theo gói giá này — mở bán lại ở Lịch giá hoặc chọn loại phòng khác.` };
         // FREEZE1-20261217: dong ban (stop-sell) lam roomsLeftOn tra 0
         // nen kiem tra left < 0 khong bat duoc — chan thang o day.
         if (inventoryBlockOn(opts.availData.invBlocks, segments[0].channelCode, b.roomTypeId, d))
@@ -241,18 +282,37 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
         if (!fits.ok) return { ...preview, error: fits.error ?? `Phòng ${b.roomNumber} không dùng được.` };
       }
       const boundaryChanged = !seg || b.checkIn !== seg.checkIn || b.checkOut !== seg.checkOut || b.roomTypeId !== seg.roomTypeId;
-      if (boundaryChanged && b.checkIn > stayCheckIn) {
-        const arr = arrivalError(opts.restrictions, plan.id, b.checkIn);
+      // AUDIT1238-20261222: CTA chan ngay den MOI (gia han ve truoc/giam
+      // dem dau), CTD chan ngay di MOI (gia han them/giam dem cuoi);
+      // ngay den/di cu giu nguyen thi khong chan nguoc.
+      if (boundaryChanged && (b.checkIn > newStayCheckIn || b.checkIn !== stayCheckIn)) {
+        const arr = arrivalError(opts.restrictions, plan.id, b.checkIn,
+          b.checkIn === newStayCheckIn ? stayCheckIn : undefined);
         if (arr) return { ...preview, error: arr };
       }
-      if (boundaryChanged && b.checkOut < stayCheckOut) {
-        const dep = departureError(opts.restrictions, plan.id, b.checkOut, stayCheckOut);
+      if (boundaryChanged && (b.checkOut < newStayCheckOut || b.checkOut !== stayCheckOut)) {
+        const dep = departureError(opts.restrictions, plan.id, b.checkOut,
+          b.checkOut === newStayCheckOut ? stayCheckOut : undefined);
         if (dep) return { ...preview, error: dep };
       }
       if (boundaryChanged) {
-        const stayErr = stayLengthError(opts.restrictions, plan.id, b.checkIn, nightsBetween(stayCheckIn, stayCheckOut));
+        const stayErr = stayLengthError(opts.restrictions, plan.id, b.checkIn, selected.length);
         if (stayErr) return { ...preview, error: stayErr };
       }
+    }
+  }
+  // AUDIT1238-20261222: don dai han doi ngay den (gia han ve truoc hoac
+  // giam dem dau) van can phong trong 1 ngay truoc ngay nhan moi.
+  if (segments.some((seg) => seg.isLongStay) && newStayCheckIn !== stayCheckIn && !inHouse) {
+    const bufferDay = addDays(newStayCheckIn, -1);
+    const first = blocks[0];
+    const room = first.roomNumber ? opts.rooms.find((x) => x.number === first.roomNumber) : undefined;
+    if (room) {
+      const buffer = roomFits(dataWithoutSelf, room, first.roomTypeId, bufferDay, newStayCheckIn, segments[0].id);
+      if (!buffer.ok)
+        return { ...preview, error: `Đơn dài hạn cần phòng ${room.number} trống 1 ngày trước khi nhận (${fmtD(bufferDay)}) — ${buffer.error ?? ""}` };
+    } else if (roomsLeftOn(dataWithoutSelf, first.roomTypeId, bufferDay, segments[0].channelCode) < 1) {
+      return { ...preview, error: `Đơn dài hạn cần phòng trống 1 ngày trước khi nhận — loại phòng này đã hết đêm ${fmtD(bufferDay)}.` };
     }
   }
   if (blocks.some((b, i) => i > 0 && b.roomTypeId === blocks[i - 1].roomTypeId
@@ -260,8 +320,7 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
     return { ...preview, error: "Hai đoạn kề nhau cùng loại và cùng phòng thì không cần tách — đổi phòng cho đoạn sau hoặc Remove để gộp lại." };
 
   // Gia tung dem: dem giu loai cu theo gia DA CHOT; dem doi loai theo
-  // goi loai moi; dem cua doan bi Remove tra ve doan giu lai neo theo
-  // tong da chot cua doan bi Remove (ti le gia goi), nhu gop doan cu.
+  // goi loai moi (ke ca dem cua doan bi Remove tra ve doan giu lai).
   const bookedBySegment = new Map<string, ReturnType<typeof bookedNightlyRoomPrices>>();
   for (const seg of segments) {
     const plan = opts.plans.find((p) => p.id === seg.ratePlanId) ?? originalPlan;
@@ -281,7 +340,18 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
     const fees = extraFeesPerNight(plan, adults, children).total;
     for (const d of b.dates) {
       const owner = ownerByDate.get(d);
-      if (!owner) return { ...preview, error: `Đêm ${fmtD(d)} không thuộc kỳ ở này — tải lại Lịch phòng rồi Quick Edit lại.` };
+      // AUDIT1238-20261222: dem gia han tinh gia goi cua loai phong doan
+      // do (ke ca Override — chua co gia da chot de giu); dem bi bo tick
+      // khong con trong tong. Dem cu giu gia da chot nhu truoc.
+      if (!owner) {
+        const room = planNightly(plan, d);
+        if (room == null)
+          return { ...preview, error: `Chưa có giá đêm ${fmtD(d)} của loại phòng ${opts.typeNames[b.roomTypeId] ?? b.roomTypeId} — nhập giá ở Lịch giá rồi Quick Edit lại.` };
+        b.nightlyRates[d] = room;
+        b.nightlyTotals[d] = room + fees;
+        b.totalAmount += room + fees;
+        continue;
+      }
       const booked = bookedBySegment.get(owner.id) as ReturnType<typeof bookedNightlyRoomPrices>;
       const bookedRoom = booked.perNight.find((n) => n.date === d)?.price ?? null;
       let room: number | null;
@@ -295,14 +365,13 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
         room = bookedRoom;
         fee = booked.feesPerNight;
       } else {
-        const full = planNightly(plan, d);
-        const keeper = b.segmentId ? segmentById.get(b.segmentId) : undefined;
-        if (full != null && bookedRoom != null && removedIds.includes(owner.id)
-          && keeper && b.roomTypeId === keeper.roomTypeId) {
-          const ownerPlan = opts.plans.find((p) => p.id === owner.ratePlanId) ?? originalPlan;
-          const ownerNow = planNightly(ownerPlan, d);
-          room = ownerNow && ownerNow > 0 ? roundMoney(full * bookedRoom / ownerNow, opts.currency) : full;
-        } else room = full;
+        // AUDIT1236-20261222: "Ap gia loai phong moi" = gia goi loai moi
+        // cua dem do (Cloudbeds Apply new rate). Khong neo theo ti le
+        // gia da chot/gia hien tai cua doan bi Remove: doan sau tung
+        // Override 890.000 trong khi goi Deluxe 1.271.000 thi dem tra
+        // ve Standard bi tinh 790.000 x 890.000 / 1.271.000 = 553.186.
+        // Muon giu tong cu thi chon Override o tren.
+        room = planNightly(plan, d);
       }
       if (room == null)
         return { ...preview, error: `Chưa có giá đêm ${fmtD(d)} của loại phòng ${opts.typeNames[b.roomTypeId] ?? b.roomTypeId} — nhập giá ở Lịch giá rồi Quick Edit lại.` };
@@ -353,6 +422,7 @@ export function previewQuickEdit(opts: Opts, idByRowKey: Record<string, string> 
   const transferred = segments.reduce((a, s) => a + (s.transferredAmount ?? 0), 0);
   return {
     ...preview, newTotal, balance: newTotal + extras + roomExclusive - paid - transferred,
+    ...(structuralError ? { error: structuralError } : {}),
   };
 }
 
@@ -378,7 +448,7 @@ export async function saveQuickEdit(opts: Opts & {
       ?? `QE${hashOf(`${opts.idempotencyKey}|${row.key}`).toUpperCase().padEnd(8, "0").slice(0, 8)}`;
   const preview = previewQuickEdit(opts, idByRowKey);
   if (preview.error) throw new Error(preview.error);
-  if (!preview.changed) throw new Error("Chưa thay đổi gì — ADD SPLIT, Remove, chuyển đêm hoặc đổi loại/phòng rồi SAVE UPDATES.");
+  if (!preview.changed) throw new Error("Chưa thay đổi gì — tick thêm/bỏ tick đêm, ADD SPLIT, Remove, chuyển đêm hoặc đổi loại/phòng rồi SAVE UPDATES.");
   const segments = opts.segments;
   const { blocks, removedIds, keeperByRemoved } = preview;
   const segmentById = new Map(segments.map((s) => [s.id, s]));
@@ -505,7 +575,9 @@ export async function saveQuickEdit(opts: Opts & {
   if (error) throw new Error(error.message);
   const result = data as { ok?: boolean } | null;
   if (!result?.ok) throw new Error("Quick Edit chưa lưu được — tải lại Lịch phòng rồi thử lại.");
-  queueChannexDates(stayDates(segments[0].checkIn, segments[segments.length - 1].checkOut));
+  // AUDIT1238-20261222: dong bo Channex ca dem gia han lan dem da giam.
+  queueChannexDates([...stayDates(segments[0].checkIn, segments[segments.length - 1].checkOut),
+    ...blocks.flatMap((b) => b.dates)]);
   const reservations: Reservation[] = blocks.map((b, i) => {
     const seg = (b.segmentId ? segmentById.get(b.segmentId) : undefined) ?? segments[0];
     return {
