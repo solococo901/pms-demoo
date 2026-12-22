@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1254-20261222 — ghi tien phai thu chi offline, khong the.
 // CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // MVP1B-20261218 — phan biet no khach bo di va no phat sinh sau tra phong.
 // NOMINUS2-20261217 — thu go dau tru: o do, khoa ghi tien toi khi xoa trong o.
@@ -25,6 +26,7 @@ import { validatePayment } from "@/lib/booking-rules";
 import { useToast } from "@/components/Toast";
 import { useCurrentRole } from "@/lib/current-role";
 import ConfirmDialog from "@/components/ConfirmDialog";
+import { offlinePaymentMethods } from "@/components/AddPaymentDrawer"; // AUDIT1254
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -66,7 +68,7 @@ export default function ReceivablesPage() {
   const [payAmount, setPayAmount] = useState(0);
   const [payAmountText, setPayAmountText] = useState(""); // FREEZE3FIX: khong cho nhap dau tru
   const setPayAmountBoth = (v: number) => { setPayAmount(v); setPayAmountText(v ? String(v) : ""); };
-  const [payMethod, setPayMethod] = useState("bank_transfer_custom");
+  const [payMethod, setPayMethod] = useState(""); // AUDIT1254 Select...
   // FIN1 — phuong thuc thanh toan (bang payment_methods) + tien te.
   const [payMethods, setPayMethods] = useState<PaymentMethod[]>([]);
   const [currency, setCurrency] = useState("VND");
@@ -165,7 +167,7 @@ export default function ReceivablesPage() {
 
   async function recordArPayment(entry: ArEntry) {
     const remaining = entry.amount - entry.paidAmount;
-    if (payMethod === "direct_bill") { showToast("“Công nợ” không phải tiền đã thu — chọn hình thức thu thật.", "error"); return; }
+    if (!offlinePaymentMethods(payMethods, entry.debtorType !== "guest").some((m) => m.code === payMethod)) { showToast("Chọn hình thức thu offline (tiền mặt/chuyển khoản) — không trừ thẻ.", "error"); return; } // AUDIT1254
     if (minus.minusAttempt || isNegativeMoneyText(payAmountText)) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; }
     if (payAmount <= 0) return;
     // MVP1B-20261218: kenh tra du so goc sau dieu chinh giam thi phan
@@ -324,17 +326,17 @@ export default function ReceivablesPage() {
                               {payingId === e.id ? (
                                 <>
                                   <span><input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={payAmountText} aria-invalid={minus.minusAttempt || isNegativeMoneyText(payAmountText)} onChange={(ev) => { const t = moneyInputText(ev.target.value, currency); setPayAmountText(t); setPayAmount(parseMoneyInput(t, currency)); }} placeholder="Số tiền trả" className={`w-28 rounded-lg border px-2 py-2 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(payAmountText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />{(minus.minusAttempt || isNegativeMoneyText(payAmountText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</span>
-                                  <select value={payMethod} onChange={(ev) => setPayMethod(ev.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none">
-                                    {payMethods.filter((m) => m.code !== "direct_bill" && m.name.trim().toLowerCase() !== "công nợ" && m.active && m.displayPms && (acceptCards || m.kind !== "card_brand") && (e.debtorType === "guest" || isChannelPayMethod(m))).map((m) => (
+                                  <select value={payMethod} onChange={(ev) => setPayMethod(ev.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none"><option value="">Select...</option>
+                                    {offlinePaymentMethods(payMethods, e.debtorType !== "guest").map((m) => (
                                       <option key={m.code} value={m.code}>{m.name}</option>
                                     ))}
                                   </select>
-                                  <button onClick={() => recordArPayment(e)} disabled={minus.minusAttempt || isNegativeMoneyText(payAmountText)} className="cb-btn-primary px-3 py-2 text-sm disabled:opacity-50">Ghi tiền</button>
+                                  <button onClick={() => recordArPayment(e)} disabled={minus.minusAttempt || isNegativeMoneyText(payAmountText) || !payMethod || payAmount <= 0} className="cb-btn-primary px-3 py-2 text-sm disabled:opacity-50">Ghi tiền</button>
                                   <button onClick={() => { minus.reset(); setPayingId(null); setPayAmountBoth(0); }} className="cb-btn-ghost px-3 py-2 text-sm">Đóng</button>
                                 </>
                               ) : (
                                 <>
-                                  <button onClick={() => { minus.reset(); intentKeys.current["pay:"+e.id] = folioIdempotencyKey(); setPayingId(e.id); setPayAmountBoth(Math.max(0, e.amount - e.paidAmount)); const methods = payMethods.filter((m) => m.code !== "direct_bill" && m.active && m.displayPms && (acceptCards || m.kind !== "card_brand")); const preferred = e.debtorType === "guest" ? (methods.find((m) => m.code === "cash") ?? methods[0]) : methods.find((m) => isChannelPayMethod(m)); if (preferred) setPayMethod(preferred.code); }} className="cb-btn-ghost px-3 py-2 text-sm">{e.debtorType === "guest" ? "Ghi tiền khách trả nợ" : "Ghi tiền kênh trả"}</button>
+                                  <button onClick={() => { minus.reset(); intentKeys.current["pay:"+e.id] = folioIdempotencyKey(); setPayingId(e.id); setPayAmountBoth(Math.max(0, e.amount - e.paidAmount)); setPayMethod(""); }} className="cb-btn-ghost px-3 py-2 text-sm">{e.debtorType === "guest" ? "Ghi tiền khách trả nợ" : "Ghi tiền kênh trả"}</button>
                                   {e.debtorType === "guest" && !isPostCheckoutGuest(e) && (decisionId === e.id ? (<>
                                     <select value={decision} onChange={(ev) => setDecision(ev.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none">
                                       <option value="guest_still_liable">Khách vẫn chịu trách nhiệm trả</option>

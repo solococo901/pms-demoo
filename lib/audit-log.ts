@@ -1,3 +1,4 @@
+// AUDIT1243-20261222 — them action booking_dragged (keo-tha Lich phong).
 // PROPPERM2-20261221 — them action hotel_roles_updated (doi phan quyen tung toa).
 // CURR3-20261218 — them action currency_changed (doi tien te khach san).
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
@@ -14,6 +15,7 @@ export type AuditAction =
   | "booking_checked_in"
   | "booking_checked_out"
   | "booking_updated"
+  | "booking_dragged" // keo-tha tren Lich phong: gan/doi phong, doi ngay, doi loai (AUDIT1243)
   | "booking_upgraded"
   | "booking_extended"
   | "booking_pulled"

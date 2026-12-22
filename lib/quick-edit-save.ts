@@ -1,3 +1,4 @@
+// AUDIT1243-20261222 — auditDetails keo-tha gop vao Activity khi SAVE.
 // AUDIT1238-20261222 — Quick Edit gia han/giam dem nhu Cloudbeds: tick them
 // dem ngoai ky o = gia han (gia goi), bo tick dem dau/cuoi = giam (tru gia
 // da chot); dem het phong/dong ban bam khong an o hop thoai.
@@ -441,6 +442,7 @@ const hashOf = (s: string) => {
 };
 export async function saveQuickEdit(opts: Opts & {
   idempotencyKey: string; summary: string; stableIds?: QuickEditStableIds;
+  auditDetails?: Record<string, unknown>; // AUDIT1243: nguon keo-tha + cu/moi
 }): Promise<QuickEditSaveResult> {
   const idByRowKey: Record<string, string> = {};
   for (const row of opts.rows) if (!row.segmentId && row.dates.length > 0)
@@ -536,7 +538,8 @@ export async function saveQuickEdit(opts: Opts & {
     hotelId: opts.hotelId,
     summary: opts.summary,
     details: {
-      via: "quick_edit", priceMode: opts.priceMode ?? "new", splitStayId, oldTotal: preview.oldTotal,
+      ...(opts.auditDetails ?? {}),
+      via: opts.auditDetails?.via ?? "quick_edit", priceMode: opts.priceMode ?? "new", splitStayId, oldTotal: preview.oldTotal,
       newTotal: preview.newTotal, removedIds,
       blocks: blocks.map((b) => ({
         id: b.id, checkIn: b.checkIn, checkOut: b.checkOut, roomTypeId: b.roomTypeId,

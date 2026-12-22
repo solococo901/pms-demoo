@@ -1,3 +1,4 @@
+// AUDIT1251-20261222 — ton Channex tru ca Blocked Dates lan Out of Service.
 // CHANCERT5-20261221 — dedupe theo nen da gui tich luy tung truong + nhan sending ket.
 // CHANCERT4-20261221 — gop tung truong moi khoa, khong mat luu cu; dedupe tung truong da gui.
 // CHANCERT1-20261221 — nen ngay lien tiep gia tri giong nhau thanh date_from/date_to, gom 1 lenh.
@@ -221,7 +222,7 @@ export async function computeChannexValues(
   const activeRes = (resRes.data ?? []).filter(
     (r) => r.status === "pending" || r.status === "confirmed" || r.status === "in_house"
   );
-  const oooBlocks = (blocksRes.data ?? []).filter((b) => b.kind === "out_of_order");
+  const roomBlocks = blocksRes.data ?? []; // AUDIT1251: ca 2 loai chan deu tru ton Channex nhu Cloudbeds
   const invBlocks = invRes.data ?? [];
 
   const planRows = plansRes.data ?? [];
@@ -310,7 +311,7 @@ export async function computeChannexValues(
               (r) =>
                 r.room_type_id === t.id &&
                 r.housekeeping_status !== "out_of_order" &&
-                !oooBlocks.some(
+                !roomBlocks.some(
                   (b) => b.room_number === r.number && b.from_date <= date && date <= b.to_date
                 )
             ).length;

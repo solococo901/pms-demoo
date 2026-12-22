@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1243-20261222 — nhan Keo tha don/tach ky/chuyen phong trong nhat ky.
 // PROPPERM2-20261221 — nhan nhat ky doi phan quyen tung toa.
 // EMAIL1-20261216 — nhan nhat ky email.
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
@@ -21,6 +22,11 @@ const ACTION_LABELS: Record<string, string> = {
   booking_checked_out: "Trả phòng",
   email_sent: "Gửi email",
   booking_updated: "Đổi trạng thái",
+  booking_dragged: "Kéo thả đơn",
+  booking_split: "Tách kỳ / Quick Edit",
+  booking_combined: "Gộp đoạn tách kỳ",
+  room_moved: "Chuyển phòng",
+  currency_changed: "Đổi tiền tệ khách sạn",
   booking_upgraded: "Nâng hạng phòng",
   booking_extended: "Gia hạn → đơn mới",
   booking_pulled: "Kéo đơn từ kênh",

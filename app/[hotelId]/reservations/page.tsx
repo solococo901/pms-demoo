@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1254-20261222 — + Thu tien mo Add Payment offline dung chung.
 // AUDIT1226-20261221 — don tren 14 dem: gop thang thu gon mac dinh, bam moi mo tung dem (mau AUDIT1225).
 // STOPLOAD1-20261219 — loader nap stop_sell theo goi, chan tao/sua/gia han/dat online dem dong ban.
 // MVP1B-20261218 — tien thua theo nguon, lien ket don gia han, chuyen no khach phat sinh sau tra phong sang phai thu.
@@ -63,6 +64,7 @@ import { adjustedExtrasDue, earlyCheckoutLabel, syncAssignmentCheckout, adjusted
 import { DatePicker } from "@/components/DatePicker";
 import { GuestTagChips } from "@/components/GuestTagChips";
 import EditReservation, { type EditReservationDraft } from "@/components/EditReservation";
+import AddPaymentDrawer, { offlinePaymentMethods } from "@/components/AddPaymentDrawer"; // AUDIT1254
 import { useCurrentRole } from "@/lib/current-role";
 import { IconDownload, IconFileText, IconLock, IconLockOpen, IconPrinter, IconReceipt, IconSearch, IconSliders } from "@/components/icons";
 import {
@@ -96,6 +98,7 @@ import {
   transferableAmount,
   extensionSourceId, // MVP1B-20261218
   validateEdit,
+  validatePayment, // AUDIT1254
   validateExtend,
   isTrueChannelBooking, // CASE28FIX-20261214
   assignedRoomConflictError, // CASE20FIX2-20261213
@@ -263,6 +266,19 @@ export default function ReservationsPage() {
   // FIN2 — ten nguon dat phong (de hien o cot Kênh).
   const [sourceNames, setSourceNames] = useState<Map<string, string>>(new Map());
   const [transferring, setTransferring] = useState(false);
+  // AUDIT1254: Add Payment offline tu panel
+  const [payOpen, setPayOpen] = useState(false);
+  const [payFolioId, setPayFolioId] = useState("default");
+  const [payRoom, setPayRoom] = useState("");
+  const [payAmount, setPayAmount] = useState(0);
+  const [payAmountText, setPayAmountText] = useState("");
+  const [payMethod, setPayMethod] = useState("");
+  const [payNote, setPayNote] = useState("");
+  const [payDate, setPayDate] = useState("");
+  const [paySource, setPaySource] = useState<"channel" | "counter">("channel");
+  const [payBusy, setPayBusy] = useState(false);
+  const [businessDate, setBusinessDate] = useState<string | null>(null);
+  const payIntentKey = useRef("");
   const transferIntentKey = useRef(""); // FREEZE1-20261217
   const [currency, setCurrency] = useState("VND"); // FOLIOFIX4-20261216
   const [arEntries, setArEntries] = useState<{ id: string; reservationId: string; amount: number; status: string; debtorType?: string; folioId?: string; folioName?: string }[]>([]); // FOLIOFIX4-20261216
@@ -422,6 +438,54 @@ export default function ReservationsPage() {
       : detail.totalAmount > 0 ? roundMoney((roomExcTotal * room) / detail.totalAmount, currency) : 0;
     return room + charges + folioServiceVatTotal(items) + roomExc - paid - transferredHere; // FOLIOFIX4-20261216
   };
+  // AUDIT1254: Add Payment offline — cung han muc/kiem tra/RPC voi Folio chi tiet.
+  const payIsChannel = !!isChannelPay && paySource !== "counter";
+  const payCapFor = (fid: string, source: "channel" | "counter") => isChannelPay && payBreakdown
+    ? (source === "channel" ? payBreakdown.channelRecordable : Math.min(Math.max(0, folioBalance(fid)), payBreakdown.deskCollectible))
+    : Math.max(0, folioBalance(fid));
+  const payCap = payCapFor(payFolioId, paySource);
+  const offlinePayMethods = offlinePaymentMethods(payMethods, payIsChannel);
+  function openAddPayment() {
+    if (!detail) return;
+    const fid = folioList.find((f) => folioBalance(f.id) > 0)?.id ?? firstFolioId;
+    const source = isChannelPay ? "channel" : "counter";
+    setPayFolioId(fid); setPaySource(source); setPayRoom(detail.roomNumbers[0] ?? "");
+    const cap = payCapFor(fid, source); setPayAmount(cap); setPayAmountText(cap ? String(cap) : "");
+    setPayMethod(""); setPayNote(""); setPayDate(businessDate ?? (todayStr || localToday()));
+    payIntentKey.current = folioIdempotencyKey(); setPayOpen(true);
+  }
+  async function submitAddPayment() {
+    if (!detail || payBusy) return;
+    const fb = folioBalance(payFolioId);
+    const check = validatePayment(payAmount, payCap, currency);
+    if (!check.ok) { showToast(`Folio ${folioNameOf(payFolioId)}: ${payIsChannel ? `Kênh còn ghi nhận được tối đa ${fmtM(payCap)}.` : check.error ?? "Có lỗi xảy ra."}`, "error"); return; }
+    if (!offlinePayMethods.some((m) => m.code === payMethod)) { showToast("Chọn Payment method offline (tiền mặt/chuyển khoản) — Add Payment không trừ thẻ.", "error"); return; }
+    if (payDate > (todayStr || localToday())) { showToast("Ngày ghi không được sau hôm nay.", "error"); return; }
+    if (businessDate !== null && payDate < businessDate) { showToast(`Ngày ghi ${fmtDate(payDate)} đã chốt kiểm đêm — chọn ngày làm việc hiện tại ${fmtDate(businessDate)}.`, "error"); return; }
+    if (payIsChannel && payAmount > fb && !(await askConfirm(`Ghi nhận tiền kênh ${fmtM(payAmount)} trong khi Folio chỉ còn nợ ${fmtM(Math.max(0, fb))}: phần thừa ${fmtM(payAmount - Math.max(0, fb))} sẽ hiện là tiền thừa chờ xử lý, không hoàn cho khách tại quầy. Tiếp tục?`, "Ghi đủ tiền kênh"))) return;
+    if (isChannelPay && !payIsChannel && !(await askConfirm(`Thu tại quầy ${fmtM(payAmount)} — chỉ là tiền dịch vụ/phát sinh, KHÔNG phải tiền phòng (tiền phòng do ${getChannelName(detail.channelCode)} thu hộ). Đúng thì xác nhận.`, "Đúng, thu tiền phát sinh"))) return;
+    const recentSame = detailExtras.some((f) => !f.voided && !f.transferId && f.amount > 0 && (f.kind === "payment" || (!f.kind && f.method))
+      && (f.folioId ?? firstFolioId) === payFolioId && Math.abs(f.amount - payAmount) < 0.01 && f.method === payMethod && f.date === payDate
+      && (f.paymentSource ?? (f.label.startsWith("Kênh trả tiền") ? "channel" : "counter")) === (payIsChannel ? "channel" : "counter")
+      && (f.note ?? "").trim() === payNote.trim() && f.createdAt && Date.now() - new Date(f.createdAt).getTime() < 10_000);
+    if (recentSame && !(await askConfirm(`Vừa ghi một khoản thu giống hệt ${fmtM(payAmount)} vào ${folioNameOf(payFolioId)} cách đây chưa đầy 10 giây. Ghi thêm một khoản nữa?`, "Đúng, ghi thêm khoản nữa"))) return;
+    setPayBusy(true);
+    try {
+      const { result, error } = await callFolioRpc("folio_post_payment_atomic", {
+        idempotencyKey: payIntentKey.current, reservationId: detail.id, folioId: payFolioId,
+        amount: payAmount, method: payMethod, source: payIsChannel ? "channel" : "counter",
+        date: payDate || localToday(), note: payNote.trim() || null,
+        roomNights: roomNights.map((n) => ({ date: n.date, price: n.price })),
+      });
+      if (error || !result) { showToast("Ghi nhận thanh toán không thành công: " + (error ?? "không có kết quả"), "error"); return; }
+      const items = [...(result.item ? [result.item] : []), ...(result.items ?? [])];
+      if (items.length > 0) setFolioItems((prev) => { const byId = new Map(prev.map((f) => [f.id, f])); for (const it of items) byId.set(it.id, it); return [...byId.values()]; });
+      if (typeof result.paidAmount === "number") setReservations((prev) => prev.map((r) => (r.id === detail.id ? { ...r, paidAmount: result.paidAmount as number } : r)));
+      setPayOpen(false);
+      showToast(payIsChannel ? `Đã ghi nhận tiền kênh trả ${fmtM(payAmount)} (${paymentMethodName(payMethods, payMethod)}).` : `Đã ghi nhận thanh toán ${fmtM(payAmount)} (${paymentMethodName(payMethods, payMethod)}).`, "success");
+      await loadDetailActivity(detail.id);
+    } finally { setPayBusy(false); }
+  }
   const pendingNights = roomNights.filter((n) => n.date >= (todayStr || localToday()));
   const postedNights = roomNights.filter((n) => n.date < (todayStr || localToday()));
   const pendingTotal = pendingNights.reduce((a, n) => a + (n.price ?? 0), 0);
@@ -550,6 +614,7 @@ export default function ReservationsPage() {
         isDefault: !!r.is_default, sortOrder: Number(r.sort_order ?? 0),
       }));
       setPayMethods(pmRows.length > 0 ? pmRows : DEFAULT_PAYMENT_METHODS);
+      supabase.from("hotels").select("business_date").eq("id", HOTEL_ID).maybeSingle().then(({ data }) => { if (data) setBusinessDate((data.business_date as string | null) ?? null); }); // AUDIT1254
       // FIN2 — ten nguon (chua chay SQL / chua co nguon thi map trong).
       if (!srcRes.error) {
         const map = new Map<string, string>();
@@ -1854,7 +1919,7 @@ export default function ReservationsPage() {
                         <div className="text-lg font-bold text-ink">{fmtM(Math.abs(balance))}</div>
                         <div className="text-xs text-muted">{balance < 0 ? "Thừa tiền chờ xử lý" : detail.status === "checked_out" && detail.paymentCollector === "channel_collect" && payBreakdown && payBreakdown.deskDue <= 0 && payBreakdown.channelRoomDue > 0 ? "Kênh còn phải trả" : "Còn nợ"} · Đã thu {fmtM(detail.paidAmount)} / Tổng {fmtM(totalDue)}</div>
                       </div>
-                      <button onClick={() => setDetailTab("folio")} className="shrink-0 rounded-full border border-primary px-3 py-1.5 text-xs font-semibold text-primary hover:bg-primary-soft">+ Thu tiền</button>
+                      <button onClick={openAddPayment} className="shrink-0 rounded-full border border-primary px-3 py-1.5 text-xs font-semibold text-primary transition hover:bg-primary-soft active:scale-[0.96]">+ Thu tiền</button>
                     </div>
                   </div>
 
@@ -2006,7 +2071,7 @@ export default function ReservationsPage() {
 
                 <div className="mt-3">
                   <button onClick={() => router.push(`/${HOTEL_ID}/reservations/${detail.id}`)} className="cb-btn-ghost px-3 py-2 text-sm">Mở Folio ở trang chi tiết →</button>
-                  <p className="mt-1 text-xs text-muted">Thu tiền / hoàn tiền / điều chỉnh / doanh thu phòng làm ở trang chi tiết (nút ADD/REFUND PAYMENT và ADD/ADJUST CHARGE).</p>
+                  <p className="mt-1 text-xs text-muted">Thu tiền offline bằng nút + Thu tiền; hoàn tiền / điều chỉnh / doanh thu phòng làm ở trang chi tiết.</p>
                 </div>
 
                 <div className="mt-3 space-y-1.5 border-t border-[var(--nui-bg)] pt-3">
@@ -2111,6 +2176,27 @@ export default function ReservationsPage() {
         </>
       )}
 
+      {payOpen && detail && (
+        <AddPaymentDrawer
+          guestName={detail.guestName} reservationId={detail.id}
+          rooms={detail.roomNumbers.length > 0 ? detail.roomNumbers.map((n) => ({ value: n, label: `${detail.guestName} - ${detail.id} · Phòng ${n}` })) : [{ value: "", label: `${detail.guestName} - ${detail.id} · Chưa gán phòng` }]}
+          roomValue={payRoom}
+          onRoomChange={(v) => { setPayRoom(v); const f = folioList.find((x) => x.name.includes(v)); if (v && f) { setPayFolioId(f.id); const cap = payCapFor(f.id, paySource); setPayAmount(cap); setPayAmountText(cap ? String(cap) : ""); } }}
+          folios={folioList} folioId={payFolioId}
+          onFolioChange={(v) => { setPayFolioId(v); const cap = payCapFor(v, paySource); setPayAmount(cap); setPayAmountText(cap ? String(cap) : ""); }}
+          balanceDue={folioBalance(payFolioId)} cap={payCap}
+          capHint={`Mặc định bằng ${isChannelPay && payBreakdown ? (payIsChannel ? "số tiền kênh còn ghi nhận được" : "phần phát sinh còn thu tại quầy") : "số còn nợ của folio"}: ${fmtM(payCap)}. Thu quá phần này thì bị chặn.`}
+          amount={payAmount} amountText={payAmountText}
+          onAmountChange={(a, t) => { setPayAmount(a); setPayAmountText(t); }}
+          methods={offlinePayMethods} method={payMethod} onMethodChange={setPayMethod}
+          note={payNote} onNoteChange={setPayNote}
+          date={payDate} businessDate={businessDate} onDateChange={setPayDate}
+          currency={currency} busy={payBusy}
+          warning={isChannelPay && paySource === "counter" ? `Không thu tiền phòng tại quầy — ${getChannelName(detail.channelCode)} đã thu hộ. Chỉ thu dịch vụ/phát sinh.` : null}
+          source={isChannelPay ? { value: paySource, channelLabel: `Kênh trả tiền phòng (chuyển khoản từ kênh) — ghi nhận được ${payBreakdown ? fmtM(payBreakdown.channelRecordable) : ""}`, counterLabel: `Khách trả tại quầy — chỉ dịch vụ/phát sinh, còn thu ${payBreakdown ? fmtM(payBreakdown.deskCollectible) : ""}`, onChange: (v) => { setPaySource(v); setPayMethod(""); const cap = payCapFor(payFolioId, v); setPayAmount(cap); setPayAmountText(cap ? String(cap) : ""); } } : null}
+          onClose={() => setPayOpen(false)} onSave={() => void submitAddPayment()}
+        />
+      )}
       {alertMsg && <AlertDialog message={alertMsg} onClose={() => setAlertMsg(null)} />}
       {earlyReq && <EarlyCheckoutDialog reservation={earlyReq.reservation} info={earlyReq.info} extrasDue={earlyReq.extrasDue} extrasDueKeep={earlyReq.extrasDueKeep} folioItems={withoutRetainedEarlyCheckoutItems(folioItems.filter((f) => f.reservationId === earlyReq.reservation.id), earlyReq.reservation.id)} currency={currency} onCancel={() => setEarlyReq(null)} onChoose={(c) => { const f=earlyReq.onChoose; setEarlyReq(null); f(c); }} />}
       {confirmReq && (

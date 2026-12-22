@@ -1,3 +1,5 @@
+// AUDIT1252-20261222 — Courtesy Hold chi trung khi cung phong; phong khac cung ngay van giu duoc.
+// AUDIT1251-20261222 — chan phong ca 2 loai (Blocked Dates/Phòng hỏng + Out of Service/Tạm đóng) deu tru ton + chan gan/nhan/giu nhu Cloudbeds.
 // AUDIT1223-20261221 — ban booking-rules dong bo wizard: co stopSellError + arrival/departureError.
 // STOPSYN1-20261219 — dong ban theo goi (rate_prices.stop_sell) chan tao/sua/gia han/keo-tha; don cu giu nguyen dem cu khong bi chan nguoc.
 // CURR3-20261218 — thue/chia tien/thong bao tien theo tien te khach san (VND nguyen, USD 2 le nua len).
@@ -174,7 +176,7 @@ export async function loadFreshAvailabilityData(
       .select("id, scope, channel_code, room_type_id, from_date, to_date, reason")
       .eq("hotel_id", hotelId).order("id", { ascending: true }).range(from, to)),
     page<Record<string, any>>((from, to) => supabase.from("room_holds")
-      .select("id, room_number, from_date, to_date, guest_name, guest_phone, reason, expires_at, status")
+      .select("id, room_number, from_date, to_date, guest_name, guest_phone, guest_email, reason, expires_at, status")
       .eq("hotel_id", hotelId).order("id", { ascending: true }).range(from, to)),
   ]);
   const err = res.error ?? rr.error ?? roomsRes.error ?? blocksRes.error ?? invRes.error ?? holdsRes.error;
@@ -202,7 +204,7 @@ export async function loadFreshAvailabilityData(
     })),
     blocks: blocksRes.data.map((b) => ({ id: b.id, roomNumber: b.room_number, from: b.from_date, to: b.to_date, kind: b.kind, reason: b.reason ?? "" })),
     invBlocks: invRes.data.map((b) => ({ id: b.id, scope: b.scope, channelCode: b.channel_code ?? undefined, roomTypeId: b.room_type_id, from: b.from_date, to: b.to_date, reason: b.reason ?? undefined })),
-    holds: holdsRes.data.map((h) => ({ id: h.id, roomNumber: h.room_number, from: h.from_date, to: h.to_date, guestName: h.guest_name ?? "", guestPhone: h.guest_phone ?? "", reason: h.reason ?? "", expiresAt: h.expires_at, status: h.status })),
+    holds: holdsRes.data.map((h) => ({ id: h.id, roomNumber: h.room_number, from: h.from_date, to: h.to_date, guestName: h.guest_name ?? "", guestPhone: h.guest_phone ?? "", guestEmail: h.guest_email ?? "", reason: h.reason ?? "", expiresAt: h.expires_at, status: h.status })),
     checkInTime,
   } };
 }
@@ -294,7 +296,7 @@ export function segmentsForWholeStayCancel(
 
 /**
  * Phong con trong cua 1 loai phong trong 1 dem (quy chung cho moi kenh):
- *   phong ban duoc = phong cua loai - phong hong dem do
+ *   phong ban duoc = phong cua loai - phong bi chan dem do (ca 2 loai chan)
  *   da dung = phong da gan thuoc loai + 1 cho moi don chua gan cua loai
  *   kenh bi dong ban loai nay dem nay -> 0
  * Am nghia la thua (don thua ra), phai hien so am de thay ro.
@@ -315,7 +317,7 @@ export function availabilityBreakdown(
   const { rooms, reservations, blocks, holds } = data;
   const roomsOfType = rooms.filter((r) => r.roomTypeId === roomTypeId);
   const sellable = roomsOfType.filter(
-    (r) => r.housekeepingStatus !== "out_of_order" && !roomBlockOn(blocks, r.number, date, "out_of_order"),
+    (r) => r.housekeepingStatus !== "out_of_order" && !roomBlockOn(blocks, r.number, date), // AUDIT1251: Blocked Dates + Out of Service deu tru ton nhu Cloudbeds
   ).length;
   const held = roomsOfType.filter((r) => holdOn(holds, r.number, date)).length;
   let assignedUsed = 0;
@@ -368,9 +370,9 @@ export function roomsLeftRange(
 /**
  * 1 phong cu the co gan duoc cho don nay khong:
  *   - phai thuoc dung loai phong cua don
- *   - khong hong dem nao trong ky o (CHAN)
+ *   - khong bi chan dem nao trong ky o, ca 2 loai chan (CHAN)
  *   - khong trung don khac dang giu phong do (CHAN)
- *   - phong chua don xong / tam dong: chi CANH BAO, de nguoi quyet
+ *   - phong chua don xong: chi CANH BAO, de nguoi quyet
  */
 export function roomFits(
   data: AvailabilityData,
@@ -389,9 +391,9 @@ export function roomFits(
     return fail(`Phòng ${room.number} đang Ngừng bán — mở bán lại ở trang Buồng phòng hoặc chọn phòng khác.`);
   const dates = stayDates(checkIn, checkOut);
   for (const d of dates) {
-    const blk = roomBlockOn(data.blocks, room.number, d, "out_of_order");
+    const blk = roomBlockOn(data.blocks, room.number, d);
     if (blk)
-      return fail(`Phòng ${room.number} đang hỏng (${blk.reason}) đêm ${fmtDateShort(d)}.`);
+      return fail(`Phòng ${room.number} đang ${blk.kind === "out_of_order" ? "hỏng" : "tạm đóng"} (${blk.reason}) đêm ${fmtDateShort(d)} — mở chặn hoặc chọn phòng khác.`);
     const hold = holdOn(data.holds, room.number, d);
     if (hold)
       return fail(`Phòng ${room.number} đang được giữ cho ${hold.guestName || "khách"} (${fmtDateShort(hold.from)} → ${fmtDateShort(hold.to)}).`);
@@ -407,10 +409,6 @@ export function roomFits(
   }
   if (["dirty", "in_progress"].includes(room.housekeepingStatus))
     warnings.push(`Phòng ${room.number} chưa dọn xong.`);
-  const oos = dates
-    .map((d) => roomBlockOn(data.blocks, room.number, d, "out_of_service"))
-    .find(Boolean);
-  if (oos) warnings.push(`Phòng ${room.number} đang tạm đóng (${oos.reason}) trong kỳ ở.`);
   return pass(warnings);
 }
 
@@ -1020,8 +1018,8 @@ export function canCheckIn(
     if (room.housekeepingStatus === "out_of_order")
       return fail(`Phòng ${n} đang hỏng — đổi phòng khác rồi nhận phòng.`);
     for (const d of stayDates(booking.checkIn, booking.checkOut)) {
-      const blk = roomBlockOn(data.blocks, n, d, "out_of_order");
-      if (blk) return fail(`Phòng ${n} đang hỏng (${blk.reason}) — đổi phòng khác rồi nhận phòng.`);
+      const blk = roomBlockOn(data.blocks, n, d);
+      if (blk) return fail(`Phòng ${n} đang ${blk.kind === "out_of_order" ? "hỏng" : "tạm đóng"} (${blk.reason}) — đổi phòng khác rồi nhận phòng.`);
     }
     if (room.housekeepingStatus === "dirty")
       warnings.push(`• Phòng ${n} chưa dọn.`);
@@ -1910,8 +1908,8 @@ export function validateHold(
     return fail(`Phòng ${room.number} đang Ngừng bán — không giữ được.`);
   if (!from || !to || to < from) return fail("Ngày giữ chưa đúng (ngày cuối phải sau ngày đầu).");
   for (const d of stayDates(from, to)) {
-    const blk = roomBlockOn(data.blocks, room.number, d, "out_of_order");
-    if (blk) return fail(`Phòng ${room.number} đang hỏng (${blk.reason}) đêm ${fmtDateShort(d)} — không giữ được.`);
+    const blk = roomBlockOn(data.blocks, room.number, d);
+    if (blk) return fail(`Phòng ${room.number} đang ${blk.kind === "out_of_order" ? "hỏng" : "tạm đóng"} (${blk.reason}) đêm ${fmtDateShort(d)} — không giữ được.`);
   }
   for (const other of data.reservations) {
     if (!isActiveBooking(other)) continue;
@@ -1923,6 +1921,7 @@ export function validateHold(
   }
   for (const h of data.holds) {
     if (h.id === excludeHoldId) continue;
+    if (h.roomNumber !== room.number) continue; // AUDIT1252: giu phong khac khong chan phong nay
     if (!isHoldLive(h)) continue;
     if (from <= h.to && h.from <= to)
       return fail(`Phòng ${room.number} đã được giữ cho ${h.guestName || "khách"} (${fmtDateShort(h.from)} → ${fmtDateShort(h.to)}).`);

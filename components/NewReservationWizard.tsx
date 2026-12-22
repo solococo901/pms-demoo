@@ -1,3 +1,6 @@
+// AUDIT1253-20261222 — dong bo tien moi man hinh lien doi (quy tac Vos 2026-12-22).
+// AUDIT1252-20261222 — Confirm Reservation tu Courtesy Hold dien san email khach.
+// AUDIT1246-20261222 — mo tu Lich phong keo chon o trong: dien san phong/ngay.
 // AUDIT1234-20261222 — mac dinh 1 nguoi lon.
 "use client";
 // AUDIT1233-20261222 — panel sua gia ro rang/dong nhat theme: nhan tieng Viet, ngay/thu, gia goc-sau sua-chenh lech, o gia co vien.
@@ -256,6 +259,32 @@ export default function NewReservationWizard({
       try { holdId = window.sessionStorage.getItem("pms-hold-to-booking"); } catch { /* bo qua */ }
       let extJson: string | null = null;
       try { extJson = window.sessionStorage.getItem("pms-extend-to-booking"); } catch { /* bo qua */ }
+      // AUDIT1246: keo chon o trong tren Lich phong -> Create New Reservation.
+      let calJson: string | null = null;
+      try { calJson = window.sessionStorage.getItem("pms-calendar-to-booking"); } catch { /* bo qua */ }
+      if (calJson && !holdId && !extJson) {
+        try { window.sessionStorage.removeItem("pms-calendar-to-booking"); } catch { /* bo qua */ }
+        try {
+          const cal = JSON.parse(calJson) as { roomNumber?: string; roomTypeId?: string; checkIn?: string; checkOut?: string };
+          if (cal.checkIn && cal.checkOut && cal.checkOut > cal.checkIn) {
+            setCheckIn(cal.checkIn);
+            setCheckOut(cal.checkOut);
+            setSearched(true);
+            if (cal.roomTypeId) setTypeFilter(cal.roomTypeId);
+            const room = cal.roomNumber ? rooms.find((r) => r.number === cal.roomNumber) : undefined;
+            const plan = room ? standardPlanFor("frontdesk", room.roomTypeId) : undefined;
+            if (room && plan) {
+              const bd = priceBreakdown(plan, ratePlans, cal.checkIn, cal.checkOut, 1, 0, priceOverrides, baseRatePeriods, currency);
+              if (bd && bd.unpriced.length === 0) {
+                setCart([{ key: `ci-${Date.now()}`, roomTypeId: room.roomTypeId, planId: plan.id, adults: 1, children: 0, roomNumber: room.number, status: dflt }]);
+                setStep(2);
+                setMaxStep(2);
+              }
+            }
+          }
+        } catch { /* bo qua */ }
+        return;
+      }
       if (!holdId && !extJson) return;
       if (extJson) {
         try { window.sessionStorage.removeItem("pms-extend-to-booking"); } catch { /* bo qua */ }
@@ -299,7 +328,7 @@ export default function NewReservationWizard({
         if (!data || data.status !== "active") return;
         const hold: RoomHold = {
           id: data.id, roomNumber: data.room_number, from: data.from_date, to: data.to_date,
-          guestName: data.guest_name ?? "", guestPhone: data.guest_phone ?? "",
+          guestName: data.guest_name ?? "", guestPhone: data.guest_phone ?? "", guestEmail: data.guest_email ?? "",
           reason: data.reason ?? "", expiresAt: data.expires_at, status: data.status,
         };
         setConvertHold(hold);
@@ -307,6 +336,7 @@ export default function NewReservationWizard({
         setCheckOut(addDays(hold.to, 1));
         setGuestName(hold.guestName);
         setGuestPhone(hold.guestPhone);
+        setGuestEmail(hold.guestEmail ?? ""); // AUDIT1252
         setSearched(true);
         const room = rooms.find((r) => r.number === hold.roomNumber);
         if (!room) return;
@@ -776,7 +806,10 @@ const collector = effectiveCollector; // AUDIT1232
         adults: item.adults,
         children: item.children,
         total_amount: total,
-        nightly_rates: item.nightlyRates ?? null,
+        // AUDIT1253: luon snapshot gia tung dem da chot (ke ca khong sua tay)
+        // de chi tiet/email/Kiem dem dung gia luc dat, khong suy lai tu gia
+        // goi hien tai khi gia doi sau nay.
+        nightly_rates: bd ? Object.fromEntries(bd.perNight.filter((n) => n.price != null).map((n) => [n.date, n.price as number])) : (item.nightlyRates ?? null),
         paid_amount: 0,
         status: item.status,
         note: note.trim() || null,

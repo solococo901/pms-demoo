@@ -1,3 +1,13 @@
+// AUDIT1253-20261222 — dong bo tien moi man hinh lien doi (quy tac Vos 2026-12-22).
+// AUDIT1252-20261222 — Courtesy Hold/Blocked Dates/Out of Service: form popup + popup thanh kieu Cloudbeds.
+// AUDIT1251-20261222 — Blocked Dates (xam) + Out of Service (do) deu tru ton + day Channex nhu Cloudbeds.
+// AUDIT1250-20261222 — popup o trong nho gon: dau xanh gon, menu 4 muc sat, tong tien noi bat.
+// AUDIT1249-20261222 — hover o trong + menu: con tro tay (cursor-pointer).
+// AUDIT1248-20261222 — o trong: nhap dup 1 o / bam 2 o chon khoang / keo chon -> popup Cloudbeds.
+// AUDIT1246-20261222 — keo chon o trong lich: popup Cloudbeds Tao don/Giu phong/Chan phong/Tam dong + tong tien.
+// AUDIT1245-20261222 — hop xac nhan keo don bang Cloudbeds + New Total.
+// AUDIT1244-20261222 — hop xac nhan keo don rong, nut can doi.
+// AUDIT1243-20261222 — keo-tha luon hoi xac nhan (ke ca cung loai) + ghi Activity.
 // AUDIT1238-20261222 — Quick Edit gia han/giam dem; don kenh chi xem.
 // AUDIT1235-20261222 — sua thu tu holds/companion bi dao trong Promise.all (gach do holdsRes).
 "use client";
@@ -43,6 +53,7 @@ import {
   type RoomHold,
 } from "@/lib/mock-data";
 import ConfirmDialog from "@/components/ConfirmDialog";
+import DragConfirmDialog, { type DragConfirmDetail } from "@/components/DragConfirmDialog";
 import EarlyCheckoutDialog, { earlyCheckoutInfo, type EarlyCheckoutChoice, type EarlyCheckoutInfo } from "@/components/EarlyCheckoutDialog";
 import { adjustedExtrasDue, syncAssignmentCheckout, adjustedServiceItems, applyShortenServiceAdjustment, deleteRetainedEarlyCheckoutLines, insertRetainedEarlyCheckoutLines, isRetainedEarlyCheckoutItem, rollbackRetainedEarlyCheckoutLines, withoutRetainedEarlyCheckoutItems } from "@/lib/early-checkout-services"; // CASE24FIX-20261213
 
@@ -92,7 +103,7 @@ import { writeAuditLog } from "@/lib/audit-log";
 import { useParams, useRouter } from "next/navigation";
 import { queueChannexDates, rangeDates, stayDates } from "@/lib/channex-outbox";
 import ReservationBar, { STATUS_STYLES, STATUS_LABELS } from "./ReservationBar";
-import { DatePicker, DateRangePicker } from "@/components/DatePicker";
+import { DatePicker } from "@/components/DatePicker";
 import { IconBan, IconCalendar, IconDroplet, IconMenu, IconPlus, IconSearch } from "@/components/icons";
 import BookingPopup from "./BookingPopup";
 import QuickEditDialog from "./QuickEditDialog";
@@ -144,6 +155,9 @@ const CH_SHORT: Record<string, string> = { website: "Web", frontdesk: "Lễ tân
 // grabIndex = cot ngay luc cam thanh (khong phai cot dau thanh):
 // shift = cot tha - cot cam, keo thang doc thi ngay khong doi.
 type DragItem = { reservationId: string; roomNumber: string | null; grabIndex: number };
+// AUDIT1243: thong tin cu cua lan keo sang loai khac, truyen vao Quick Edit de ghi Activity.
+type DragAuditContext = { oldRoomNumber: string | null; oldRoomTypeId: string; oldRoomTypeName: string;
+  oldCheckIn: string; oldCheckOut: string; oldTotalAmount: number; confirmed: boolean };
 
 export default function StaffCalendar() {
   // Khach san lay tu URL /h/[hotelId] khi co; neu khong (duong dan cu)
@@ -165,13 +179,18 @@ export default function StaffCalendar() {
   const [showHoldForm, setShowHoldForm] = useState(false);
   const [hfRoom, setHfRoom] = useState("");
   const [hfFrom, setHfFrom] = useState(TODAY);
-  const [hfTo, setHfTo] = useState(TODAY);
-  const [hfGuest, setHfGuest] = useState("");
+  const [hfTo, setHfTo] = useState(TODAY); // dem cuoi cung (bao gom); o To tren form hien ngay tra = hfTo + 1
+  const [hfFirstName, setHfFirstName] = useState("");
+  const [hfLastName, setHfLastName] = useState("");
+  const [hfEmail, setHfEmail] = useState("");
   const [hfPhone, setHfPhone] = useState("");
-  const [hfReason, setHfReason] = useState("");
-  const [hfHours, setHfHours] = useState(24);
-  const holdFormRef = useRef<HTMLDivElement>(null);
+  const [hfLength, setHfLength] = useState("24");
+  const [hfFormat, setHfFormat] = useState<"hours" | "days">("hours");
+  const [hfLengthTouched, setHfLengthTouched] = useState(false);
+  const [editingHold, setEditingHold] = useState<RoomHold | null>(null);
+  const [holdSaving, setHoldSaving] = useState(false);
   const [selectedHoldId, setSelectedHoldId] = useState<string | null>(null);
+  const [holdAnchor, setHoldAnchor] = useState<{ x: number; y: number } | null>(null);
   const selectedHold = holds.find((h) => h.id === selectedHoldId) ?? null;
   const [typeNames, setTypeNames] = useState<Record<string, string>>({});
 // Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
@@ -182,18 +201,19 @@ export default function StaffCalendar() {
   }
   // Lua chon gia khi doi loai phong / doi ngay lam tong tien doi:
   // Override = giu gia cu, + tien = ap gia moi. Tra ve null khi huy.
-  const [priceChoiceReq, setPriceChoiceReq] = useState<{ message: string; oldTotal: number; newTotal: number; canOverride: boolean; resolve: (v: "override" | "charge" | null) => void } | null>(null);
-  function askPriceChoice(message: string, oldTotal: number, newTotal: number, booking?: Reservation) {
+  const [priceChoiceReq, setPriceChoiceReq] = useState<{ detail: DragConfirmDetail; oldTotal: number; newTotal: number; canOverride: boolean; resolve: (v: "override" | "charge" | null) => void } | null>(null);
+  function askPriceChoice(detail: DragConfirmDetail, oldTotal: number, newTotal: number, booking?: Reservation) {
     // FREEZE2: Override chi admin + don truc tiep, nhu Edit Reservation.
     const canOverride = myRole === "admin" && (!booking || !isTrueChannelBooking(booking));
-    return new Promise<"override" | "charge" | null>((resolve) => setPriceChoiceReq({ message, oldTotal, newTotal, canOverride, resolve }));
+    return new Promise<"override" | "charge" | null>((resolve) => setPriceChoiceReq({ detail, oldTotal, newTotal, canOverride, resolve }));
   }
-  useEffect(() => {
-    if (!priceChoiceReq) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r(null); } };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [priceChoiceReq]);
+  // AUDIT1245: keo-tha khong doi tien cung dung bang Cloudbeds nay.
+  const [dragConfirmReq, setDragConfirmReq] = useState<{ detail: DragConfirmDetail; confirmLabel: string; resolve: (ok: boolean) => void } | null>(null);
+  function askDragConfirm(detail: DragConfirmDetail, confirmLabel: string) {
+    return new Promise<boolean>((resolve) => setDragConfirmReq({ detail, confirmLabel, resolve }));
+  }
+  const deltaLabel = (oldTotal: number, newTotal: number) =>
+    newTotal === oldTotal ? fmtPrice(0) : `${newTotal > oldTotal ? "+ " : "- "}${fmtPrice(Math.abs(newTotal - oldTotal))}`;
   const [rack, setRack] = useState<Record<string, Record<string, number>>>({});
   // Goi gia + gia rieng (goi ke thua) — phuc vu tinh lai tien khi
   // keo doi ngay / gan sang loai phong khac.
@@ -221,9 +241,48 @@ export default function StaffCalendar() {
   useEffect(() => { selectedIdRef.current = selectedId; }, [selectedId]);
   const [popupAnchor, setPopupAnchor] = useState<{ x: number; y: number } | null>(null);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  const [blockAnchor, setBlockAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [blockSaving, setBlockSaving] = useState(false);
+  // AUDIT1248: chon o trong tren 1 phong -> popup Cloudbeds, 3 cach:
+  // keo ngang roi tha; nhap dup 1 o; bam o dau roi bam o cuoi (pending).
+  // fromIdx/toIdx la cot ngay (bao gom ca 2 dau).
+  const [cellSel, setCellSel] = useState<{ roomNumber: string; roomTypeId: string; fromIdx: number; toIdx: number; anchor: { x: number; y: number }; menu: boolean; pending?: boolean } | null>(null);
+  const cellPressRef = useRef<{ roomNumber: string; startIdx: number; moved: boolean; secondClick: boolean } | null>(null);
+  useEffect(() => {
+    const up = (e: MouseEvent) => {
+      const press = cellPressRef.current;
+      if (!press) return;
+      cellPressRef.current = null;
+      setCellSel((cur) => {
+        if (!cur || cur.menu || cur.roomNumber !== press.roomNumber) return cur;
+        // Keo thanh khoang hoac cu bam thu hai (ke ca nhap dup cung o): mo popup.
+        if (press.moved || press.secondClick) return { ...cur, anchor: { x: e.clientX, y: e.clientY }, menu: true, pending: false };
+        // Bam 1 lan chua keo: giu o dau, cho bam o cuoi.
+        return { ...cur, fromIdx: press.startIdx, toIdx: press.startIdx, anchor: { x: e.clientX, y: e.clientY }, pending: true };
+      });
+    };
+    window.addEventListener("mouseup", up);
+    return () => window.removeEventListener("mouseup", up);
+  }, []);
+  useEffect(() => {
+    if (!cellSel) return;
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { cellPressRef.current = null; setCellSel(null); } };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [!!cellSel]);
+  // Dang cho bam o cuoi ma bam ra ngoai o trong (thanh don, nut, noi khac): huy chon.
+  useEffect(() => {
+    if (!cellSel?.pending) return;
+    const down = (e: MouseEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (!t?.dataset?.emptyCell) { cellPressRef.current = null; setCellSel(null); }
+    };
+    window.addEventListener("mousedown", down, true);
+    return () => window.removeEventListener("mousedown", down, true);
+  }, [cellSel?.pending]);
   const [quickEditId, setQuickEditId] = useState<string | null>(null); // QUICKEDIT1-20261217
   const [quickEditReadOnlyReason, setQuickEditReadOnlyReason] = useState<string | undefined>(undefined);
-  const [quickEditInitialSplit, setQuickEditInitialSplit] = useState<{ roomTypeId: string; roomNumber?: string; fromDate: string } | undefined>(undefined); // FREEZE2
+  const [quickEditInitialSplit, setQuickEditInitialSplit] = useState<{ roomTypeId: string; roomNumber?: string; fromDate: string; dragAudit?: DragAuditContext } | undefined>(undefined); // FREEZE2 + AUDIT1243
   const [myRole, setMyRole] = useState<string>("staff"); // FREEZE2: Override chi admin
   useEffect(() => { (async () => {
     const { data } = await supabase.auth.getUser();
@@ -233,6 +292,7 @@ export default function StaffCalendar() {
   })(); }, []);
   const [showBlockForm, setShowBlockForm] = useState(false);
   const [startDate, setStartDate] = useState(addDays(TODAY, -2));
+  useEffect(() => { cellPressRef.current = null; setCellSel(null); }, [startDate]);
   const [todayStr, setTodayStr] = useState<string>(TODAY);
 
   // block form state
@@ -243,8 +303,6 @@ export default function StaffCalendar() {
   const [bfReason, setBfReason] = useState("");
   // Lan chan dang sua (null = dang tao moi).
   const [editingBlock, setEditingBlock] = useState<RoomBlock | null>(null);
-  // Ref toi form chan phong (de cuon toi khi mo ra).
-  const blockFormRef = useRef<HTMLDivElement>(null);
 
 
   const selectedBlock = blocks.find((b) => b.id === selectedBlockId) ?? null;
@@ -277,20 +335,19 @@ export default function StaffCalendar() {
     };
   };
 
-  // Khi form chan phong mo ra (tao moi hay sua), cuon toi cho no
-  // de nguoi dung thay ngay no vua xuat hien (form nam tren dau
-  // trang, con nut Sua thi o duoi lich — khong cuon thi khong thay).
+  // AUDIT1252: Esc dong form popup/popup thanh, khong luu gi.
   useEffect(() => {
-    if (showBlockForm) {
-      blockFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  }, [showBlockForm, editingBlock]);
-
-  useEffect(() => {
-    if (showHoldForm) {
-      holdFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  }, [showHoldForm]);
+    if (!showBlockForm && !showHoldForm && !selectedBlockId && !selectedHoldId) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (showHoldForm) { setShowHoldForm(false); setEditingHold(null); }
+      else if (showBlockForm) { setShowBlockForm(false); setEditingBlock(null); }
+      else if (selectedHoldId) { setSelectedHoldId(null); setHoldAnchor(null); }
+      else if (selectedBlockId) { setSelectedBlockId(null); setBlockAnchor(null); }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [showBlockForm, showHoldForm, selectedBlockId, selectedHoldId]);
 
   const days = useMemo(
     () => Array.from({ length: WINDOW }, (_, i) => addDays(startDate, i)),
@@ -358,6 +415,7 @@ export default function StaffCalendar() {
           to: h.to_date,
           guestName: h.guest_name ?? "",
           guestPhone: h.guest_phone ?? "",
+          guestEmail: h.guest_email ?? "",
           reason: h.reason ?? "",
           expiresAt: h.expires_at,
           status: h.status,
@@ -562,178 +620,172 @@ export default function StaffCalendar() {
     })();
   }, []);
 
-  // Mo form chan phong o che do tao moi.
-  function openNewBlock() {
+  // AUDIT1252: form popup kieu Cloudbeds. bfTo/hfTo van la dem cuoi (bao gom)
+  // de khong doi logic ton/Channex; o To tren form hien ngay tra (dem cuoi + 1).
+  function openNewBlock(kind: RoomBlock["kind"] = "out_of_order") {
     setEditingBlock(null);
-    setBfRoom("");
+    setBfRoom(rooms[0]?.number ?? "");
     setBfFrom(todayStr);
     setBfTo(todayStr);
-    setBfKind("out_of_order");
+    setBfKind(kind);
     setBfReason("");
+    setSelectedBlockId(null); setBlockAnchor(null);
     setShowBlockForm(true);
   }
 
-  // Mo form giu phong o che do tao moi.
   function openNewHold() {
-    setHfRoom("");
+    setEditingHold(null);
+    setHfRoom(rooms[0]?.number ?? "");
     setHfFrom(todayStr);
     setHfTo(todayStr);
-    setHfGuest("");
-    setHfPhone("");
-    setHfReason("");
-    setHfHours(24);
+    setHfFirstName(""); setHfLastName(""); setHfEmail(""); setHfPhone("");
+    setHfLength("24"); setHfFormat("hours"); setHfLengthTouched(false);
+    setSelectedHoldId(null); setHoldAnchor(null);
     setShowHoldForm(true);
   }
 
-  // Luu giu phong tam: kiem tra trung phong / phong hong / giu khac truoc khi luu.
-  async function saveHold() {
-    if (!hfRoom) { showToast("Chưa chọn phòng — chọn phòng cần giữ trước khi lưu.", "error"); return; }
-    if (!hfFrom || !hfTo) { showToast("Chưa chọn ngày giữ phòng.", "error"); return; }
-    const pErr = phoneError(hfPhone); if (pErr) { showToast(pErr, "error"); return; } // CASE11FIX-20261213
-    const check = validateHold(availData, hfRoom, hfFrom, hfTo);
-    if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-    const dShort = (d: string) => d.split("-").reverse().join("/");
-    const expiresAt = new Date(Date.now() + hfHours * 3600_000).toISOString();
-    const nh: RoomHold = {
-      id: `hld-${Date.now()}`,
-      roomNumber: hfRoom,
-      from: hfFrom,
-      to: hfTo,
-      guestName: hfGuest.trim(),
-      guestPhone: hfPhone.trim(),
-      reason: hfReason.trim() || "Giữ phòng tạm",
-      expiresAt,
-      status: "active",
-    };
-    const { error } = await supabase.from("room_holds").insert({
-      id: nh.id, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
-      room_number: nh.roomNumber, from_date: nh.from, to_date: nh.to,
-      guest_name: nh.guestName || null, guest_phone: nh.guestPhone || null,
-      reason: nh.reason, expires_at: nh.expiresAt, status: "active",
-    });
-    if (error) { showToast("Giữ phòng không thành công: " + error.message, "error"); return; }
-    setHolds((prev) => [...prev, nh]);
-    writeAuditLog({
-      hotelId: HOTEL_ID,
-      accountId: ACCOUNT_ID,
-      action: "room_hold_created",
-      entityType: "room_hold",
-      entityId: nh.id,
-      summary: `Giữ phòng ${nh.roomNumber} cho ${nh.guestName || "khách"} · ${dShort(nh.from)} → ${dShort(nh.to)} (hết hạn sau ${hfHours} giờ)`,
-      details: { holdId: nh.id, roomNumber: nh.roomNumber, from: nh.from, to: nh.to, guestName: nh.guestName, guestPhone: nh.guestPhone, reason: nh.reason, expiresAt: nh.expiresAt },
-    });
-    showToast(`Đã giữ phòng ${nh.roomNumber} · ${dShort(nh.from)} → ${dShort(nh.to)} (hết hạn sau ${hfHours} giờ).`, "success");
-    setShowHoldForm(false);
+  function openEditHold(h: RoomHold) {
+    const parts = h.guestName.trim().split(/\s+/).filter(Boolean);
+    setEditingHold(h);
+    setHfRoom(h.roomNumber); setHfFrom(h.from); setHfTo(h.to);
+    setHfLastName(parts[0] ?? "");
+    setHfFirstName(parts.slice(1).join(" ") || parts[0] || "");
+    if (parts.length <= 1) setHfLastName(parts[0] ?? "");
+    setHfEmail(h.guestEmail ?? ""); setHfPhone(h.guestPhone ?? "");
+    const remainHours = Math.max(1, Math.ceil((new Date(h.expiresAt).getTime() - Date.now()) / 3600_000));
+    setHfLength(String(remainHours)); setHfFormat("hours"); setHfLengthTouched(false);
+    setSelectedHoldId(null); setHoldAnchor(null);
+    setShowHoldForm(true);
   }
 
-  // Huy giu phong tam (nha phong ra ban tiep).
+  async function saveHold() {
+    if (holdSaving) return;
+    if (!hfRoom) { showToast("Chưa chọn phòng — chọn Select Accommodations trước khi lưu.", "error"); return; }
+    if (!hfFrom || !hfTo || hfTo < hfFrom) { showToast("Chưa chọn đúng ngày giữ phòng — To phải sau From.", "error"); return; }
+    if (!hfFirstName.trim() || !hfLastName.trim()) { showToast("Chưa nhập đủ First Name và Last Name.", "error"); return; }
+    const length = Number(hfLength);
+    if (!Number.isFinite(length) || length <= 0) { showToast("Length of Hold phải lớn hơn 0.", "error"); return; }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(hfEmail.trim())) { showToast("Email chưa đúng định dạng — cần dạng ten@email.com.", "error"); return; }
+    const pErr = phoneError(hfPhone, true); if (pErr) { showToast(pErr, "error"); return; }
+    const check = validateHold(availData, hfRoom, hfFrom, hfTo, editingHold?.id);
+    if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
+    const dShort = (d: string) => d.split("-").reverse().join("/");
+    const guestName = `${hfLastName.trim()} ${hfFirstName.trim()}`.trim();
+    const expiresAt = editingHold && !hfLengthTouched
+      ? editingHold.expiresAt
+      : new Date(Date.now() + length * (hfFormat === "days" ? 24 : 1) * 3600_000).toISOString();
+    const nh: RoomHold = {
+      id: editingHold?.id ?? `hld-${Date.now()}`,
+      roomNumber: hfRoom, from: hfFrom, to: hfTo,
+      guestName, guestPhone: hfPhone.trim(), guestEmail: hfEmail.trim(),
+      reason: editingHold?.reason || "Courtesy Hold",
+      expiresAt, status: "active",
+    };
+    setHoldSaving(true);
+    const payload = {
+      room_number: nh.roomNumber, from_date: nh.from, to_date: nh.to,
+      guest_name: nh.guestName, guest_phone: nh.guestPhone, guest_email: nh.guestEmail,
+      reason: nh.reason, expires_at: nh.expiresAt, status: "active",
+    };
+    const { error } = editingHold
+      ? await supabase.from("room_holds").update(payload).eq("id", editingHold.id)
+      : await supabase.from("room_holds").insert({ id: nh.id, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID, ...payload });
+    setHoldSaving(false);
+    if (error) { showToast("Giữ phòng không thành công: " + error.message, "error"); return; }
+    setHolds((prev) => editingHold ? prev.map((h) => (h.id === nh.id ? nh : h)) : [...prev, nh]);
+    writeAuditLog({
+      hotelId: HOTEL_ID, accountId: ACCOUNT_ID,
+      action: "room_hold_created", entityType: "room_hold", entityId: nh.id,
+      summary: `${editingHold ? "Sửa giữ phòng" : "Giữ phòng"} ${nh.roomNumber} cho ${nh.guestName} · ${dShort(nh.from)} → ${dShort(nh.to)} (hết hạn ${new Date(nh.expiresAt).toLocaleString("vi-VN")})`,
+      details: { holdId: nh.id, edited: !!editingHold, roomNumber: nh.roomNumber, from: nh.from, to: nh.to, guestName: nh.guestName, guestPhone: nh.guestPhone, guestEmail: nh.guestEmail, expiresAt: nh.expiresAt, oldRoomNumber: editingHold?.roomNumber, oldFrom: editingHold?.from, oldTo: editingHold?.to },
+    });
+    // Dong bo ton kenh ca khoang cu + moi khi sua.
+    const qFrom = editingHold && editingHold.from < nh.from ? editingHold.from : nh.from;
+    const qTo = editingHold && editingHold.to > nh.to ? editingHold.to : nh.to;
+    queueChannexDates(rangeDates(qFrom, qTo));
+    showToast(`Đã ${editingHold ? "sửa" : "giữ"} phòng ${nh.roomNumber} · ${dShort(nh.from)} → ${dShort(addDays(nh.to, 1))}.`, "success");
+    setShowHoldForm(false); setEditingHold(null);
+  }
+
   async function releaseHold(id: string) {
     const h = holds.find((x) => x.id === id);
     if (!h) return;
-    if (!(await askConfirm(`Hủy giữ phòng ${h.roomNumber} cho ${h.guestName || "khách"} (${h.from} → ${h.to})? Phòng sẽ mở bán lại.`, "Hủy giữ"))) return;
+    if (!(await askConfirm(`Cancel Hold phòng ${h.roomNumber} cho ${h.guestName || "khách"} (${h.from} → ${addDays(h.to, 1)})? Phòng sẽ mở bán lại.`, "Cancel Hold"))) return;
     const { error } = await supabase.from("room_holds").update({ status: "released" }).eq("id", id);
     if (error) { showToast("Hủy giữ không thành công: " + error.message, "error"); return; }
     setHolds((prev) => prev.filter((x) => x.id !== id));
-    setSelectedHoldId(null);
+    setSelectedHoldId(null); setHoldAnchor(null);
     writeAuditLog({
-      hotelId: HOTEL_ID,
-      accountId: ACCOUNT_ID,
-      action: "room_hold_released",
-      entityType: "room_hold",
-      entityId: h.id,
+      hotelId: HOTEL_ID, accountId: ACCOUNT_ID,
+      action: "room_hold_released", entityType: "room_hold", entityId: h.id,
       summary: `Hủy giữ phòng ${h.roomNumber} cho ${h.guestName || "khách"} · ${h.from} → ${h.to}`,
       details: { holdId: h.id, roomNumber: h.roomNumber, from: h.from, to: h.to },
     });
+    queueChannexDates(rangeDates(h.from, h.to));
     showToast(`Đã hủy giữ phòng ${h.roomNumber}.`, "success");
   }
 
-  // Mo trang tao don voi thong tin giu san (ten, sdt, ngay, phong).
   function convertHoldToBooking(h: RoomHold) {
-    try {
-      window.sessionStorage.setItem("pms-hold-to-booking", h.id);
-    } catch {
-      // bo qua — van mo trang tao don binh thuong
-    }
-    setSelectedHoldId(null);
+    try { window.sessionStorage.setItem("pms-hold-to-booking", h.id); } catch { /* bo qua */ }
+    setSelectedHoldId(null); setHoldAnchor(null);
     router.push(`/${HOTEL_ID}/reservations/new`);
   }
 
-  // Mo form chan phong o che do sua lan co san.
   function openEditBlock(b: RoomBlock) {
     setEditingBlock(b);
-    setBfRoom(b.roomNumber);
-    setBfFrom(b.from);
-    setBfTo(b.to);
-    setBfKind(b.kind);
-    setBfReason(b.reason);
-    setSelectedBlockId(null);
+    setBfRoom(b.roomNumber); setBfFrom(b.from); setBfTo(b.to);
+    setBfKind(b.kind); setBfReason(b.reason);
+    setSelectedBlockId(null); setBlockAnchor(null);
     setShowBlockForm(true);
   }
 
-  // Luu lan chan: tao moi, hoac cap nhat lan dang sua.
   async function saveBlock() {
-    if (!bfRoom) { showToast("Chưa chọn phòng — chọn phòng cần chặn trước khi lưu.", "error"); return; }
-    if (!bfFrom || !bfTo || bfTo < bfFrom) { showToast("Chưa chọn đúng ngày chặn phòng — ngày kết thúc phải sau ngày bắt đầu.", "error"); return; }
-    // Khong chan duoc phong dang co khach o trong khoang nay,
-    // va khong chan trung len lan chan da co cua phong.
-    // Khi sua, loai chinh lan dang sua ra khoi danh sach kiem tra
-    // (neu khong no se luon "trung voi chinh no").
+    if (blockSaving) return;
+    if (!bfRoom) { showToast("Chưa chọn phòng — chọn Select Accommodations trước khi lưu.", "error"); return; }
+    if (!bfFrom || !bfTo || bfTo < bfFrom) { showToast("Chưa chọn đúng ngày — To phải sau From.", "error"); return; }
+    if (!bfReason.trim()) { showToast("Chưa nhập Reason — lý do chặn phòng là bắt buộc.", "error"); return; }
     const others = editingBlock ? blocks.filter((b) => b.id !== editingBlock.id) : blocks;
     const check = validateBlock(reservations, bfRoom, bfFrom, bfTo, others);
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-    const reason = bfReason || (bfKind === "out_of_order" ? "Phòng hỏng" : "Tạm đóng");
+    const reason = bfReason.trim();
     const dShort = (d: string) => d.split("-").reverse().join("/");
+    setBlockSaving(true);
     if (editingBlock) {
       const { error } = await supabase.from("room_blocks").update({
         room_number: bfRoom, from_date: bfFrom, to_date: bfTo, kind: bfKind, reason,
       }).eq("id", editingBlock.id);
+      setBlockSaving(false);
       if (error) { showToast("Lưu chặn phòng không thành công: " + error.message, "error"); return; }
       const updated: RoomBlock = { ...editingBlock, roomNumber: bfRoom, from: bfFrom, to: bfTo, kind: bfKind, reason };
       setBlocks((prev) => prev.map((b) => (b.id === editingBlock.id ? updated : b)));
       writeAuditLog({
-        hotelId: HOTEL_ID,
-        accountId: ACCOUNT_ID,
-        action: "room_blocked",
-        entityType: "room_block",
-        entityId: editingBlock.id,
-        summary: `Sửa chặn phòng ${bfRoom} · ${dShort(bfFrom)} → ${dShort(bfTo)} (${bfKind === "out_of_order" ? "Phòng hỏng" : "Tạm đóng"}: ${reason})`,
+        hotelId: HOTEL_ID, accountId: ACCOUNT_ID,
+        action: "room_blocked", entityType: "room_block", entityId: editingBlock.id,
+        summary: `Sửa chặn phòng ${bfRoom} · ${dShort(bfFrom)} → ${dShort(bfTo)} (${bfKind === "out_of_order" ? "Blocked Dates" : "Out of Service"}: ${reason})`,
         details: { blockId: editingBlock.id, roomNumber: bfRoom, from: bfFrom, to: bfTo, kind: bfKind, reason, oldFrom: editingBlock.from, oldTo: editingBlock.to, oldKind: editingBlock.kind, oldRoomNumber: editingBlock.roomNumber },
       });
-      // Day Channex tinh lai ton cho ca khoang cu + moi
-      // (neu 1 trong 2 loai la Phong hong).
-      if (editingBlock.kind === "out_of_order" || bfKind === "out_of_order") {
-        const from = editingBlock.from < bfFrom ? editingBlock.from : bfFrom;
-        const to = editingBlock.to > bfTo ? editingBlock.to : bfTo;
-        queueChannexDates(rangeDates(from, to));
-      }
-      showToast(`Đã sửa chặn phòng ${bfRoom} · ${dShort(bfFrom)} → ${dShort(bfTo)}.`, "success");
+      const from = editingBlock.from < bfFrom ? editingBlock.from : bfFrom;
+      const to = editingBlock.to > bfTo ? editingBlock.to : bfTo;
+      queueChannexDates(rangeDates(from, to));
+      showToast(`Đã sửa chặn phòng ${bfRoom} · ${dShort(bfFrom)} → ${dShort(addDays(bfTo, 1))}.`, "success");
       setEditingBlock(null);
     } else {
-      const nb: RoomBlock = {
-        id: `blk-${Date.now()}`,
-        roomNumber: bfRoom,
-        from: bfFrom,
-        to: bfTo,
-        kind: bfKind,
-        reason,
-      };
+      const nb: RoomBlock = { id: `blk-${Date.now()}`, roomNumber: bfRoom, from: bfFrom, to: bfTo, kind: bfKind, reason };
       const { error } = await supabase.from("room_blocks").insert({
         id: nb.id, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID,
         room_number: nb.roomNumber, from_date: nb.from, to_date: nb.to, kind: nb.kind, reason: nb.reason,
       });
+      setBlockSaving(false);
       if (error) { showToast("Lưu chặn phòng không thành công: " + error.message, "error"); return; }
       setBlocks((prev) => [...prev, nb]);
       writeAuditLog({
-        hotelId: HOTEL_ID,
-        accountId: ACCOUNT_ID,
-        action: "room_blocked",
-        entityType: "room_block",
-        entityId: nb.id,
-        summary: `Chặn phòng ${nb.roomNumber} · ${dShort(nb.from)} → ${dShort(nb.to)} (${nb.kind === "out_of_order" ? "Phòng hỏng" : "Tạm đóng"}: ${nb.reason})`,
+        hotelId: HOTEL_ID, accountId: ACCOUNT_ID,
+        action: "room_blocked", entityType: "room_block", entityId: nb.id,
+        summary: `Chặn phòng ${nb.roomNumber} · ${dShort(nb.from)} → ${dShort(nb.to)} (${nb.kind === "out_of_order" ? "Blocked Dates" : "Out of Service"}: ${nb.reason})`,
         details: { blockId: nb.id, roomNumber: nb.roomNumber, from: nb.from, to: nb.to, kind: nb.kind, reason: nb.reason },
       });
-      if (nb.kind === "out_of_order") queueChannexDates(rangeDates(nb.from, nb.to));
-      showToast(`Đã chặn phòng ${nb.roomNumber} · ${dShort(nb.from)} → ${dShort(nb.to)}.`, "success");
+      queueChannexDates(rangeDates(nb.from, nb.to));
+      showToast(`Đã chặn phòng ${nb.roomNumber} · ${dShort(nb.from)} → ${dShort(addDays(nb.to, 1))}.`, "success");
     }
     setBfReason("");
     setShowBlockForm(false);
@@ -744,7 +796,7 @@ export default function StaffCalendar() {
     const { error } = await supabase.from("room_blocks").delete().eq("id", id);
     if (error) { showToast("Xoá chặn phòng không thành công: " + error.message, "error"); return; }
     setBlocks((prev) => prev.filter((b) => b.id !== id));
-    setSelectedBlockId(null);
+    setSelectedBlockId(null); setBlockAnchor(null);
     // Ghi log mo lai phong (AUDIT).
     if (blk) {
       const dShort = (d: string) => d.split("-").reverse().join("/");
@@ -758,7 +810,8 @@ export default function StaffCalendar() {
         details: { blockId: id, roomNumber: blk.roomNumber, from: blk.from, to: blk.to, kind: blk.kind, reason: blk.reason },
       });
     }
-    if (blk?.kind === "out_of_order") queueChannexDates(rangeDates(blk.from, blk.to));
+    if (blk) queueChannexDates(rangeDates(blk.from, blk.to)); // AUDIT1251
+    if (blk) showToast(`Đã mở lại phòng ${blk.roomNumber}.`, "success");
   }
 
   const selected = reservations.find((r) => r.id === selectedId) ?? null;
@@ -982,7 +1035,7 @@ export default function StaffCalendar() {
   // Don dang o sang loai khac: khong keo ca don (dem da o giu loai cu,
   // kieu Cloudbeds) — mo hop Tach ky o trang chi tiet, dien san ngay +
   // loai phong dich. Tra false neu tach khong duoc (da bao ly do).
-  function openSplitFromCalendar(res: Reservation, splitDate: string, splitTypeId: string, splitRoomNumber?: string): boolean {
+  function openSplitFromCalendar(res: Reservation, splitDate: string, splitTypeId: string, splitRoomNumber?: string, dragAudit?: DragAuditContext): boolean {
     if (isTrueChannelBooking(res)) {
       const typeErr = channelRoomTypeChangeError(res, splitTypeId);
       showToast(typeErr.error ?? `Đơn kênh không tách kỳ trong PMS được. Hãy sửa trên extranet OTA hoặc để khách sửa trên cổng khách của kênh, rồi kéo revision về PMS; giá lấy theo revision của kênh.`, "error");
@@ -999,7 +1052,7 @@ export default function StaffCalendar() {
     // FREEZE2-20261217: mo thang Quick Edit tai Lich phong, doan moi
     // dinh san loai/phong/ngay chuyen — khong vong qua chi tiet nua.
     setQuickEditReadOnlyReason(undefined);
-    setQuickEditInitialSplit({ roomTypeId: splitTypeId, roomNumber: splitRoomNumber, fromDate: splitDate });
+    setQuickEditInitialSplit({ roomTypeId: splitTypeId, roomNumber: splitRoomNumber, fromDate: splitDate, dragAudit });
     setQuickEditId(res.id);
     showToast(
       `Đơn đang ở: các đêm đã ở giữ ${typeName(res.roomTypeId)}, từ ${splitDate.split("-").reverse().join("/")} chuyển sang ${typeName(splitTypeId)} — kiểm tra rồi SAVE UPDATES.`,
@@ -1035,12 +1088,10 @@ export default function StaffCalendar() {
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
     const room = rooms.find((rm) => rm.number === roomNumber);
     if (!room) { showToast("Không tìm thấy phòng này.", "error"); return; }
-    // Canh bao (khong chan): phong chua don xong hoac tam dong — de nguoi quyet
+    // Canh bao (khong chan): phong chua don xong. Phong bi chan (ca 2 loai) da bi validateAssign chan o tren.
     if (["dirty", "in_progress"].includes(room.housekeepingStatus)) {
       if (!(await askConfirm(`Phòng ${roomNumber} chưa dọn xong (${HK_LABEL[room.housekeepingStatus] ?? room.housekeepingStatus}). Vẫn gán cho khách?`, "Gán phòng"))) return;
     }
-    const oosBlk = stayDates(res.checkIn, res.checkOut).map((d) => roomBlockOn(blocks, roomNumber, d, "out_of_service")).find(Boolean);
-    if (oosBlk && !(await askConfirm(`Phòng ${roomNumber} đang tạm đóng (${oosBlk.reason}) trong kỳ ở. Vẫn gán cho khách?`, "Gán phòng"))) return;
     // Doi loai phong (kieu Cloudbeds: gan sang loai khac thi don chuyen
     // sang loai do) — tinh lai gia theo goi chuan cua kenh + loai moi,
     // hoi truoc khi ap gia moi.
@@ -1061,7 +1112,15 @@ export default function StaffCalendar() {
       // CASE2FIX2-20261213: don kenh doi loai cung so dem giu tong tien kenh.
       const channelPreserved = channelSameNights(res, res.checkIn, res.checkOut);
       if (!channelPreserved && bd.grandTotal !== res.totalAmount) {
-        const choice = await askPriceChoice(`Đổi sang loại phòng mới, tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal, res);
+        const dS = (iso: string) => iso.split("-").reverse().join("/");
+        const choice = await askPriceChoice({
+          guestLabel: `${res.guestName} - ${res.id}`,
+          rows: [
+            { typeName: typeName(res.roomTypeId), roomNumber: res.roomNumbers[0] ?? "—", dates: `${dS(res.checkIn)} - ${dS(res.checkOut)}`, priceLabel: fmtPrice(res.totalAmount) },
+            { typeName: typeName(effType), roomNumber, dates: `${dS(res.checkIn)} - ${dS(res.checkOut)}`, priceLabel: deltaLabel(res.totalAmount, bd.grandTotal) },
+          ],
+          newTotalLabel: fmtPrice(bd.grandTotal),
+        }, res.totalAmount, bd.grandTotal, res);
         if (!choice) return;
         if (choice === "charge") newTotal = bd.grandTotal;
       }
@@ -1229,7 +1288,24 @@ export default function StaffCalendar() {
         );
         return;
       }
-      openSplitFromCalendar(res, splitDate, dropRoom.roomTypeId, roomNumber);
+      if (res.roomNumbers.length > 1) { showToast("Đơn nhiều phòng chưa tách kỳ được — mỗi phòng cần là 1 đơn riêng rồi tách từng đơn.", "error"); return; }
+      if (splitDate <= res.checkIn || splitDate >= res.checkOut) { showToast("Ngày tách kỳ phải nằm giữa ngày nhận và ngày trả phòng của đoạn này — thả vào ngày ở giữa kỳ ở.", "error"); return; }
+      // AUDIT1243: keo-tha nao cung hoi truoc, ke ca mo Quick Edit tach ky.
+      const dS = (iso: string) => iso.split("-").reverse().join("/");
+      const splitOk = await askDragConfirm({
+        guestLabel: `${res.guestName} - ${res.id}`,
+        rows: [
+          { typeName: typeName(res.roomTypeId), roomNumber: dragging.roomNumber ?? "—", dates: `${dS(res.checkIn)} - ${dS(res.checkOut)}`, priceLabel: fmtPrice(res.totalAmount) },
+          { typeName: typeName(dropRoom.roomTypeId), roomNumber, dates: `${dS(splitDate)} - ${dS(res.checkOut)}`, priceLabel: "—" },
+        ],
+        newTotalLabel: fmtPrice(res.totalAmount),
+        note: "Các đêm đã ở giữ loại cũ. Xác nhận chỉ mở Quick Edit để kiểm tra; SAVE UPDATES trong đó mới lưu và ghi vào Hoạt động của đơn.",
+      }, "Open Quick Edit");
+      if (!splitOk) return;
+      openSplitFromCalendar(res, splitDate, dropRoom.roomTypeId, roomNumber, {
+        oldRoomNumber: dragging.roomNumber, oldRoomTypeId: res.roomTypeId, oldRoomTypeName: typeName(res.roomTypeId),
+        oldCheckIn: res.checkIn, oldCheckOut: res.checkOut, oldTotalAmount: res.totalAmount, confirmed: true,
+      });
       return;
     }
     // Doan tach ky keo doi ngay pha noi ngay voi doan ke: chan o lich
@@ -1247,7 +1323,21 @@ export default function StaffCalendar() {
     }
     const check = validateDrop(fresh.data, freshRes, roomNumber, newCheckIn, newCheckOut, todayStr, restrictions, dragging.roomNumber ?? undefined); // CASE15FIX-20261213
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
-    if (check.warnings.length > 0 && !(await askConfirm(`${check.warnings.join("\n")}\nVẫn chuyển?`, "Chuyển phòng"))) return;
+    // AUDIT1243: moi lan tha that deu hoi 1 lan (cung loai/cung tien van hoi);
+    // canh bao + gia gop vao cung hop hoi, khong hoi 2 lan.
+    const dShort = (iso: string) => iso.split("-").reverse().join("/");
+    const targetTypeId = dropRoom?.roomTypeId ?? res.roomTypeId;
+    const dragDetail = (displayTotal: number): DragConfirmDetail => ({
+      guestLabel: `${res.guestName} - ${res.id}`,
+      rows: [
+        { typeName: typeName(res.roomTypeId), roomNumber: dragging.roomNumber ?? "—", dates: `${dShort(res.checkIn)} - ${dShort(res.checkOut)}`, priceLabel: fmtPrice(res.totalAmount) },
+        { typeName: typeName(targetTypeId), roomNumber, dates: `${dShort(newCheckIn)} - ${dShort(newCheckOut)}`, priceLabel: deltaLabel(res.totalAmount, displayTotal) },
+      ],
+      newTotalLabel: fmtPrice(displayTotal),
+      warnings: check.warnings,
+    });
+    let dragConfirmed = false;
+    let priceChoice: "override" | "charge" | "channel_preserved" | "unchanged" = "unchanged";
 
     // Doi ngay / doi loai: tinh lai gia roi hoi Override (giu gia cu)
     // hay + tien (ap gia moi), kieu Cloudbeds. Keo sang loai khac thi
@@ -1270,9 +1360,11 @@ export default function StaffCalendar() {
       const stayErrNew = stayLengthError(restrictions, newPlan.id, newCheckIn, nightsBetween(newCheckIn, newCheckOut)) ?? arrivalError(restrictions, newPlan.id, newCheckIn) ?? departureError(restrictions, newPlan.id, newCheckOut);
       if (stayErrNew) { showToast(stayErrNew, "error"); return; }
       const channelPreserved = channelSameNights(res, newCheckIn, newCheckOut);
+      if (channelPreserved) priceChoice = "channel_preserved";
       if (!channelPreserved && bd.grandTotal !== res.totalAmount) {
-        const choice = await askPriceChoice(`Kéo sang loại phòng mới, tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal, res);
+        const choice = await askPriceChoice(dragDetail(bd.grandTotal), res.totalAmount, bd.grandTotal, res);
         if (!choice) return;
+        dragConfirmed = true; priceChoice = choice;
         if (choice === "charge") newTotal = bd.grandTotal;
       }
       newNightlyRates = channelPreserved ? channelPreservedNightlyRates(res, newCheckIn, newCheckOut, bd.perNight, bd.feesTotal) ?? nightlyForTotal(bd, newTotal) : nightlyForTotal(bd, newTotal);
@@ -1282,6 +1374,7 @@ export default function StaffCalendar() {
       // CASE2FIX2-20261213: keo doi ngay don kenh cung so dem giu tong
       // tien kenh, khong hoi Override/+tien, khong tinh gia goi PMS.
       if (channelSameNights(res, newCheckIn, newCheckOut)) {
+        priceChoice = "channel_preserved";
         newNightlyRates = channelPreservedNightlyRates(res, newCheckIn, newCheckOut) ?? undefined;
       } else {
       const plan = planObjs.find((p) => p.id === res.ratePlanId);
@@ -1295,12 +1388,19 @@ export default function StaffCalendar() {
       const stayErrDrag = stayLengthError(restrictions, plan.id, newCheckIn, nightsBetween(newCheckIn, newCheckOut));
       if (stayErrDrag) { showToast(stayErrDrag, "error"); return; }
       if (bd.grandTotal !== res.totalAmount) {
-        const choice = await askPriceChoice(`Đổi ngày: tổng tiền đổi từ ${fmtPrice(res.totalAmount)} thành ${fmtPrice(bd.grandTotal)}.`, res.totalAmount, bd.grandTotal, res);
+        const choice = await askPriceChoice(dragDetail(bd.grandTotal), res.totalAmount, bd.grandTotal, res);
         if (!choice) return;
+        dragConfirmed = true; priceChoice = choice;
         if (choice === "charge") newTotal = bd.grandTotal;
       }
       newNightlyRates = nightlyForTotal(bd, newTotal);
       }
+    }
+
+    if (!dragConfirmed) {
+      const label = dragging.roomNumber === null ? "Assign Room" : newType !== res.roomTypeId ? "Change Type" : newCheckIn !== res.checkIn ? "Change Dates" : "Move Room";
+      if (!(await askDragConfirm(dragDetail(newTotal), label))) return;
+      dragConfirmed = true;
     }
 
     // Cap nhat co dieu kien (2 tab): ngay/trang thai/loai/tong da doi o
@@ -1359,6 +1459,31 @@ export default function StaffCalendar() {
       })
     );
     queueChannexDates([...stayDates(res.checkIn, res.checkOut), ...stayDates(newCheckIn, newCheckOut)]);
+    // AUDIT1243: ghi Hoat dong don — writeAuditLog tu lay nguoi dang nhap
+    // (user_id + actor_name); summary/details ghi ro lam gi, cu -> moi.
+    const operation = dragging.roomNumber === null ? "assign_room"
+      : newType !== res.roomTypeId ? "change_room_type"
+      : newCheckIn !== res.checkIn && dragging.roomNumber !== roomNumber ? "move_room_and_dates"
+      : newCheckIn !== res.checkIn ? "move_dates" : "move_room";
+    const newRoomNumbers = dragging.roomNumber === null ? [...res.roomNumbers, roomNumber]
+      : res.roomNumbers.map((n) => (n === dragging.roomNumber ? roomNumber : n));
+    const audit = await writeAuditLog({
+      hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "booking_dragged",
+      entityType: "reservation", entityId: res.id,
+      summary: `Kéo thả Lịch phòng: ${res.guestName} (${res.id}) · ${dragging.roomNumber ? `phòng ${dragging.roomNumber}` : "chưa gán phòng"} (${typeName(res.roomTypeId)}) → phòng ${roomNumber} (${typeName(newType)}) · ${dShort(res.checkIn)}→${dShort(res.checkOut)}${newCheckIn === res.checkIn ? " giữ nguyên ngày" : ` ⇒ ${dShort(newCheckIn)}→${dShort(newCheckOut)}`} · tổng ${fmtPrice(res.totalAmount)}${newTotal === res.totalAmount ? " giữ nguyên" : ` → ${fmtPrice(newTotal)}`}${priceChoice === "override" ? " (Override giữ giá cũ)" : priceChoice === "charge" ? " (áp giá mới)" : priceChoice === "channel_preserved" ? " (giữ tổng tiền kênh)" : ""}`,
+      details: { source: "calendar_drag", operation, confirmed: dragConfirmed, reservationId: res.id,
+        guestName: res.guestName, status: res.status, channelCode: res.channelCode,
+        oldRoomNumber: dragging.roomNumber, newRoomNumber: roomNumber,
+        oldRoomNumbers: res.roomNumbers, newRoomNumbers,
+        oldRoomTypeId: res.roomTypeId, oldRoomTypeName: typeName(res.roomTypeId),
+        newRoomTypeId: newType, newRoomTypeName: typeName(newType),
+        oldCheckIn: res.checkIn, oldCheckOut: res.checkOut, newCheckIn, newCheckOut,
+        oldNights: nightsBetween(res.checkIn, res.checkOut), newNights: nightsBetween(newCheckIn, newCheckOut),
+        oldRatePlanId: res.ratePlanId, newRatePlanId: newPlanId,
+        oldTotalAmount: res.totalAmount, newTotalAmount: newTotal, currency, priceChoice,
+        warnings: check.warnings },
+    });
+    if (!audit.ok) showToast(`Đã kéo đơn nhưng chưa ghi được vào Hoạt động của đơn: ${audit.error ?? "lỗi ghi nhật ký"}`, "error");
   }
 
   async function setStatus(id: string, status: Reservation["status"], earlyChoice?: EarlyCheckoutChoice): Promise<boolean> {
@@ -1532,6 +1657,21 @@ export default function StaffCalendar() {
     return map;
   }, [groups, days, availData]);
   const leftByType = useMemo(() => Object.fromEntries(Object.entries(availabilityByType).map(([id, rows]) => [id, rows.map((x) => x.left)])), [availabilityByType]);
+  // AUDIT1253: gia BAN tung dem (goi Website dai dien, gom %/gia sua tay)
+  // nhu wizard tao don — khong hien gia goc 1.210.000 trong khi don Website
+  // +5% la 1.271.000. Thieu gia goi moi lui ve gia goc theo giai doan.
+  const basePriceByType = useMemo(() => {
+    const map: Record<string, Record<string, number>> = {};
+    for (const g of groups) {
+      map[g.typeId] = {};
+      for (const d of days) {
+        const period = basePeriods.find((x) => x.roomTypeId === g.typeId && x.from <= d && d <= x.to);
+        const v = rack[g.typeId]?.[d] ?? (period && period.price > 0 ? period.price : undefined);
+        if (v != null && v > 0) map[g.typeId][d] = v;
+      }
+    }
+    return map;
+  }, [groups, days, basePeriods, rack]);
   const overbookedCells = useMemo(() => groups.flatMap((g) => days.map((day, i) => ({ typeName: g.name, day, detail: availabilityByType[g.typeId]?.[i] })).filter((x) => (x.detail?.overbooked ?? 0) > 0)), [groups, days, availabilityByType]);
 
   // Dong ban theo loai phong + ngay (tu inventory_blocks) — chi de HIEN tren luoi,
@@ -1597,6 +1737,38 @@ export default function StaffCalendar() {
   }, [days]);
 
   const fmtPrice = (v?: number) => (v == null ? "" : formatMoneyExact(v, currency)); // CURR3-20261218
+  // AUDIT1253: tong popup = gia ban Website tung dem, khop wizard tao don.
+  const selFrom = cellSel ? days[Math.min(cellSel.fromIdx, cellSel.toIdx)] : "";
+  const selToNight = cellSel ? days[Math.max(cellSel.fromIdx, cellSel.toIdx)] : "";
+  const selCheckOut = selToNight ? addDays(selToNight, 1) : "";
+  const selTotal = cellSel ? days.slice(Math.min(cellSel.fromIdx, cellSel.toIdx), Math.max(cellSel.fromIdx, cellSel.toIdx) + 1)
+    .reduce<number | null>((sum, d) => { const v = basePriceByType[cellSel.roomTypeId]?.[d]; return sum == null || v == null ? null : sum + v; }, 0) : null;
+  const fmtCloudDay = (iso: string) => {
+    const d = new Date(iso + "T12:00:00");
+    const mon = ["Jan.", "Feb.", "Mar.", "Apr.", "May", "Jun.", "Jul.", "Aug.", "Sep.", "Oct.", "Nov.", "Dec."][d.getMonth()];
+    return `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()]}, ${mon} ${d.getDate()}`;
+  };
+  const cellSelAction = (kind: "create" | "hold" | "blocked" | "oos") => {
+    if (!cellSel) return;
+    const roomNumber = cellSel.roomNumber;
+    setCellSel(null);
+    if (kind === "create") {
+      try { window.sessionStorage.setItem("pms-calendar-to-booking", JSON.stringify({ roomNumber, roomTypeId: cellSel.roomTypeId, checkIn: selFrom, checkOut: selCheckOut })); } catch { /* bo qua */ }
+      router.push(`/${HOTEL_ID}/reservations/new`);
+    } else if (kind === "hold") {
+      setEditingHold(null);
+      setHfRoom(roomNumber); setHfFrom(selFrom); setHfTo(selToNight);
+      setHfFirstName(""); setHfLastName(""); setHfEmail(""); setHfPhone("");
+      setHfLength("24"); setHfFormat("hours"); setHfLengthTouched(false);
+      setShowHoldForm(true);
+    } else {
+      setEditingBlock(null);
+      setBfRoom(roomNumber); setBfFrom(selFrom); setBfTo(selToNight);
+      setBfKind(kind === "blocked" ? "out_of_order" : "out_of_service");
+      setBfReason("");
+      setShowBlockForm(true);
+    }
+  };
 
   // Nhom hien tren lich (loc theo dropdown All Room Types)
   const gridGroups = typeFilter ? groups.filter((g) => g.typeId === typeFilter) : groups;
@@ -1645,6 +1817,44 @@ export default function StaffCalendar() {
 
       {/* assignment-mode banner: da chuyen vao panel Assignments ben trai */}
 
+      {/* AUDIT1246: popup keo chon o trong kieu Cloudbeds */}
+      {cellSel?.pending && !cellSel.menu && (
+        <div className="pointer-events-none fixed z-40 max-w-[300px] rounded-lg bg-ink px-3 py-2 text-xs font-medium text-white shadow-lg"
+          style={{ left: Math.min(Math.max(cellSel.anchor.x - 60, 8), Math.max((typeof window !== "undefined" ? window.innerWidth : 1200) - 308, 8)), top: cellSel.anchor.y + 14 }}>
+          Đã chọn ngày bắt đầu — bấm ô ngày kết thúc, hoặc bấm lại ô này để mở menu · Esc hủy
+        </div>
+      )}
+      {cellSel?.menu && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setCellSel(null)} />
+          <div
+            className="fixed z-50 w-[264px] overflow-hidden rounded-xl border border-black/5 bg-surface shadow-[0_12px_32px_rgba(15,35,60,0.22)]"
+            style={{
+              left: Math.min(Math.max(cellSel.anchor.x - 52, 8), Math.max((typeof window !== "undefined" ? window.innerWidth : 1200) - 272, 8)),
+              top: cellSel.anchor.y + 224 > (typeof window !== "undefined" ? window.innerHeight : 800) ? Math.max(cellSel.anchor.y - 224, 8) : cellSel.anchor.y + 10,
+            }}
+          >
+            <div className="bg-[#4aa8de] px-3.5 pb-2.5 pt-3 text-white">
+              <div className="flex items-start justify-between gap-2">
+                <div className="text-sm font-bold leading-tight">{fmtCloudDay(selFrom)} – {fmtCloudDay(selCheckOut)}</div>
+                <button onClick={() => setCellSel(null)} aria-label="Đóng" className="-mr-1 -mt-0.5 flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-xs leading-none transition hover:bg-surface/20 active:scale-[0.96]">✕</button>
+              </div>
+              <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                <span className="text-xs font-medium text-white/90">Accommodation Total</span>
+                <span className="text-[15px] font-bold leading-none tabular-nums">{selTotal == null ? "—" : fmtPrice(selTotal)}</span>
+              </div>
+              <div className="mt-1 truncate text-[11px] leading-tight text-white/80" title={`Phòng ${cellSel.roomNumber} · ${typeName(cellSel.roomTypeId)} · ${diffDays(selFrom, selCheckOut)} đêm`}>Phòng {cellSel.roomNumber} · {typeName(cellSel.roomTypeId)} · {diffDays(selFrom, selCheckOut)} đêm</div>
+            </div>
+            <div className="p-1.5 text-sm">
+              <button onClick={() => cellSelAction("create")} className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Create New Reservation</button>
+              <button onClick={() => cellSelAction("hold")} className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Courtesy Hold</button>
+              <button onClick={() => cellSelAction("blocked")} className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Blocked Dates</button>
+              <button onClick={() => cellSelAction("oos")} className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Out of Service</button>
+            </div>
+          </div>
+        </>
+      )}
+
       {/* popup nho tai o vua bam: ngay o + Assign / Go to Reservation */}
       {assigningBooking && pendingRoom && !selected && spotAnchor && (
         <>
@@ -1668,89 +1878,112 @@ export default function StaffCalendar() {
         </>
       )}
 
-      {/* Block-a-room form (mo bang muc Chan phong trong menu + xanh) */}
+      {/* AUDIT1252: form popup Blocked Dates / Out of Service kieu Cloudbeds */}
       {showBlockForm && (
-        <div
-          key={editingBlock ? editingBlock.id : "new"}
-          ref={blockFormRef}
-          className="cb-card page-enter mb-4 flex flex-wrap items-end gap-3 p-4 text-sm text-ink ring-2 ring-primary"
-        >
-          <div className="flex w-full items-center justify-between">
-            <span className="text-base font-bold text-primary">{editingBlock ? `Sửa chặn phòng ${editingBlock.roomNumber}` : "Chặn phòng mới"}</span>
-            <button onClick={() => { setShowBlockForm(false); setEditingBlock(null); }} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
+        <div className="fixed inset-0 z-[80] flex items-start justify-center overflow-y-auto p-4" onMouseDown={(e) => { if (e.target === e.currentTarget) { setShowBlockForm(false); setEditingBlock(null); } }}>
+          <div role="dialog" aria-modal="true" aria-label={bfKind === "out_of_order" ? "BLOCK DATES" : "OUT OF SERVICE"} className="page-enter my-auto w-full max-w-[560px] rounded-md bg-surface shadow-[0_18px_50px_rgba(15,35,60,0.28)]">
+            <div className="flex items-center justify-between px-5 pb-3 pt-4">
+              <h2 className="flex items-center gap-2 text-[15px] font-bold uppercase tracking-wide text-ink">
+                <span className="flex h-4 w-4 items-center justify-center rounded-full bg-ink text-[10px] font-bold text-white">?</span>
+                {bfKind === "out_of_order" ? "Block Dates" : "Out of Service"}
+              </h2>
+              <button type="button" aria-label="Đóng" onClick={() => { setShowBlockForm(false); setEditingBlock(null); }} className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-lg leading-none text-muted transition hover:bg-surface-muted hover:text-ink active:scale-95">×</button>
+            </div>
+            <div className="space-y-5 px-5 pb-5 pt-1 text-sm text-ink">
+              <div className="grid grid-cols-2 gap-4">
+                <label className="block">
+                  <span className="mb-1 block font-bold text-ink">From <span className="text-danger">*</span></span>
+                  <DatePicker fullWidth value={bfFrom} onChange={(d) => { setBfFrom(d); if (bfTo < d) setBfTo(d); }} />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block font-bold text-ink">To <span className="text-danger">*</span></span>
+                  <DatePicker fullWidth value={addDays(bfTo, 1)} min={addDays(bfFrom, 1)} rangeStart={bfFrom} onChange={(d) => setBfTo(addDays(d, -1))} />
+                </label>
+              </div>
+              <label className="block">
+                <span className="mb-1 block font-bold text-ink">Select Accommodations <span className="text-danger">*</span></span>
+                <select value={bfRoom} onChange={(e) => setBfRoom(e.target.value)} className="h-[42px] w-full cursor-pointer rounded-md border border-line bg-surface-muted px-3 text-sm text-ink outline-none transition hover:brightness-95 focus:border-primary focus:ring-2 focus:ring-primary/30">
+                  <option value="">— Chọn phòng —</option>
+                  {rooms.map((r) => (<option key={r.number} value={r.number}>{r.number} — {typeName(r.roomTypeId)}</option>))}
+                </select>
+              </label>
+              <label className="block">
+                <span className="mb-1 block font-bold text-ink">Reason <span className="text-danger">*</span></span>
+                <textarea value={bfReason} onChange={(e) => setBfReason(e.target.value)} rows={4} placeholder="Reason" className="w-full resize-y border-0 border-b border-line bg-transparent px-0 py-2 text-sm text-ink outline-none transition placeholder:text-muted focus:border-primary" />
+              </label>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
+              <button type="button" disabled={blockSaving} onClick={saveBlock} className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-5 py-2 text-sm font-bold uppercase text-white shadow-sm transition hover:brightness-95 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50">✓ {blockSaving ? "Saving…" : "Save"}</button>
+              <button type="button" onClick={() => { setShowBlockForm(false); setEditingBlock(null); }} className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-muted px-5 py-2 text-sm font-bold uppercase text-ink transition hover:brightness-95 active:scale-[0.97]">× Cancel</button>
+            </div>
           </div>
-          <label>
-            Phòng
-            <select value={bfRoom} onChange={(e) => setBfRoom(e.target.value)} className="ml-2 rounded-lg border border-line px-2 py-2">
-              <option value="">— Chọn phòng —</option>
-              {rooms.map((r) => (
-                <option key={r.number} value={r.number}>{r.number} — {typeName(r.roomTypeId)}</option>
-              ))}
-            </select>
-          </label>
-          <div className="flex items-center gap-2">
-            <span className="text-sm">Từ đêm → đến đêm (tính cả đêm này)</span>
-            <DateRangePicker from={bfFrom} to={bfTo} onChange={(f, t) => { setBfFrom(f); setBfTo(t); }} />
-          </div>
-          <label>
-            Loại chặn
-            <select value={bfKind} onChange={(e) => setBfKind(e.target.value as RoomBlock["kind"])} className="ml-2 rounded-lg border border-line px-2 py-2">
-              <option value="out_of_order">Phòng hỏng — trừ khỏi phòng bán được</option>
-              <option value="out_of_service">Tạm đóng — vẫn tính trong tồn, chỉ đánh dấu</option>
-            </select>
-          </label>
-          <label>
-            Lý do
-            <input value={bfReason} onChange={(e) => setBfReason(e.target.value)} className="ml-2 rounded-lg border border-line px-2 py-2" placeholder="VD: Sửa điều hoà" />
-          </label>
-          <button onClick={saveBlock} className="cb-btn-primary px-4 py-2 text-sm">{editingBlock ? "Lưu sửa" : "Thêm chặn"}</button>
         </div>
       )}
 
+      {/* AUDIT1252: form popup Courtesy Hold kieu Cloudbeds */}
       {showHoldForm && (
-        <div
-          ref={holdFormRef}
-          className="cb-card page-enter mb-4 flex flex-wrap items-end gap-3 p-4 text-sm text-ink ring-2 ring-warning"
-        >
-          <div className="flex w-full items-center justify-between">
-            <span className="text-base font-bold text-warning">Giữ phòng tạm — chỉ chặn trong PMS, không đẩy lên kênh</span>
-            <button onClick={() => setShowHoldForm(false)} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
+        <div className="fixed inset-0 z-[80] flex items-start justify-center overflow-y-auto p-4" onMouseDown={(e) => { if (e.target === e.currentTarget) { setShowHoldForm(false); setEditingHold(null); } }}>
+          <div role="dialog" aria-modal="true" aria-label="COURTESY HOLD" className="page-enter my-auto w-full max-w-[620px] rounded-md bg-surface shadow-[0_18px_50px_rgba(15,35,60,0.28)]">
+            <div className="flex items-center justify-between px-5 pb-3 pt-4">
+              <h2 className="flex items-center gap-2 text-[15px] font-bold uppercase tracking-wide text-ink">
+                <span className="flex h-4 w-4 items-center justify-center rounded-full bg-ink text-[10px] font-bold text-white">?</span>
+                Courtesy Hold
+              </h2>
+              <button type="button" aria-label="Đóng" onClick={() => { setShowHoldForm(false); setEditingHold(null); }} className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-lg leading-none text-muted transition hover:bg-surface-muted hover:text-ink active:scale-95">×</button>
+            </div>
+            <div className="space-y-5 px-5 pb-5 pt-1 text-sm text-ink">
+              <div className="grid grid-cols-2 gap-4">
+                <label className="block">
+                  <span className="mb-1 block font-bold text-ink">From <span className="text-danger">*</span></span>
+                  <DatePicker fullWidth value={hfFrom} onChange={(d) => { setHfFrom(d); if (hfTo < d) setHfTo(d); }} />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block font-bold text-ink">To <span className="text-danger">*</span></span>
+                  <DatePicker fullWidth value={addDays(hfTo, 1)} min={addDays(hfFrom, 1)} rangeStart={hfFrom} onChange={(d) => setHfTo(addDays(d, -1))} />
+                </label>
+              </div>
+              <label className="block">
+                <span className="mb-1 block font-bold text-ink">Select Accommodations <span className="text-danger">*</span></span>
+                <select value={hfRoom} onChange={(e) => setHfRoom(e.target.value)} className="h-[42px] w-full cursor-pointer rounded-md border border-line bg-surface-muted px-3 text-sm text-ink outline-none transition hover:brightness-95 focus:border-primary focus:ring-2 focus:ring-primary/30">
+                  <option value="">— Chọn phòng —</option>
+                  {rooms.map((r) => (<option key={r.number} value={r.number}>{r.number} — {typeName(r.roomTypeId)}</option>))}
+                </select>
+              </label>
+              <div className="grid grid-cols-2 gap-4">
+                <label className="block">
+                  <span className="mb-1 block font-bold text-ink">First Name <span className="text-danger">*</span></span>
+                  <input value={hfFirstName} onChange={(e) => setHfFirstName(e.target.value)} placeholder="First Name" className="w-full border-0 border-b border-line bg-transparent px-0 py-2 text-sm text-ink outline-none transition placeholder:text-muted focus:border-primary" />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block font-bold text-ink">Last Name <span className="text-danger">*</span></span>
+                  <input value={hfLastName} onChange={(e) => setHfLastName(e.target.value)} placeholder="Last Name" className="w-full border-0 border-b border-line bg-transparent px-0 py-2 text-sm text-ink outline-none transition placeholder:text-muted focus:border-primary" />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block font-bold text-ink">Length of Hold <span className="text-danger">*</span></span>
+                  <input value={hfLength} inputMode="decimal" onChange={(e) => { setHfLength(e.target.value.split("-").join("")); setHfLengthTouched(true); }} className="w-full border-0 border-b border-line bg-transparent px-0 py-2 text-sm text-ink outline-none transition focus:border-primary" />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block font-bold text-ink">Format</span>
+                  <select value={hfFormat} onChange={(e) => { setHfFormat(e.target.value as "hours" | "days"); setHfLengthTouched(true); }} className="w-full cursor-pointer border-0 border-b border-line bg-transparent px-0 py-2 text-sm text-ink outline-none transition hover:brightness-95 focus:border-primary">
+                    <option value="hours">Hours</option>
+                    <option value="days">Days</option>
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="mb-1 block font-bold text-ink">Email <span className="text-danger">*</span></span>
+                  <input type="email" value={hfEmail} onChange={(e) => setHfEmail(e.target.value)} placeholder="Email" className="w-full border-0 border-b border-line bg-transparent px-0 py-2 text-sm text-ink outline-none transition placeholder:text-muted focus:border-primary" />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block font-bold text-ink">Phone <span className="text-danger">*</span></span>
+                  <input type="tel" value={hfPhone} onChange={(e) => setHfPhone(e.target.value)} placeholder="Phone" className="w-full border-0 border-b border-line bg-transparent px-0 py-2 text-sm text-ink outline-none transition placeholder:text-muted focus:border-primary" />
+                </label>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
+              <button type="button" disabled={holdSaving} onClick={saveHold} className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-5 py-2 text-sm font-bold uppercase text-white shadow-sm transition hover:brightness-95 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50">✓ {holdSaving ? "Saving…" : "Save"}</button>
+              <button type="button" onClick={() => { setShowHoldForm(false); setEditingHold(null); }} className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-muted px-5 py-2 text-sm font-bold uppercase text-ink transition hover:brightness-95 active:scale-[0.97]">× Cancel</button>
+            </div>
           </div>
-          <label>
-            Phòng
-            <select value={hfRoom} onChange={(e) => setHfRoom(e.target.value)} className="ml-2 rounded-lg border border-line px-2 py-2">
-              <option value="">— Chọn phòng —</option>
-              {rooms.map((r) => (
-                <option key={r.number} value={r.number}>{r.number} — {typeName(r.roomTypeId)}</option>
-              ))}
-            </select>
-          </label>
-          <div className="flex items-center gap-2">
-            <span className="text-sm">Từ đêm → đến đêm (tính cả đêm này)</span>
-            <DateRangePicker from={hfFrom} to={hfTo} onChange={(f, t) => { setHfFrom(f); setHfTo(t); }} />
-          </div>
-          <label>
-            Tên khách
-            <input value={hfGuest} onChange={(e) => setHfGuest(e.target.value)} className="ml-2 rounded-lg border border-line px-2 py-2" placeholder="VD: Anh Tuấn" />
-          </label>
-          <label>
-            SĐT
-            <input value={hfPhone} onChange={(e) => setHfPhone(e.target.value)} className="ml-2 rounded-lg border border-line px-2 py-2" placeholder="VD: 090..." />
-          </label>
-          <label>
-            Giữ đến
-            <select value={hfHours} onChange={(e) => setHfHours(Number(e.target.value))} className="ml-2 rounded-lg border border-line px-2 py-2">
-              <option value={4}>4 giờ nữa</option>
-              <option value={8}>8 giờ nữa</option>
-              <option value={12}>12 giờ nữa</option>
-              <option value={24}>24 giờ nữa</option>
-            </select>
-          </label>
-          <label>
-            Lý do
-            <input value={hfReason} onChange={(e) => setHfReason(e.target.value)} className="ml-2 rounded-lg border border-line px-2 py-2" placeholder="VD: Để khách hỏi vợ đã" />
-          </label>
-          <button onClick={saveHold} className="cb-btn-primary px-4 py-2 text-sm">Giữ phòng</button>
         </div>
       )}
 
@@ -1886,7 +2119,7 @@ export default function StaffCalendar() {
                                 const free = rooms.filter((rm) =>
                                   rm.roomTypeId === assignEffType &&
                                   rm.housekeepingStatus !== "out_of_order" && // CASE18FIX-20261213
-                                  !roomBlockOn(blocks, rm.number, d, "out_of_order") &&
+                                  !roomBlockOn(blocks, rm.number, d) && // AUDIT1251: ca 2 loai chan deu khong con trong
                                   !reservations.some((o) => o.id !== assigningBooking.id && !["cancelled", "no_show", "checked_out"].includes(o.status) && o.roomNumbers.includes(rm.number) && o.checkIn <= d && d < o.checkOut)
                                 );
                                 return <div key={d}>Đêm {d.slice(5)} còn: {free.length > 0 ? free.map((rm) => rm.number).join(", ") : "hết"}</div>;
@@ -1964,8 +2197,9 @@ export default function StaffCalendar() {
                       <div className="fixed inset-0 z-40" onClick={() => setQuickOpen(false)} />
                       <div className="absolute left-0 top-10 z-50 w-60 overflow-hidden rounded-xl border border-line bg-surface shadow-2xl">
                         <a href={`/${HOTEL_ID}/reservations/new`} className="block px-3 py-2 text-sm font-medium text-ink hover:bg-primary-soft">＋ Tạo đặt phòng mới</a>
-                        <button onClick={() => { openNewBlock(); setQuickOpen(false); }} className="block w-full px-3 py-2 text-left text-sm font-medium text-ink hover:bg-primary-soft">⊘ Chặn phòng</button>
-                        <button onClick={() => { openNewHold(); setQuickOpen(false); }} className="block w-full px-3 py-2 text-left text-sm font-medium text-ink hover:bg-primary-soft">◷ Giữ phòng tạm</button>
+                        <button onClick={() => { openNewHold(); setQuickOpen(false); }} className="block w-full cursor-pointer px-3 py-2 text-left text-sm font-medium text-ink transition hover:bg-primary-soft active:scale-[0.99]">› Courtesy Hold</button>
+                        <button onClick={() => { openNewBlock("out_of_order"); setQuickOpen(false); }} className="block w-full cursor-pointer px-3 py-2 text-left text-sm font-medium text-ink transition hover:bg-primary-soft active:scale-[0.99]">› Blocked Dates</button>
+                        <button onClick={() => { openNewBlock("out_of_service"); setQuickOpen(false); }} className="block w-full cursor-pointer px-3 py-2 text-left text-sm font-medium text-ink transition hover:bg-primary-soft active:scale-[0.99]">› Out of Service</button>
                       </div>
                     </>
                   )}
@@ -1990,7 +2224,7 @@ export default function StaffCalendar() {
               {/* 4-7. Loai phong + phong */}
               {gridGroups.map((g) => (
                 <div key={g.typeId}>
-                  <div onClick={() => setCollapsedTypes((c) => ({ ...c, [g.typeId]: !c[g.typeId] }))} title={collapsedTypes[g.typeId] ? "Mở rộng loại phòng" : "Thu gọn loại phòng"} className="flex h-8 cursor-pointer items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-2 hover:bg-primary-soft">
+                  <div onClick={() => setCollapsedTypes((c) => ({ ...c, [g.typeId]: !c[g.typeId] }))} title={collapsedTypes[g.typeId] ? "Mở rộng loại phòng" : "Thu gọn loại phòng"} className="flex h-10 cursor-pointer items-center justify-between border-b border-[var(--nui-bg)] bg-surface px-2 hover:bg-primary-soft">
                     <span className="whitespace-nowrap text-xs font-bold text-ink">{collapsedTypes[g.typeId] ? "▸" : "▾"} {g.name}</span>
                   </div>
                   {(stopSellByType[g.typeId] || planStopByType[g.typeId]) && (
@@ -2049,12 +2283,13 @@ export default function StaffCalendar() {
                     {days.map((d, i) => {
                       const left = leftByType[g.typeId]?.[i] ?? 0;
                       const detail = availabilityByType[g.typeId]?.[i];
+                      const nightlyPrice = basePriceByType[g.typeId]?.[d];
                       return (
-                        <div key={d} title={detail ? `Bán được ${detail.sellable} · đã gán ${detail.assignedUsed} · chưa gán ${detail.unassignedUsed}${detail.held ? ` · giữ phòng ${detail.held}` : ""}${detail.overbooked ? ` · THỪA ${detail.overbooked} đơn` : ""}` : undefined} className={`flex h-8 flex-col items-center justify-center border-b border-l border-[var(--nui-bg)] px-0.5 text-center leading-tight ${left < 0 ? "bg-danger-soft" : d === assignDate ? "bg-warning-soft" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}>
-                          <div className={`text-xs font-bold ${left < 0 ? "text-danger" : "text-ink"}`}>
+                        <div key={d} title={`${detail ? `Bán được ${detail.sellable} · đã gán ${detail.assignedUsed} · chưa gán ${detail.unassignedUsed}${detail.held ? ` · giữ phòng ${detail.held}` : ""}${detail.overbooked ? ` · THỪA ${detail.overbooked} đơn` : ""} · ` : ""}${nightlyPrice != null ? `Giá bán Website ${fmtPrice(nightlyPrice)}/đêm` : "Chưa có giá bán cho đêm này"}`} className={`flex h-10 flex-col items-center justify-center gap-0.5 border-b border-l border-[var(--nui-bg)] px-0.5 text-center leading-tight ${left < 0 ? "bg-danger-soft" : d === assignDate ? "bg-warning-soft" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}>
+                          <div className={`text-sm font-bold tabular-nums ${left < 0 ? "text-danger" : "text-ink"}`}>
                             {left < 0 ? `Thừa ${-left}` : left}
                           </div>
-                          <div className="text-[10px] text-muted">{fmtPrice(rack[g.typeId]?.[d])}</div>
+                          <div className={`whitespace-nowrap text-[11px] tabular-nums underline decoration-dotted underline-offset-2 ${nightlyPrice != null ? "text-muted" : "text-muted/60"}`}>{nightlyPrice != null ? fmtPrice(nightlyPrice) : "—"}</div>
                         </div>
                       );
                     })}
@@ -2087,6 +2322,7 @@ export default function StaffCalendar() {
                         {days.map((day, dayIndex) => (
                           <div
                             key={day}
+                            data-empty-cell="1"
                             onDragOver={(e) => {
                               e.preventDefault();
                               if (!dragging) return;
@@ -2097,6 +2333,34 @@ export default function StaffCalendar() {
                               );
                             }}
                             onDrop={() => handleDrop(room.number, dayIndex)}
+                            onMouseDown={(e) => {
+                              // AUDIT1248: chi chon khi bam vao nen o trong
+                              // (khong phai thanh don/chan/giu), khong dang gan
+                              // phong, khong dang keo don.
+                              if (e.button !== 0 || assigningBooking || dragging) return;
+                              if (e.target !== e.currentTarget) return;
+                              e.preventDefault();
+                              setSelectedId(null); setSelectedBlockId(null); setSelectedHoldId(null);
+                              if (cellSel?.pending && !cellSel.menu && cellSel.roomNumber === room.number) {
+                                // Cu bam thu hai tren cung phong: o nay la ngay cuoi
+                                // (bam lai cung o = nhap dup, khoang 1 dem).
+                                cellPressRef.current = { roomNumber: room.number, startIdx: cellSel.fromIdx, moved: false, secondClick: true };
+                                setCellSel({ ...cellSel, toIdx: dayIndex, anchor: { x: e.clientX, y: e.clientY } });
+                              } else {
+                                cellPressRef.current = { roomNumber: room.number, startIdx: dayIndex, moved: false, secondClick: false };
+                                setCellSel({ roomNumber: room.number, roomTypeId: room.roomTypeId, fromIdx: dayIndex, toIdx: dayIndex, anchor: { x: e.clientX, y: e.clientY }, menu: false });
+                              }
+                            }}
+                            onMouseEnter={() => {
+                              if (!cellSel || cellSel.menu || cellSel.roomNumber !== room.number || cellSel.toIdx === dayIndex) return;
+                              // Dang giu chuot keo, hoac dang cho bam o cuoi: xem truoc khoang.
+                              if (cellPressRef.current) {
+                                if (dayIndex !== cellPressRef.current.startIdx) cellPressRef.current.moved = true;
+                                setCellSel({ ...cellSel, toIdx: dayIndex });
+                              } else if (cellSel.pending) {
+                                setCellSel({ ...cellSel, toIdx: dayIndex });
+                              }
+                            }}
                             onClick={(e) => {
                               if (
                                 assigningBooking &&
@@ -2109,8 +2373,10 @@ export default function StaffCalendar() {
                               }
                             }}
                             style={{ height: 37 }}
-                            className={`relative border-b border-l border-[var(--nui-bg)] ${
-                              assigningBooking &&
+                            className={`relative cursor-pointer border-b border-l border-[var(--nui-bg)] ${
+                              cellSel && cellSel.roomNumber === room.number && dayIndex >= Math.min(cellSel.fromIdx, cellSel.toIdx) && dayIndex <= Math.max(cellSel.fromIdx, cellSel.toIdx)
+                                ? "cursor-pointer bg-[#fff3bf] shadow-[inset_0_0_0_2px_#f5b301]"
+                                : assigningBooking &&
                               day >= assigningBooking.checkIn &&
                               day < assigningBooking.checkOut &&
                               roomFitsForType(assigningBooking, room, assignEffType ?? assigningBooking.roomTypeId)
@@ -2137,9 +2403,9 @@ export default function StaffCalendar() {
                                 return (
                                   <div
                                     key={b.id}
-                                    onClick={(e) => { e.stopPropagation(); setSelectedBlockId(b.id); }}
-                                    title={`${b.kind === "out_of_order" ? "Phòng hỏng" : "Tạm đóng"} · ${b.from} → ${b.to} · ${b.reason} (bấm để xem / xoá)`}
-                                    className={`absolute z-[5] flex cursor-pointer items-center gap-1 overflow-hidden whitespace-nowrap pl-3 pr-1.5 text-[11px] font-medium text-white transition hover:brightness-95 active:scale-[0.99] active:brightness-90 ${b.kind === "out_of_order" ? "bg-muted" : "bg-muted"}`}
+                                    onClick={(e) => { e.stopPropagation(); setSelectedBlockId(b.id); setBlockAnchor({ x: e.clientX, y: e.clientY }); setSelectedHoldId(null); setHoldAnchor(null); }}
+                                    title={`${b.kind === "out_of_order" ? "Blocked Dates" : "Out of Service"} · ${b.from} → ${addDays(b.to, 1)} · ${b.reason}`}
+                                    className={`absolute z-[5] flex cursor-pointer items-center gap-1 overflow-hidden whitespace-nowrap pl-3 pr-1.5 text-[11px] font-medium text-white transition hover:brightness-95 active:scale-[0.99] active:brightness-90 ${b.kind === "out_of_order" ? "bg-[#3f4448]" : "bg-[#f04444]"}`}
                                     style={{
                                       top: 3.5, height: 30,
                                       left: startsMid ? "calc(50% - 5px)" : "2px",
@@ -2166,9 +2432,9 @@ export default function StaffCalendar() {
                                 return (
                                   <div
                                     key={h.id}
-                                    onClick={(e) => { e.stopPropagation(); setSelectedHoldId(h.id); }}
-                                    title={`Đang giữ cho ${h.guestName || "khách"} · ${h.from} → ${h.to} · hết hạn ${new Date(h.expiresAt).toLocaleString("vi-VN")} (bấm để tạo đơn / hủy giữ)`}
-                                    className="absolute z-[6] flex cursor-pointer items-center overflow-hidden whitespace-nowrap bg-warning-soft pl-3 pr-1.5 text-[11px] font-medium text-warning shadow-[inset_0_0_0_1px_var(--cb-warning,#f59e0b)] transition hover:brightness-95 active:scale-[0.99] active:brightness-90"
+                                    onClick={(e) => { e.stopPropagation(); setSelectedHoldId(h.id); setHoldAnchor({ x: e.clientX, y: e.clientY }); setSelectedBlockId(null); setBlockAnchor(null); }}
+                                    title={`Courtesy Hold · ${h.guestName || "khách"} · ${h.from} → ${addDays(h.to, 1)} · hết hạn ${new Date(h.expiresAt).toLocaleString("vi-VN")}`}
+                                    className="absolute z-[6] flex cursor-pointer items-center overflow-hidden whitespace-nowrap bg-[#4aa8de] pl-3 pr-1.5 text-[11px] font-medium text-white transition hover:brightness-95 active:scale-[0.99] active:brightness-90"
                                     style={{
                                       top: 3.5, height: 30,
                                       left: startsMid ? "calc(50% - 5px)" : "2px",
@@ -2176,7 +2442,7 @@ export default function StaffCalendar() {
                                       clipPath: `polygon(${startIdx < 0 ? "0" : "12px"} 0, 100% 0, calc(100% - ${endIdx > days.length ? "0px" : "12px"}) 100%, 0 100%)`,
                                     }}
                                   >
-                                    ◷ Đang giữ · {h.guestName || "khách"}
+                                    {h.guestName || "Courtesy Hold"}
                                   </div>
                                 );
                               })}
@@ -2294,41 +2560,63 @@ export default function StaffCalendar() {
       </div>
       </div>
 
-      {/* selected room-block panel */}
-      {selectedBlock && (
-        <div className="cb-card mt-3 flex flex-wrap items-center gap-3 p-4 text-sm text-ink">
-          <span className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-bold text-white ${selectedBlock.kind === "out_of_order" ? "bg-muted" : "bg-muted"}`}>
-            {selectedBlock.kind === "out_of_order" ? (<><IconBan className="h-3.5 w-3.5" /> PHÒNG HỎNG</>) : (<><IconDroplet className="h-3.5 w-3.5" /> TẠM ĐÓNG</>)}
-          </span>
-          <span className="font-semibold">Phòng {selectedBlock.roomNumber}</span>
-          <span>{selectedBlock.from} → {selectedBlock.to} (đến đêm {selectedBlock.to})</span>
-          <span className="text-muted">{selectedBlock.reason}</span>
-          <span className="ml-auto flex gap-2">
-            <button onClick={() => openEditBlock(selectedBlock)} className="cb-btn-ghost px-3 py-1.5 text-sm">Sửa</button>
-            <button onClick={() => removeBlock(selectedBlock.id)} className="rounded-lg border border-danger px-3 py-1.5 text-sm font-semibold text-danger hover:bg-danger-soft">
-              Xoá chặn (mở phòng lại)
-            </button>
-            <button onClick={() => setSelectedBlockId(null)} className="cb-btn-ghost px-3 py-1.5 text-sm">Đóng</button>
-          </span>
-        </div>
-      )}
+      {/* AUDIT1252: popup thanh Blocked Dates / Out of Service kieu Cloudbeds */}
+      {selectedBlock && blockAnchor && (() => {
+        const W = 300, H = 168;
+        const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+        const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+        const left = Math.min(Math.max(blockAnchor.x - W / 2, 8), Math.max(vw - W - 8, 8));
+        const above = blockAnchor.y - H - 14 >= 8;
+        const top = above ? blockAnchor.y - H - 14 : Math.min(blockAnchor.y + 14, Math.max(vh - H - 8, 8));
+        const oos = selectedBlock.kind === "out_of_service";
+        return (
+          <>
+            <div className="fixed inset-0 z-40" onClick={() => { setSelectedBlockId(null); setBlockAnchor(null); }} />
+            <div className="fixed z-50 w-[300px] max-w-[calc(100vw-16px)] rounded-md bg-surface shadow-[0_14px_36px_rgba(15,35,60,0.28)]" style={{ left, top }}>
+              <div className={`relative rounded-t-md px-4 py-3 text-white ${oos ? "bg-[#f04444]" : "bg-[#3f4448]"}`}>
+                <div className="pr-7 text-[15px] font-bold leading-tight">{oos ? "Out Of Service" : "Blocked Dates"}</div>
+                <div className="mt-0.5 truncate pr-7 text-sm leading-tight" title={selectedBlock.reason}>{selectedBlock.reason}</div>
+                <button type="button" aria-label="Đóng" onClick={() => { setSelectedBlockId(null); setBlockAnchor(null); }} className="absolute right-2 top-2 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-sm leading-none transition hover:bg-white/20 active:scale-95">×</button>
+              </div>
+              <div className="px-4 py-3 text-[15px]">
+                <button type="button" onClick={() => removeBlock(selectedBlock.id)} className="flex w-full cursor-pointer items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Clear Dates</span></button>
+                <button type="button" onClick={() => openEditBlock(selectedBlock)} className="flex w-full cursor-pointer items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Edit</span></button>
+              </div>
+              <span aria-hidden className={`absolute left-1/2 h-4 w-4 -translate-x-1/2 rotate-45 bg-surface ${above ? "-bottom-2 shadow-[3px_3px_6px_rgba(15,35,60,0.12)]" : "-top-2"}`} />
+            </div>
+          </>
+        );
+      })()}
 
-      {selectedHold && (
-        <div className="cb-card mt-3 flex flex-wrap items-center gap-3 p-4 text-sm text-ink">
-          <span className="inline-flex items-center gap-1 rounded-md border border-dashed border-warning bg-warning-soft px-2 py-1 text-xs font-bold text-warning">
-            ◷ ĐANG GIỮ
-          </span>
-          <span className="font-semibold">Phòng {selectedHold.roomNumber}</span>
-          <span>{selectedHold.from} → {selectedHold.to} (đến đêm {selectedHold.to})</span>
-          <span className="text-muted">{selectedHold.guestName || "khách"}{selectedHold.guestPhone ? ` · ${selectedHold.guestPhone}` : ""}{selectedHold.reason ? ` · ${selectedHold.reason}` : ""}</span>
-          <span className="text-muted">Hết hạn {new Date(selectedHold.expiresAt).toLocaleString("vi-VN")}</span>
-          <span className="ml-auto flex gap-2">
-            <button onClick={() => convertHoldToBooking(selectedHold)} className="cb-btn-primary px-3 py-1.5 text-sm">Tạo đơn từ giữ này</button>
-            <button onClick={() => releaseHold(selectedHold.id)} className="rounded-lg border border-danger px-3 py-1.5 text-sm font-semibold text-danger hover:bg-danger-soft">Hủy giữ</button>
-            <button onClick={() => setSelectedHoldId(null)} className="cb-btn-ghost px-3 py-1.5 text-sm">Đóng</button>
-          </span>
-        </div>
-      )}
+      {/* AUDIT1252: popup thanh Courtesy Hold kieu Cloudbeds */}
+      {selectedHold && holdAnchor && (() => {
+        const W = 320, H = 218;
+        const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+        const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+        const left = Math.min(Math.max(holdAnchor.x - W / 2, 8), Math.max(vw - W - 8, 8));
+        const above = holdAnchor.y - H - 14 >= 8;
+        const top = above ? holdAnchor.y - H - 14 : Math.min(holdAnchor.y + 14, Math.max(vh - H - 8, 8));
+        const exp = new Date(selectedHold.expiresAt);
+        const expText = `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][exp.getDay()]}, ${["Jan.", "Feb.", "Mar.", "Apr.", "May", "Jun.", "Jul.", "Aug.", "Sep.", "Oct.", "Nov.", "Dec."][exp.getMonth()]} ${exp.getDate()} ${String(exp.getHours() % 12 || 12).padStart(2, "0")}:${String(exp.getMinutes()).padStart(2, "0")} ${exp.getHours() >= 12 ? "PM" : "AM"}`;
+        return (
+          <>
+            <div className="fixed inset-0 z-40" onClick={() => { setSelectedHoldId(null); setHoldAnchor(null); }} />
+            <div className="fixed z-50 w-[320px] max-w-[calc(100vw-16px)] rounded-md bg-surface shadow-[0_14px_36px_rgba(15,35,60,0.28)]" style={{ left, top }}>
+              <div className="relative rounded-t-md bg-[#4aa8de] px-4 py-3 text-white">
+                <div className="truncate pr-7 text-[15px] font-bold leading-tight" title={selectedHold.guestName}>{selectedHold.guestName || "Courtesy Hold"}</div>
+                <div className="mt-0.5 pr-7 text-sm leading-tight">Expires: {expText}</div>
+                <button type="button" aria-label="Đóng" onClick={() => { setSelectedHoldId(null); setHoldAnchor(null); }} className="absolute right-2 top-2 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-sm leading-none transition hover:bg-white/20 active:scale-95">×</button>
+              </div>
+              <div className="px-4 py-3 text-[15px]">
+                <button type="button" onClick={() => convertHoldToBooking(selectedHold)} className="flex w-full cursor-pointer items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Confirm Reservation</span></button>
+                <button type="button" onClick={() => releaseHold(selectedHold.id)} className="flex w-full cursor-pointer items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Cancel Hold</span></button>
+                <button type="button" onClick={() => openEditHold(selectedHold)} className="flex w-full cursor-pointer items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Edit</span></button>
+              </div>
+              <span aria-hidden className={`absolute left-1/2 h-4 w-4 -translate-x-1/2 rotate-45 bg-surface ${above ? "-bottom-2 shadow-[3px_3px_6px_rgba(15,35,60,0.12)]" : "-top-2"}`} />
+            </div>
+          </>
+        );
+      })()}
 
       {/* ---------- booking popup (kieu Cloudbeds) ---------- */}
       {selected && (
@@ -2430,20 +2718,22 @@ export default function StaffCalendar() {
           onCancel={() => { const r = confirmReq.resolve; setConfirmReq(null); r(false); }}
         />
       )}
+      {dragConfirmReq && (
+        <DragConfirmDialog
+          detail={dragConfirmReq.detail}
+          confirmLabel={dragConfirmReq.confirmLabel}
+          onConfirm={() => { const r = dragConfirmReq.resolve; setDragConfirmReq(null); r(true); }}
+          onCancel={() => { const r = dragConfirmReq.resolve; setDragConfirmReq(null); r(false); }}
+        />
+      )}
       {priceChoiceReq && (
-        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-transparent p-4" onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r(null); }}>
-          <div className="w-full max-w-sm rounded-xl border border-line bg-surface p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-start gap-3">
-              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-warning-soft text-base text-warning">⚠</span>
-              <p className="whitespace-pre-line pt-1.5 text-sm leading-relaxed text-ink">{priceChoiceReq.message}</p>
-            </div>
-            <div className="mt-5 flex flex-wrap justify-end gap-2">
-              <button onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r(null); }} className="cb-btn-ghost px-4 py-2 text-sm">Huỷ</button>
-              <button disabled={!priceChoiceReq.canOverride} title={priceChoiceReq.canOverride ? undefined : "Chỉ admin mới Override được, và chỉ với đơn trực tiếp"} onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r("override"); }} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">Override · giữ giá cũ</button>
-              <button onClick={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r("charge"); }} className="cb-btn-primary px-4 py-2 text-sm">{priceChoiceReq.newTotal > priceChoiceReq.oldTotal ? "+ tiền" : "Áp giá mới"}</button>
-            </div>
-          </div>
-        </div>
+        <DragConfirmDialog
+          detail={priceChoiceReq.detail}
+          priceChoice={{ direction: priceChoiceReq.newTotal < priceChoiceReq.oldTotal ? "down" : "up", canOverride: priceChoiceReq.canOverride }}
+          onConfirm={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r("charge"); }}
+          onOverride={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r("override"); }}
+          onCancel={() => { const r = priceChoiceReq.resolve; setPriceChoiceReq(null); r(null); }}
+        />
       )}
     </div>
   );

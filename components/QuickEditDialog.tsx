@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1253-20261222 — o gia da chot dung ham luc luu, dong bo tien moi man hinh.
+// AUDIT1243-20261222 — keo-tha sang loai khac: Activity ghi nguon keo + cu/moi.
 // AUDIT1239-20261222 — NEXT/PREVIOUS cong them 1 o ngay, dai thi cuon
 // ngang trong khung nhu Cloudbeds; tick them dem = gia han (AUDIT1238).
 // AUDIT1236-20261222 — o gia doan cu hien gia DA CHOT; Remove ve 1 doan ap gia loai moi.
@@ -11,7 +13,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { BaseRatePeriod, FolioItem, RatePlan, Reservation, Room, RoomType } from "@/lib/mock-data";
 import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 import { priceBreakdown, roomsLeftOn, type AvailabilityData, type StayRestrictions } from "@/lib/booking-rules";
-import { activeSegmentsOf, equivalentPlanFor, minSplitDate, type InvoiceLike } from "@/lib/split-stay";
+import { activeSegmentsOf, bookedNightlyRoomPrices, equivalentPlanFor, minSplitDate, type InvoiceLike } from "@/lib/split-stay"; // AUDIT1253-20261222
 import { previewQuickEdit, saveQuickEdit } from "@/lib/quick-edit-save";
 import { stayDates } from "@/lib/channex-outbox";
 import { supabase } from "@/lib/supabase";
@@ -39,7 +41,10 @@ export default function QuickEditDialog(props: {
   currency: string; today: string; onClose: () => void;
   readOnlyReason?: string;
   canOverride?: boolean; // FREEZE2: chi admin, don truc tiep
-  initialSplit?: { roomTypeId: string; roomNumber?: string; fromDate: string };
+  initialSplit?: { roomTypeId: string; roomNumber?: string; fromDate: string;
+    // AUDIT1243: chi co khi mo bang keo-tha Lich phong (da hoi xac nhan).
+    dragAudit?: { oldRoomNumber: string | null; oldRoomTypeId: string; oldRoomTypeName: string;
+      oldCheckIn: string; oldCheckOut: string; oldTotalAmount: number; confirmed: boolean } };
   onCombined?: (segments: Reservation[], removedIds: string[], folioItems: FolioItem[]) => void;
   onSaved: (updated: Reservation, created: Reservation[], transfers: FolioItem[], indexShift: number) => void;
   onQuickEditSaved?: (segments: Reservation[], removedIds: string[], folioItems: FolioItem[]) => void;
@@ -160,17 +165,15 @@ export default function QuickEditDialog(props: {
   // nightlyRates neu co, con lai chia totalAmount theo ti le gia goi
   // hien tai de tong cac dem luon dung totalAmount, khong nhay gia.
   const bookedNightly = useMemo(() => {
+    // AUDIT1253: dung dung ham luc luu (bookedNightlyRoomPrices: dem da ghi
+    // so/sua tay giu nguyen, con lai phan bo theo ti le gia goi, phu thu tach
+    // rieng) — khong chia deu rieng o hien thi lam o gia lech so se luu.
     const out: Record<string, number> = {};
     for (const seg of segments) {
-      const ds = stayDates(seg.checkIn, seg.checkOut);
-      let assigned = 0;
-      ds.forEach((d, i) => {
-        const known = seg.nightlyRates?.[d];
-        const v = typeof known === "number" && Number.isFinite(known) && known >= 0
-          ? known : i === ds.length - 1 ? roundMoney(seg.totalAmount - assigned, props.currency)
-          : roundMoney(seg.totalAmount / ds.length, props.currency);
-        out[d] = v; assigned += v;
-      });
+      const segPlan = props.plans.find((p) => p.id === seg.ratePlanId) ?? originalPlan;
+      if (!segPlan) continue;
+      const booked = bookedNightlyRoomPrices({ booking: seg, plan: segPlan, allPlans: props.plans, overrides: props.overrides, baseRatePeriods: props.basePeriods, folioItems: fullFolio, currency: props.currency });
+      for (const n of booked.perNight) if (n.price != null) out[n.date] = n.price + booked.feesPerNight;
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -294,8 +297,9 @@ export default function QuickEditDialog(props: {
     }
     setSaving(true);
     try {
-      const summary = `Quick Edit ${r.guestName}: ${preview.blocks.map((b, i) =>
-        `đoạn ${i + 1} ${fmtD(b.checkIn)}→${fmtD(b.checkOut)} ${props.typeNames[b.roomTypeId] ?? b.roomTypeId}${b.roomNumber ? ` phòng ${b.roomNumber}` : " chưa gán phòng"} ${money(b.totalAmount)}`).join(" · ")} · Tổng mới ${money(newTotal)}`;
+      const drag = props.initialSplit?.dragAudit;
+      const summary = `${drag ? `Kéo thả Lịch phòng → Quick Edit tách kỳ ${r.guestName} (${r.id}): ${drag.oldRoomNumber ? `phòng ${drag.oldRoomNumber}` : "chưa gán phòng"} (${drag.oldRoomTypeName}) ${fmtD(drag.oldCheckIn)}→${fmtD(drag.oldCheckOut)} · từ ${fmtD(props.initialSplit!.fromDate)} sang ${props.typeNames[props.initialSplit!.roomTypeId] ?? props.initialSplit!.roomTypeId}${props.initialSplit!.roomNumber ? ` phòng ${props.initialSplit!.roomNumber}` : ""} · ` : `Quick Edit ${r.guestName}: `}${preview.blocks.map((b, i) =>
+        `đoạn ${i + 1} ${fmtD(b.checkIn)}→${fmtD(b.checkOut)} ${props.typeNames[b.roomTypeId] ?? b.roomTypeId}${b.roomNumber ? ` phòng ${b.roomNumber}` : " chưa gán phòng"} ${money(b.totalAmount)}`).join(" · ")} · Tổng ${drag ? `${money(drag.oldTotalAmount)} → ` : ""}${money(newTotal)}`;
       for (const row of rows) if (!row.segmentId && row.dates.length > 0 && !stableSegmentIds.current[row.key])
         stableSegmentIds.current[row.key] = Array.from({ length: 10 }, () => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[Math.floor(Math.random() * 31)]).join("");
       for (const b of preview.blocks) {
@@ -312,6 +316,13 @@ export default function QuickEditDialog(props: {
         currency: props.currency, businessDate, today: props.today,
         priceMode: props.canOverride ? priceMode : "new",
         idempotencyKey, summary,
+        auditDetails: drag ? { via: "calendar_drag_quick_edit", operation: "drag_split_room_type", confirmedBeforeOpen: drag.confirmed,
+          reservationId: r.id, guestName: r.guestName, status: r.status, channelCode: r.channelCode,
+          oldRoomNumber: drag.oldRoomNumber, oldRoomTypeId: drag.oldRoomTypeId, oldRoomTypeName: drag.oldRoomTypeName,
+          oldCheckIn: drag.oldCheckIn, oldCheckOut: drag.oldCheckOut, oldTotalAmount: drag.oldTotalAmount,
+          splitDate: props.initialSplit!.fromDate, targetRoomTypeId: props.initialSplit!.roomTypeId,
+          targetRoomTypeName: props.typeNames[props.initialSplit!.roomTypeId] ?? props.initialSplit!.roomTypeId,
+          targetRoomNumber: props.initialSplit!.roomNumber ?? null } : undefined,
         stableIds: { segmentIdByRowKey: stableSegmentIds.current, folioIdByKeeper: stableFolioIds.current, transferCache: stableTransferCache.current },
       });
       if (props.onQuickEditSaved) props.onQuickEditSaved(result.reservations, result.removedIds, result.folioItems);

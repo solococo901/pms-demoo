@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1251-20261222 — ca 2 loai chan phong deu tru ton tat ca kenh; mo chan luon day Channex.
+// STOPSYN1-20261219 — list ca dong ban THEO GOI (rate_prices.stop_sell, gom ngay lien tiep cung goi, mo ban duoc) ben canh dong THEO KENH (inventory_blocks), nhan ro 2 loai.
 // INV4 — app/[hotelId]/inventory/page.tsx (Chặn phòng & Đóng bán)
 // Theo chuan PMS lon: trang nay chi la BANG KIEM TRA (xem + xoa).
 // Chan phong tao o Lich phong; dong ban + han che tao o Lich gia /
@@ -15,6 +17,7 @@ import { DatePicker } from "@/components/DatePicker";
 import { useToast } from "@/components/Toast";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { writeAuditLog } from "@/lib/audit-log";
+import { fetchAllPages } from "@/lib/paged-query"; // STOPSYN1-20261219
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 const OTA_CHANNELS = CHANNELS.filter((c) => c.type === "ota");
@@ -51,9 +54,15 @@ const STATUS_DOT: Record<RowStatus, string> = { active: "#1db584", upcoming: "#f
 
 const inputSm = "rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary";
 
+type PlanStop = { planId: string; planName: string; channelCode: string; roomTypeId: string; from: string; to: string; dates: string[] }; // STOPSYN1-20261219
+
 type ListRow = {
   key: string;
   kind: "room" | "stop";
+  stopKind?: "channel" | "plan"; // STOPSYN1-20261219
+  planId?: string;
+  planName?: string;
+  dates?: string[];
   rawId: string;
   from: string;
   to: string;
@@ -94,6 +103,7 @@ export default function InventoryPage() {
   const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
   const [roomBlocks, setRoomBlocks] = useState<RoomBlock[]>([]);
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]);
+  const [planStops, setPlanStops] = useState<PlanStop[]>([]); // STOPSYN1-20261219
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
 
@@ -121,14 +131,15 @@ export default function InventoryPage() {
 
   useEffect(() => {
     (async () => {
-      const [roomsRes, typesRes, rbRes, ibRes] = await Promise.all([
+      const [roomsRes, typesRes, rbRes, ibRes, plansRes] = await Promise.all([
         supabase.from("rooms").select("*").eq("hotel_id", HOTEL_ID).order("number"),
         supabase.from("room_types").select("*").eq("hotel_id", HOTEL_ID),
         supabase.from("room_blocks").select("*").eq("hotel_id", HOTEL_ID).order("from_date"),
         supabase.from("inventory_blocks").select("*").eq("hotel_id", HOTEL_ID).order("from_date"),
+        supabase.from("rate_plans").select("id, channel_code, room_type_id, name").eq("hotel_id", HOTEL_ID), // STOPSYN1-20261219
       ]);
-      if (roomsRes.error || typesRes.error || rbRes.error || ibRes.error) {
-        setLoadError((roomsRes.error ?? typesRes.error ?? rbRes.error ?? ibRes.error)?.message ?? "Không đọc được dữ liệu");
+      if (roomsRes.error || typesRes.error || rbRes.error || ibRes.error || plansRes.error) {
+        setLoadError((roomsRes.error ?? typesRes.error ?? rbRes.error ?? ibRes.error ?? plansRes.error)?.message ?? "Không đọc được dữ liệu");
         setLoading(false);
         return;
       }
@@ -156,6 +167,34 @@ export default function InventoryPage() {
         channelCode: b.channel_code ?? undefined, roomTypeId: b.room_type_id,
         from: b.from_date, to: b.to_date, reason: b.reason ?? undefined,
       })));
+      // STOPSYN1-20261219: dong ban theo goi — rate_prices.stop_sell = true cua
+      // cac goi cua khach san nay, gom ngay lien tiep cung goi thanh 1 dong.
+      const planById = new Map((plansRes.data ?? []).map((p) => [p.id as string, p]));
+      const planIds = [...planById.keys()];
+      if (planIds.length > 0) {
+        const stopRes = await fetchAllPages((from, to) => supabase
+          .from("rate_prices").select("rate_plan_id, date")
+          .in("rate_plan_id", planIds).eq("stop_sell", true)
+          .order("rate_plan_id").order("date").range(from, to));
+        if (stopRes.error) {
+          setLoadError((stopRes.error as { message?: string })?.message ?? "Không đọc được đóng bán theo gói");
+          setLoading(false);
+          return;
+        }
+        const grouped: PlanStop[] = [];
+        for (const row of stopRes.data as { rate_plan_id: string; date: string }[]) {
+          const plan = planById.get(row.rate_plan_id);
+          if (!plan) continue;
+          const last = grouped[grouped.length - 1];
+          if (last && last.planId === row.rate_plan_id && addDays(last.to, 1) === row.date) {
+            last.to = row.date;
+            last.dates.push(row.date);
+          } else {
+            grouped.push({ planId: row.rate_plan_id, planName: plan.name, channelCode: plan.channel_code, roomTypeId: plan.room_type_id, from: row.date, to: row.date, dates: [row.date] });
+          }
+        }
+        setPlanStops(grouped);
+      }
       setLoading(false);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -178,15 +217,24 @@ export default function InventoryPage() {
     }
     for (const b of invBlocks) {
       out.push({
-        key: `ib-${b.id}`, kind: "stop", rawId: b.id, from: b.from, to: b.to,
+        key: `ib-${b.id}`, kind: "stop", stopKind: "channel", rawId: b.id, from: b.from, to: b.to,
         reason: b.reason ?? "", status: statusOf(b.from, b.to, today),
         roomTypeId: b.roomTypeId, scope: b.scope, channelCode: b.channelCode,
         managedElsewhere: b.reason === "Tắt bán trên kênh",
       });
     }
+    for (const s of planStops) { // STOPSYN1-20261219
+      out.push({
+        key: `rp-${s.planId}-${s.from}`, kind: "stop", stopKind: "plan", rawId: s.planId, from: s.from, to: s.to,
+        reason: "", status: statusOf(s.from, s.to, today),
+        roomTypeId: s.roomTypeId, channelCode: s.channelCode,
+        planId: s.planId, planName: s.planName, dates: s.dates,
+        managedElsewhere: false,
+      });
+    }
     out.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
     return out;
-  }, [roomBlocks, invBlocks, rooms, today]);
+  }, [roomBlocks, invBlocks, planStops, rooms, today]);
 
   // The tom tat.
   const chips = useMemo(() => {
@@ -206,11 +254,12 @@ export default function InventoryPage() {
       // Bo loc kenh chi ap dung cho dong Dong ban; dong Chan phong luon hien.
       if (fChannel && r.kind === "stop") {
         if (fChannel === "room_type" && r.scope !== "room_type") return false;
-        if (fChannel !== "room_type" && (r.scope !== "channel" || r.channelCode !== fChannel)) return false;
+        // STOPSYN1-20261219: dong theo goi loc theo kenh cua goi.
+        if (fChannel !== "room_type" && r.channelCode !== fChannel) return false;
       }
       if (fStatus && r.status !== fStatus) return false;
       if (q) {
-        const hay = `${r.reason} ${r.roomNumber ?? ""} ${roomTypes.find((t) => t.id === r.roomTypeId)?.name ?? ""} ${r.kind === "stop" ? getChannelName(r.channelCode ?? "") : ""}`.toLowerCase();
+        const hay = `${r.reason} ${r.roomNumber ?? ""} ${r.planName ?? ""} ${roomTypes.find((t) => t.id === r.roomTypeId)?.name ?? ""} ${r.kind === "stop" ? getChannelName(r.channelCode ?? "") : ""}`.toLowerCase(); // STOPSYN1-20261219
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -227,7 +276,7 @@ export default function InventoryPage() {
     if (error) { showToast("Xoá chặn phòng không thành công: " + error.message, "error"); return false; }
     setRoomBlocks((prev) => prev.filter((b) => b.id !== id));
     setSelected((prev) => { const next = new Set(prev); next.delete(`rb-${id}`); return next; });
-    if (blk?.kind === "out_of_order") queueChannexDates(rangeDates(blk.from, blk.to));
+    if (blk) queueChannexDates(rangeDates(blk.from, blk.to)); // AUDIT1251: mo ca 2 loai chan deu day Channex
     if (blk) writeAuditLog({ hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "room_unblocked", entityType: "room_block", entityId: id, summary: `Mở phòng ${blk.roomNumber} · ${fmtDate(blk.from)} → ${fmtDate(blk.to)}` });
     if (!silent) showToast("Đã mở phòng.");
     return true;
@@ -251,6 +300,24 @@ export default function InventoryPage() {
     return true;
   }
 
+  // STOPSYN1-20261219: mo ban dong theo goi — ghi stop_sell = false dung cac
+  // ngay cua dong, giu nguyen gia + han che khac, day Channex, ghi nhat ky.
+  async function deletePlanStop(row: ListRow, silent = false) {
+    if (!row.planId || !row.dates || row.dates.length === 0) return false;
+    if (!silent) {
+      const ok = await askConfirm(`Mở bán lại gói ${row.planName ?? ""} (${getChannelName(row.channelCode ?? "")} × ${roomTypeName(row.roomTypeId)}, ${fmtDate(row.from)} – ${fmtDate(row.to)})? Nếu kênh còn đóng bán riêng thì kênh vẫn đóng.`, "Mở bán");
+      if (!ok) return false;
+    }
+    const { error } = await supabase.from("rate_prices").update({ stop_sell: false }).eq("rate_plan_id", row.planId).in("date", row.dates);
+    if (error) { showToast("Mở bán lại không thành công: " + error.message, "error"); return false; }
+    setPlanStops((prev) => prev.filter((s) => !(s.planId === row.planId && s.from === row.from)));
+    setSelected((prev) => { const next = new Set(prev); next.delete(row.key); return next; });
+    queueChannexDates(row.dates, HOTEL_ID, { ratePlanIds: [row.planId] });
+    writeAuditLog({ hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "stop_sell_removed", entityType: "rate_price", entityId: row.planId, summary: `Mở bán lại (đóng theo gói) ${getChannelName(row.channelCode ?? "")} × ${roomTypeName(row.roomTypeId)} · gói ${row.planName ?? ""} · ${fmtDate(row.from)} → ${fmtDate(row.to)}`, details: { planId: row.planId, channelCode: row.channelCode ?? null, roomTypeId: row.roomTypeId ?? null, from: row.from, to: row.to, days: row.dates.length } });
+    if (!silent) showToast("Đã mở bán lại gói này.");
+    return true;
+  }
+
   async function deleteSelected() {
     const deletable = rows.filter((r) => selected.has(r.key) && !r.managedElsewhere);
     if (deletable.length === 0) { showToast("Không có dòng nào xoá được.", "error"); return; }
@@ -258,6 +325,7 @@ export default function InventoryPage() {
     if (!ok) return;
     for (const r of deletable) {
       if (r.kind === "room") await deleteRoomBlock(r.rawId, true);
+      else if (r.stopKind === "plan") await deletePlanStop(r, true); // STOPSYN1-20261219
       else await deleteInvBlock(r.rawId, true);
     }
     showToast(`Đã xoá ${deletable.length} dòng.`);
@@ -272,7 +340,8 @@ export default function InventoryPage() {
   function onCalCell(room: Room, date: string) {
     const blk = roomBlocks.find((b) => b.roomNumber === room.number && b.from <= date && date <= b.to);
     if (blk) { setCalBlock(blk); return; }
-    const stop = invBlocks.some((b) => b.roomTypeId === room.roomTypeId && b.from <= date && date <= b.to);
+    const stop = invBlocks.some((b) => b.roomTypeId === room.roomTypeId && b.from <= date && date <= b.to)
+      || planStops.some((s) => s.roomTypeId === room.roomTypeId && s.from <= date && date <= s.to); // STOPSYN1-20261219
     if (stop) {
       setTab("stop"); setFType(room.roomTypeId); setView("list");
       return;
@@ -307,7 +376,7 @@ export default function InventoryPage() {
         <div>
           <h1 className="text-2xl font-bold text-ink">Chặn phòng & Đóng bán</h1>
           <p className="mt-1 max-w-2xl text-sm text-muted">
-            Bảng kiểm tra chung: mọi lần chặn phòng và đóng bán đang có. Chặn phòng mới làm ở Lịch phòng; đóng bán và hạn chế làm ở Lịch giá / Cập nhật giá hàng loạt.
+            Bảng kiểm tra chung: mọi lần chặn phòng và đóng bán đang có — gồm đóng bán theo kênh và đóng bán theo gói giá. Chặn phòng mới làm ở Lịch phòng; đóng bán và hạn chế làm ở Lịch giá / Cập nhật giá hàng loạt.
           </p>
         </div>
         <div className="flex gap-2">
@@ -424,9 +493,9 @@ export default function InventoryPage() {
                   </td>
                   <td className="py-2.5 pr-3">
                     {r.kind === "room" ? (
-                      <span className={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ${r.blockKind === "out_of_order" ? "bg-red-50 text-red-700" : "bg-slate-100 text-slate-600"}`}>{r.blockKind === "out_of_order" ? "Phòng hỏng" : "Tạm đóng"}</span>
+                      <span className={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ${r.blockKind === "out_of_order" ? "bg-slate-100 text-slate-600" : "bg-red-50 text-red-700"}`}>{r.blockKind === "out_of_order" ? "Phòng hỏng" : "Tạm đóng"}</span>
                     ) : (
-                      <span className="inline-block whitespace-nowrap rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700">Đóng bán</span>
+                      <span className="inline-block whitespace-nowrap rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700">{r.stopKind === "plan" ? "Đóng bán theo gói" : "Đóng bán theo kênh"}</span>
                     )}
                   </td>
                   <td className="py-2.5 pr-3">
@@ -438,8 +507,10 @@ export default function InventoryPage() {
                   </td>
                   <td className="py-2.5 pr-3">
                     {r.kind === "room"
-                      ? (r.blockKind === "out_of_order" ? "Tất cả kênh" : "Chỉ trong PMS")
-                      : (r.scope === "channel" ? getChannelName(r.channelCode ?? "") : "Tất cả kênh")}
+                      ? "Tất cả kênh"
+                      : r.stopKind === "plan"
+                        ? `${getChannelName(r.channelCode ?? "")} · gói ${r.planName ?? ""}`
+                        : (r.scope === "channel" ? getChannelName(r.channelCode ?? "") : "Tất cả kênh")}
                   </td>
                   <td className="py-2.5 pr-3">
                     <div className="whitespace-nowrap">{fmtDate(r.from)} – {fmtDate(r.to)}</div>
@@ -453,7 +524,7 @@ export default function InventoryPage() {
                     {r.managedElsewhere ? (
                       <span className="text-xs text-muted" title="Tắt bằng công tắc ở trang Kênh bán — bật lại công tắc ở đó để mở bán">Quản lý ở Kênh bán</span>
                     ) : (
-                      <button className="font-medium text-danger hover:underline" onClick={() => { if (r.kind === "room") deleteRoomBlock(r.rawId); else deleteInvBlock(r.rawId); }}>{r.kind === "room" ? "Mở phòng" : "Xoá"}</button>
+                      <button className="font-medium text-danger hover:underline" onClick={() => { if (r.kind === "room") deleteRoomBlock(r.rawId); else if (r.stopKind === "plan") deletePlanStop(r); else deleteInvBlock(r.rawId); }}>{r.kind === "room" ? "Mở phòng" : r.stopKind === "plan" ? "Mở bán" : "Xoá"}</button>
                     )}
                   </td>
                 </tr>
@@ -474,8 +545,8 @@ export default function InventoryPage() {
               <button className="text-sm font-medium text-primary hover:underline" onClick={() => setCalStart(today)}>Hôm nay</button>
             </div>
             <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
-              <span className="inline-flex items-center gap-1.5"><Dot color="#e5484d" /> Phòng hỏng</span>
-              <span className="inline-flex items-center gap-1.5"><Dot color="#9aa7b4" /> Tạm đóng</span>
+              <span className="inline-flex items-center gap-1.5"><Dot color="#9aa7b4" /> Phòng hỏng</span>
+              <span className="inline-flex items-center gap-1.5"><Dot color="#e5484d" /> Tạm đóng</span>
               <span className="inline-flex items-center gap-1.5"><Dot color="#f59e0b" /> Đóng bán</span>
             </div>
           </div>
@@ -501,8 +572,9 @@ export default function InventoryPage() {
                     </td>
                     {calDays.map((d) => {
                       const blk = roomBlocks.find((b) => b.roomNumber === room.number && b.from <= d && d <= b.to);
-                      const stop = !blk && invBlocks.some((b) => b.roomTypeId === room.roomTypeId && b.from <= d && d <= b.to);
-                      const bg = blk ? (blk.kind === "out_of_order" ? "#e5484d" : "#9aa7b4") : stop ? "#f59e0b" : "";
+                      const stop = !blk && (invBlocks.some((b) => b.roomTypeId === room.roomTypeId && b.from <= d && d <= b.to)
+                        || planStops.some((s) => s.roomTypeId === room.roomTypeId && s.from <= d && d <= s.to)); // STOPSYN1-20261219
+                      const bg = blk ? (blk.kind === "out_of_order" ? "#9aa7b4" : "#e5484d") : stop ? "#f59e0b" : ""; // AUDIT1251: Blocked xam, Out of Service do nhu Cloudbeds
                       const title = blk
                         ? `${blk.kind === "out_of_order" ? "Phòng hỏng" : "Tạm đóng"}: ${blk.reason ?? ""} (${fmtDate(blk.from)} – ${fmtDate(blk.to)})`
                         : stop

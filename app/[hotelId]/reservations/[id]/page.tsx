@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1254-20261222 — Add Payment offline dung chung, khong the/cong thanh toan.
 // AUDIT1238-20261222 — Quick Edit gia han/giam dem; don kenh chi xem.
 // AUDIT1222-20261221 — khoan thu giong het trong 10 giay phai xac nhan lai moi ghi tiep.
 // STOPLOAD2-20261219 — phat sinh sau tra phong mac dinh ngay lam viec hom nay.
@@ -85,6 +86,7 @@ import { DatePicker } from "@/components/DatePicker";
 import { GuestTagChips } from "@/components/GuestTagChips";
 import EditReservation, { type EditReservationDraft } from "@/components/EditReservation";
 import QuickEditDialog from "@/components/QuickEditDialog"; // FREEZE2
+import AddPaymentDrawer, { offlinePaymentMethods } from "@/components/AddPaymentDrawer"; // AUDIT1254
 import { EmailComposeModal, EmailMessagesTab, type EmailComposeMode } from "@/components/ReservationEmailPanel"; // EMAIL3-20261216
 import { IconLock, IconLockOpen } from "@/components/icons";
 import {
@@ -320,6 +322,7 @@ export default function ReservationDetailPage() {
   // Folio kieu Cloudbeds (FOLIO1): sidebar folio + drawer thu/hoan/dieu chinh/doanh thu.
   const [folios, setFolios] = useState<Folio[]>([]);
   const [folioId, setFolioId] = useState<string>("default");
+  const [payRoom, setPayRoom] = useState(""); // AUDIT1254: Room # trong Add Payment
   const [arEntries, setArEntries] = useState<{ id: string; amount: number; createdAt: string; status: string; debtorType?: string; folioId?: string; folioName?: string }[]>([]); // CASE40FIX3-20261215
   const [menuOpen, setMenuOpen] = useState<"" | "pay" | "charge">("");
   const [drawer, setDrawer] = useState<"" | "pay" | "refund" | "adjust" | "revenue" | "service" | "invoice">(""); // CASE31FIX2-20261214
@@ -540,6 +543,8 @@ export default function ReservationDetailPage() {
   // "Accept credit cards" o Finance thi an het hang the.
   const visiblePayMethods = payMethods.filter((m) => m.code !== "direct_bill" && m.name.trim().toLowerCase() !== "công nợ" && m.active && m.displayPms && (acceptCards || m.kind !== "card_brand") && (!isChannelPay || isChannelPayMethod(m))); // CASE40FIX2-20261215
   const methodName = (code?: string | null) => paymentMethodName(payMethods, code);
+  // AUDIT1254: Add Payment chi offline; tien kenh ghi bang chuyen khoan, khong the.
+  const offlinePayMethods = offlinePaymentMethods(payMethods, payIsChannel);
   useEffect(() => {
     if (!detail) return;
     const ids = [...new Set([detail.id, detail.groupId].filter(Boolean) as string[])];
@@ -1984,7 +1989,8 @@ export default function ReservationDetailPage() {
     drawerIntentKey.current = folioIdempotencyKey(); // FREEZE1-20261217: khoa theo y dinh, duc khi mo ngan
     setMenuOpen("");
     // FOLIOFIX C10: khong co hinh thuc nao thi de trong (khong roi ve "cash" gia).
-    setDMethod(visiblePayMethods[0]?.code ?? "");
+    setDMethod(kind === "pay" ? "" : visiblePayMethods[0]?.code ?? ""); // AUDIT1254: Select... nhu Cloudbeds
+    setPayRoom(detail.roomNumbers[0] ?? "");
     // FOLIOFIX2 B4: mo ngan moi thi ve nguon mac dinh la tien kenh (hanh vi cu).
     setDPaySource("channel");
     setDNote("");
@@ -2032,7 +2038,7 @@ export default function ReservationDetailPage() {
     const check = validatePayment(dAmount, payCap, currency);
     if (!check.ok) { showToast(`Folio ${folioName(folioId)}: ${payIsChannel ? `Kênh còn ghi nhận được tối đa ${fmtM(payCap)} (tiền phòng gốc kênh phải trả trừ phần kênh đã trả).` : check.error ?? "Có lỗi xảy ra."}${!payIsChannel && dAmount > 0 && dAmount <= balance ? ` Cả đơn còn nợ ${fmtM(balance)} — chọn folio khác hoặc chuyển dòng sang folio này.` : ""}`, "error"); return; }
     if (dMethod === "direct_bill") { showToast("“Công nợ” không phải tiền đã thu — không ghi thanh toán bằng hình thức này. Khách bỏ đi còn nợ: admin dùng nút riêng ở đầu đơn.", "error"); return; }
-    if (!visiblePayMethods.some((m) => m.code === dMethod)) { showToast("Chưa có hình thức thanh toán đang bật — bật ở Finance → Payment Methods rồi ghi lại.", "error"); return; }
+    if (!offlinePayMethods.some((m) => m.code === dMethod)) { showToast("Chọn Payment method offline (tiền mặt/chuyển khoản) — Add Payment không trừ thẻ.", "error"); return; } // AUDIT1254
     if (dDate && dDate > (todayStr || localToday())) { showToast("Ngày ghi không được sau hôm nay — ngày tương lai (hẹn thu) để làm sau.", "error"); return; }
     if (businessDate !== null && dDate && dDate < businessDate) { showToast(`Ngày ghi ${fmtDate(dDate)} đã chốt kiểm đêm — chọn ngày làm việc hiện tại ${fmtDate(businessDate)} để ghi.`, "error"); return; }
     if (isChannelPay && payBreakdown && !payIsChannel && dAmount > payBreakdown.deskCollectible) { showToast(`Không thu tại quầy ${fmtM(dAmount)} được: tiền phòng do ${getChannelName(detail.channelCode)} thu hộ, quầy chỉ thu dịch vụ/phát sinh còn nợ ${fmtM(payBreakdown.deskCollectible)}. Thu thêm sẽ trùng tiền phòng kênh.`, "error"); return; }
@@ -4468,8 +4474,31 @@ export default function ReservationDetailPage() {
         </div>
       )}
 
+      {/* AUDIT1254: Add Payment offline dung chung */}
+      {drawer === "pay" && detail && (
+        <AddPaymentDrawer
+          guestName={detail.guestName} reservationId={detail.id}
+          rooms={detail.roomNumbers.length > 0 ? detail.roomNumbers.map((n) => ({ value: n, label: `${detail.guestName} - ${detail.id} · Phòng ${n}` })) : [{ value: "", label: `${detail.guestName} - ${detail.id} · Chưa gán phòng` }]}
+          roomValue={payRoom}
+          onRoomChange={(v) => { setPayRoom(v); const f = folioList.find((x) => x.name.includes(v)); if (v && f) { setFolioId(f.id); setDAmountBoth(isChannelPay && payBreakdown ? (payIsChannel ? payBreakdown.channelRecordable : Math.min(Math.max(0, folioBalance(f.id)), payBreakdown.deskCollectible)) : Math.max(0, folioBalance(f.id))); } }}
+          folios={folioList} folioId={folioId}
+          onFolioChange={(v) => { setFolioId(v); setDAmountBoth(isChannelPay && payBreakdown ? (payIsChannel ? payBreakdown.channelRecordable : Math.min(Math.max(0, folioBalance(v)), payBreakdown.deskCollectible)) : Math.max(0, folioBalance(v))); }}
+          balanceDue={folioBalance(folioId)}
+          cap={isChannelPay && payBreakdown ? (payIsChannel ? payBreakdown.channelRecordable : Math.min(Math.max(0, folioBalance(folioId)), payBreakdown.deskCollectible)) : Math.max(0, folioBalance(folioId))}
+          capHint={`Mặc định bằng ${isChannelPay && payBreakdown ? (payIsChannel ? "số tiền kênh còn ghi nhận được" : "phần phát sinh còn thu tại quầy") : "số còn nợ của folio"}: ${fmtM(isChannelPay && payBreakdown ? (payIsChannel ? payBreakdown.channelRecordable : Math.min(Math.max(0, folioBalance(folioId)), payBreakdown.deskCollectible)) : Math.max(0, folioBalance(folioId)))}. Thu quá phần này thì bị chặn.`}
+          amount={dAmount} amountText={dAmountText}
+          onAmountChange={(a, t) => { setDAmount(a); setDAmountText(t); }}
+          methods={offlinePayMethods} method={dMethod} onMethodChange={setDMethod}
+          note={dNote} onNoteChange={setDNote}
+          date={dDate} businessDate={businessDate} onDateChange={setDDate}
+          currency={currency} busy={drawerBusy}
+          warning={isChannelPay && dPaySource === "counter" ? `Không thu tiền phòng tại quầy — ${getChannelName(detail.channelCode)} đã thu hộ. Chỉ thu dịch vụ/phát sinh.` : null}
+          source={isChannelPay ? { value: dPaySource, channelLabel: `Kênh trả tiền phòng (chuyển khoản từ kênh) — ghi nhận được ${payBreakdown ? fmtM(payBreakdown.channelRecordable) : ""}`, counterLabel: `Khách trả tại quầy — chỉ dịch vụ/phát sinh, còn thu ${payBreakdown ? fmtM(payBreakdown.deskCollectible) : ""}`, onChange: (v) => { setDPaySource(v); setDMethod(""); if (payBreakdown) setDAmountBoth(v === "channel" ? payBreakdown.channelRecordable : Math.min(Math.max(0, folioBalance(folioId)), payBreakdown.deskCollectible)); } } : null}
+          onClose={() => setDrawer("")} onSave={saveDrawer}
+        />
+      )}
       {/* ---------- drawer folio (FOLIO1) ---------- */}
-      {drawer !== "" && detail && (
+      {(drawer as string) !== "" && (drawer as string) !== "pay" && detail && ( // AUDIT1254: pay dung AddPaymentDrawer rieng
         <div className="fixed inset-0 z-[70]">
           <button className="absolute inset-0 cursor-default bg-black/30" onClick={() => setDrawer("")} aria-label="Đóng" />
           <div className="absolute inset-y-0 right-0 flex w-full max-w-md flex-col bg-surface shadow-xl">

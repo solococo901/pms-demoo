@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1242-20261222 — chi Street/City/Postal moi kich hoat tim toa do; State/Country chi la ngu canh, doi rieng khong lam ghim nhay.
 // NOMINUS2-20261217 — thu go dau tru: o do, khoa luu toi khi xoa trong o.
 // CASE39FIX-20261215 — the bi tu choi + go ma ban sua khoi giao dien.
 
@@ -33,6 +34,21 @@ import ConfirmDialog from "@/components/ConfirmDialog";
 const boxInputCls = "w-full bg-transparent text-sm text-ink outline-none placeholder:text-muted";
 // Tam ban do mac dinh: trung tam TP.HCM (dung khi khach san chua co toa do).
 const DEFAULT_CENTER: [number, number] = [10.7769, 106.7009];
+
+// Chuan hoa ten tinh/thanh + quoc gia tu du lieu ban do ve dung danh sach chon cua PMS.
+function normalizeProvince(raw: string): string {
+  const cleaned = raw.replace(/^Thành phố\s+/i, "").replace(/^Tỉnh\s+/i, "").trim();
+  const aliases: Record<string, string> = {
+    "Ho Chi Minh City": "Hồ Chí Minh", "Ho Chi Minh": "Hồ Chí Minh", "Saigon": "Hồ Chí Minh",
+    "Hanoi": "Hà Nội", "Ha Noi": "Hà Nội", "Da Nang": "Đà Nẵng", "Can Tho": "Cần Thơ",
+    "Hai Phong": "Hải Phòng", "Thua Thien Hue": "Thừa Thiên Huế", "Hue": "Thừa Thiên Huế",
+  };
+  return aliases[cleaned] ?? cleaned;
+}
+function normalizeCountry(raw: string): string {
+  const aliases: Record<string, string> = { "Việt Nam": "Vietnam", "Viet Nam": "Vietnam" };
+  return aliases[raw.trim()] ?? raw.trim();
+}
 
 function BoxField({ label, required, children }: { label: string; required?: boolean; children: React.ReactNode }) {
   return (
@@ -95,6 +111,19 @@ type PropertyExtra = {
 const DEFAULT_EXTRA: PropertyExtra = {
   contactFirstName: "", contactLastName: "", addressLine2: "",
   state: "", postalCode: "", printHeaderUrl: "",
+};
+
+// 1 goi y dia chi khi dang go o Street Address.
+type AddressSuggestion = {
+  id: string;
+  label: string;
+  street: string;
+  city: string;
+  state: string;
+  postalCode: string;
+  country: string;
+  latitude: number;
+  longitude: number;
 };
 
 // Chinh sach thong minh (Smart Policies) — luu trong profile.smartPolicies.
@@ -342,6 +371,23 @@ export default function PropertyPage() {
   const mapDivRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<LeafletMap | null>(null);
   const markerRef = useRef<LeafletMarker | null>(null);
+  const [geocoding, setGeocoding] = useState(false);
+  const geocodeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const geocodeSeqRef = useRef(0);
+  const geocodeInFlightRef = useRef("");
+  const geocodePromiseRef = useRef<{ signature: string; promise: Promise<{ latitude: number; longitude: number } | null> } | null>(null);
+  const loadedAddressSigRef = useRef<string | null>(null);
+  const pinnedAddressSigRef = useRef("");
+  const geocodeAddressRef = useRef<((force?: boolean) => Promise<{ latitude: number; longitude: number } | null>) | null>(null);
+  // Goi y dia chi: chi tim sau khi ngung go 350ms, tu 3 ky tu; go tiep thi huy luot cu.
+  const [addressSuggestions, setAddressSuggestions] = useState<AddressSuggestion[]>([]);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [activeSuggestion, setActiveSuggestion] = useState(-1);
+  const suggestTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suggestSeqRef = useRef(0);
+  const suggestAbortRef = useRef<AbortController | null>(null);
+  const addressTypingRef = useRef(false);
 
   // ----- LOAD this hotel's row from Supabase -----
   useEffect(() => {
@@ -453,6 +499,221 @@ export default function PropertyPage() {
     })();
   }, [id]);
 
+
+  // ----- DIA CHI -> TOA DO (Nominatim/OpenStreetMap, cung nguon voi ban do) -----
+  // Khong dua Apt/suite/floor vao cau tim: so can/tang lam lech ket qua.
+  // Chi Street/City/Postal kich hoat tim toa do. State/Country chi la ngu canh trong cau tim:
+  // doi rieng State/Country khong duoc lam ghim nhay (AUDIT1242).
+  const addressParts = [hotel.address, hotel.city ?? "", extra.state, extra.postalCode, hotel.country ?? ""]
+    .map((x) => x.trim()).filter(Boolean);
+  const geocodeTriggerSignature = [hotel.address, hotel.city ?? "", extra.postalCode]
+    .map((x) => x.trim()).join("|").toLowerCase();
+  const geocodeTriggerSigRef = useRef("");
+  geocodeTriggerSigRef.current = geocodeTriggerSignature;
+
+  const geocodeAddress = async (force = false): Promise<{ latitude: number; longitude: number } | null> => {
+    const signature = geocodeTriggerSignature;
+    if (!hotel.address.trim() || !(hotel.city ?? "").trim()) return null;
+    if (!force && signature === pinnedAddressSigRef.current) return null;
+    // Dang tim dung dia chi nay thi cho ket qua do (vd bam Luu ngay sau khi roi o dia chi).
+    if (geocodeInFlightRef.current === signature && geocodePromiseRef.current) return geocodePromiseRef.current.promise;
+    const seq = ++geocodeSeqRef.current;
+    geocodeInFlightRef.current = signature;
+    setGeocoding(true);
+    const attempts = [
+      addressParts.join(", "),
+      [hotel.address, hotel.city ?? "", hotel.country ?? ""].map((x) => x.trim()).filter(Boolean).join(", "),
+      [hotel.address, extra.state, hotel.country ?? ""].map((x) => x.trim()).filter(Boolean).join(", "),
+    ].filter((q, i, arr) => q !== "" && arr.indexOf(q) === i);
+    const run = (async (): Promise<{ latitude: number; longitude: number } | null> => {
+    try {
+      for (let i = 0; i < attempts.length; i++) {
+        if (i > 0) await new Promise((resolve) => setTimeout(resolve, 1100)); // Nominatim: toi da 1 yeu cau/giay.
+        if (seq !== geocodeSeqRef.current) return null;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 8000);
+        let rows: { lat?: string; lon?: string }[] = [];
+        try {
+          const url = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&accept-language=vi&q=" + encodeURIComponent(attempts[i]);
+          const res = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
+          if (!res.ok) throw new Error("geocode-http-" + res.status);
+          rows = (await res.json()) as { lat?: string; lon?: string }[];
+        } finally {
+          clearTimeout(timeout);
+        }
+        const latitude = Number(rows[0]?.lat);
+        const longitude = Number(rows[0]?.lon);
+        if (Number.isFinite(latitude) && Number.isFinite(longitude)) {
+          if (seq !== geocodeSeqRef.current) return null;
+          const coords = {
+            latitude: Math.round(latitude * 1000000) / 1000000,
+            longitude: Math.round(longitude * 1000000) / 1000000,
+          };
+          pinnedAddressSigRef.current = signature;
+          setHotel((prev) => ({ ...prev, ...coords }));
+          markerRef.current?.setLatLng([coords.latitude, coords.longitude]);
+          if (mapRef.current) mapRef.current.setView([coords.latitude, coords.longitude], Math.max(mapRef.current.getZoom(), 16));
+          return coords;
+        }
+      }
+      if (seq === geocodeSeqRef.current) {
+        showToast("Chưa tìm thấy vị trí của địa chỉ này trên bản đồ — ghim cũ được giữ nguyên, bạn kéo ghim tới đúng vị trí nếu cần.", "error");
+      }
+      return null;
+    } catch {
+      if (seq === geocodeSeqRef.current) {
+        showToast("Chưa tìm được vị trí địa chỉ lúc này — ghim cũ được giữ nguyên, bạn kéo ghim tới đúng vị trí nếu cần.", "error");
+      }
+      return null;
+    } finally {
+      if (seq === geocodeSeqRef.current) {
+        geocodeInFlightRef.current = "";
+        geocodePromiseRef.current = null;
+        setGeocoding(false);
+      }
+    }
+    })();
+    geocodePromiseRef.current = { signature, promise: run };
+    return run;
+  };
+
+  // Timer phai goi ban moi nhat de cau tim lay State/Country hien tai lam ngu canh,
+  // du luot tim duoc hen tu lan sua Street/City/Postal truoc do.
+  geocodeAddressRef.current = geocodeAddress;
+  const scheduleGeocode = (delay = 1000) => {
+    if (geocodeTimerRef.current) clearTimeout(geocodeTimerRef.current);
+    geocodeTimerRef.current = setTimeout(() => { void geocodeAddressRef.current?.(); }, delay);
+  };
+
+  const closeSuggestions = () => {
+    if (suggestTimerRef.current) clearTimeout(suggestTimerRef.current);
+    suggestSeqRef.current += 1;
+    suggestAbortRef.current?.abort();
+    suggestAbortRef.current = null;
+    setSuggestionsOpen(false);
+    setSuggestionsLoading(false);
+    setActiveSuggestion(-1);
+  };
+
+  // Photon (du lieu OpenStreetMap) sinh ra cho goi y khi dang go; Nominatim cam autocomplete
+  // tren may chu cong cong nen chi dung Nominatim o buoc roi o/luu nhu AUDIT1240.
+  const queueAddressSuggestions = (typed: string) => {
+    if (suggestTimerRef.current) clearTimeout(suggestTimerRef.current);
+    const query = typed.trim();
+    if (query.length < 3) {
+      closeSuggestions();
+      setAddressSuggestions([]);
+      return;
+    }
+    setSuggestionsOpen(true);
+    setSuggestionsLoading(true);
+    const seq = ++suggestSeqRef.current;
+    suggestTimerRef.current = setTimeout(() => {
+      void (async () => {
+        suggestAbortRef.current?.abort();
+        const controller = new AbortController();
+        suggestAbortRef.current = controller;
+        const timeout = setTimeout(() => controller.abort(), 8000);
+        try {
+          const context = [hotel.city ?? "", extra.state, hotel.country ?? ""]
+            .map((x) => x.trim()).filter((x) => x && !query.toLowerCase().includes(x.toLowerCase()));
+          const biasLat = hotel.latitude ?? DEFAULT_CENTER[0];
+          const biasLng = hotel.longitude ?? DEFAULT_CENTER[1];
+          const url = "https://photon.komoot.io/api/?limit=6&lat=" + biasLat + "&lon=" + biasLng
+            + "&q=" + encodeURIComponent([query, ...context].join(", "));
+          const res = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
+          if (!res.ok) throw new Error("suggest-http-" + res.status);
+          const data = (await res.json()) as { features?: { geometry?: { coordinates?: number[] }; properties?: Record<string, string | number | undefined> }[] };
+          if (seq !== suggestSeqRef.current) return;
+          const seen = new Set<string>();
+          const rows: AddressSuggestion[] = [];
+          for (const feature of data.features ?? []) {
+            const props = feature.properties ?? {};
+            const coords = feature.geometry?.coordinates ?? [];
+            const longitude = Number(coords[0]);
+            const latitude = Number(coords[1]);
+            if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) continue;
+            const street = [props.housenumber, props.street].map((x) => String(x ?? "").trim()).filter(Boolean).join(" ")
+              || String(props.name ?? "").trim();
+            if (!street) continue;
+            const state = normalizeProvince(String(props.state ?? ""));
+            const city = normalizeProvince(String(props.city ?? props.county ?? "")) || state;
+            const country = normalizeCountry(String(props.country ?? ""));
+            const label = [street, props.district, city, state, props.postcode, country]
+              .map((x) => String(x ?? "").trim()).filter((x, i, arr) => x && arr.indexOf(x) === i).join(", ");
+            if (seen.has(label.toLowerCase())) continue;
+            seen.add(label.toLowerCase());
+            rows.push({
+              id: String(props.osm_type ?? "") + String(props.osm_id ?? label),
+              label, street, city, state,
+              postalCode: String(props.postcode ?? "").trim(),
+              country,
+              latitude: Math.round(latitude * 1000000) / 1000000,
+              longitude: Math.round(longitude * 1000000) / 1000000,
+            });
+          }
+          setAddressSuggestions(rows);
+          setActiveSuggestion(rows.length > 0 ? 0 : -1);
+        } catch {
+          if (seq === suggestSeqRef.current) {
+            setAddressSuggestions([]);
+            setActiveSuggestion(-1);
+          }
+        } finally {
+          clearTimeout(timeout);
+          if (seq === suggestSeqRef.current) setSuggestionsLoading(false);
+        }
+      })();
+    }, 350);
+  };
+
+  // Chon 1 goi y: dien dia chi/thanh pho/tinh/ma buu chinh/quoc gia + ghim nhay ngay,
+  // khoa tim tu dong lai cho dung dia chi nay de khong bi ghi de toa do vua chon.
+  const pickAddressSuggestion = (suggestion: AddressSuggestion) => {
+    closeSuggestions();
+    if (geocodeTimerRef.current) clearTimeout(geocodeTimerRef.current);
+    geocodeSeqRef.current += 1;
+    geocodeInFlightRef.current = "";
+    geocodePromiseRef.current = null;
+    setGeocoding(false);
+    addressTypingRef.current = false;
+    const nextCity = suggestion.city || (hotel.city ?? "");
+    const nextState = PROVINCES63.includes(suggestion.state) ? suggestion.state : extra.state;
+    const nextCountry = COUNTRIES.includes(suggestion.country) ? suggestion.country : (hotel.country ?? "Vietnam");
+    pinnedAddressSigRef.current = [suggestion.street, nextCity, suggestion.postalCode]
+      .map((x) => x.trim()).join("|").toLowerCase();
+    setHotel((prev) => ({
+      ...prev,
+      address: suggestion.street,
+      city: nextCity,
+      country: nextCountry,
+      latitude: suggestion.latitude,
+      longitude: suggestion.longitude,
+    }));
+    setExtra((prev) => ({ ...prev, state: nextState, postalCode: suggestion.postalCode }));
+    markerRef.current?.setLatLng([suggestion.latitude, suggestion.longitude]);
+    if (mapRef.current) mapRef.current.setView([suggestion.latitude, suggestion.longitude], Math.max(mapRef.current.getZoom(), 16));
+  };
+
+  // Dia chi luc tai trang khong tu tim lai (tranh de toa do da luu/keo tay).
+  // Sau do chi Street/City/Postal doi moi hen tim (debounce 1 giay);
+  // State/Country doi rieng khong chay effect nay nen ghim dung yen.
+  useEffect(() => {
+    if (loading) return;
+    if (loadedAddressSigRef.current === null) {
+      loadedAddressSigRef.current = geocodeTriggerSignature;
+      pinnedAddressSigRef.current = geocodeTriggerSignature;
+      return;
+    }
+    if (geocodeTriggerSignature === pinnedAddressSigRef.current) return;
+    if (addressTypingRef.current) return; // dang go o dia chi: chi hien goi y, roi o/chon goi y moi tim toa do
+    scheduleGeocode(1000);
+    return () => {
+      if (geocodeTimerRef.current) clearTimeout(geocodeTimerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [geocodeTriggerSignature, loading]);
+
   // ----- MAP: khoi tao sau khi tai xong + dang o tab Details -----
   // L chi nap dong trong useEffect (import tinh se vo vi Leaflet can window).
   useEffect(() => {
@@ -472,6 +733,13 @@ export default function PropertyPage() {
       const marker = L.marker([lat, lng], { draggable: true, icon: pinIcon(L) }).addTo(map);
       // Keo ghim xong thi cap nhat vi do/kinh do trong state (luu theo khi bam Luu).
       marker.on("dragend", () => {
+        // Keo tay la chot vi tri cho dia chi hien tai: huy tim tu dong dang cho de khong de len.
+        if (geocodeTimerRef.current) clearTimeout(geocodeTimerRef.current);
+        geocodeSeqRef.current += 1;
+        geocodeInFlightRef.current = "";
+        geocodePromiseRef.current = null;
+        setGeocoding(false);
+        pinnedAddressSigRef.current = geocodeTriggerSigRef.current;
         const p = marker.getLatLng();
         const r = (v: number) => Math.round(v * 1000000) / 1000000;
         setHotel((prev) => ({ ...prev, latitude: r(p.lat), longitude: r(p.lng) }));
@@ -500,6 +768,8 @@ export default function PropertyPage() {
   // Roi trang thi go ban do (tranh leak khi quay lai).
   useEffect(() => {
     return () => {
+      if (suggestTimerRef.current) clearTimeout(suggestTimerRef.current);
+      suggestAbortRef.current?.abort();
       if (mapRef.current) {
         mapRef.current.remove();
         mapRef.current = null;
@@ -533,6 +803,18 @@ export default function PropertyPage() {
       return;
     }
     setSaving(true);
+    // Bam Luu ma dia chi chua tim toa do thi tim ngay truoc khi ghi;
+    // tim khong thay thi da bao toast va van luu voi ghim cu.
+    let latitudeToSave = hotel.latitude ?? null;
+    let longitudeToSave = hotel.longitude ?? null;
+    // Chi tim lai khi Street/City/Postal chua chot ghim; doi rieng State/Country thi luu ghim cu.
+    if (geocodeTriggerSignature !== pinnedAddressSigRef.current) {
+      const coords = await geocodeAddress(true);
+      if (coords) {
+        latitudeToSave = coords.latitude;
+        longitudeToSave = coords.longitude;
+      }
+    }
     const profile = {
       nameEn: hotel.nameEn, country: hotel.country, ward: hotel.ward, area: hotel.area,
       phone: hotel.phone, email: hotel.email, businessType: hotel.businessType,
@@ -555,7 +837,7 @@ export default function PropertyPage() {
       star_rating: hotel.starRating ?? null,
       timezone: hotel.timezone || null,
       check_in_time: hotel.checkInTime, check_out_time: hotel.checkOutTime,
-      latitude: hotel.latitude ?? null, longitude: hotel.longitude ?? null,
+      latitude: latitudeToSave, longitude: longitudeToSave,
       profile,
     }).eq("id", id);
     setSaving(false);
@@ -1050,34 +1332,97 @@ export default function PropertyPage() {
           <CardTitle>Property address</CardTitle>
           <div className="mt-4 grid gap-4 sm:grid-cols-2">
             <BoxField label="Country">
-              <select className={`${boxInputCls} cursor-pointer`} value={hotel.country ?? "Vietnam"} onChange={(e) => setHotel({ ...hotel, country: e.target.value })}>
+              <select className={`${boxInputCls} cursor-pointer`} value={hotel.country ?? "Vietnam"} onChange={(e) => setHotel((prev) => ({ ...prev, country: e.target.value }))}>
                 {countryOptions.map((c) => (<option key={c}>{c}</option>))}
               </select>
             </BoxField>
-            <BoxField label="Street Address" required>
-              <input className={boxInputCls} value={hotel.address} placeholder="VD: 10 Đ. Cao Bá Nhạ, Cầu Ông Lãnh, Hồ Chí Minh" onChange={(e) => setHotel({ ...hotel, address: e.target.value })} />
-            </BoxField>
+            <div className="relative">
+              <BoxField label="Street Address" required>
+                <input
+                  className={boxInputCls}
+                  value={hotel.address}
+                  placeholder="VD: 4 Hồ Hảo Hớn"
+                  autoComplete="off"
+                  spellCheck={false}
+                  role="combobox"
+                  aria-expanded={suggestionsOpen}
+                  aria-controls="address-suggestions"
+                  aria-activedescendant={activeSuggestion >= 0 ? "address-suggestion-" + activeSuggestion : undefined}
+                  onChange={(e) => {
+                    addressTypingRef.current = true;
+                    setHotel((prev) => ({ ...prev, address: e.target.value }));
+                    queueAddressSuggestions(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowDown" && addressSuggestions.length > 0) {
+                      e.preventDefault();
+                      setSuggestionsOpen(true);
+                      setActiveSuggestion((cur) => Math.min(cur + 1, addressSuggestions.length - 1));
+                    } else if (e.key === "ArrowUp" && addressSuggestions.length > 0) {
+                      e.preventDefault();
+                      setActiveSuggestion((cur) => Math.max(cur - 1, 0));
+                    } else if (e.key === "Enter" && suggestionsOpen && activeSuggestion >= 0 && addressSuggestions[activeSuggestion]) {
+                      e.preventDefault();
+                      pickAddressSuggestion(addressSuggestions[activeSuggestion]);
+                    } else if (e.key === "Escape") {
+                      closeSuggestions();
+                    }
+                  }}
+                  onBlur={() => {
+                    const wasTyping = addressTypingRef.current;
+                    addressTypingRef.current = false;
+                    closeSuggestions();
+                    if (wasTyping) scheduleGeocode(0);
+                  }}
+                />
+              </BoxField>
+              {suggestionsOpen && (
+                <div id="address-suggestions" role="listbox" className="absolute left-0 right-0 top-full z-30 mt-1 overflow-hidden rounded-lg border border-line bg-surface shadow-lg">
+                  {suggestionsLoading && addressSuggestions.length === 0 ? (
+                    <p className="px-3 py-2 text-sm text-muted">Đang tìm gợi ý địa chỉ...</p>
+                  ) : addressSuggestions.length === 0 ? (
+                    <p className="px-3 py-2 text-sm text-muted">Chưa có gợi ý cho địa chỉ này — gõ tiếp hoặc nhập tay rồi kéo ghim.</p>
+                  ) : addressSuggestions.map((suggestion, i) => (
+                    <button
+                      key={suggestion.id}
+                      id={"address-suggestion-" + i}
+                      type="button"
+                      role="option"
+                      aria-selected={i === activeSuggestion}
+                      className={`block w-full px-3 py-2 text-left text-sm text-ink transition hover:bg-primary-soft ${i === activeSuggestion ? "bg-primary-soft" : ""}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onMouseEnter={() => setActiveSuggestion(i)}
+                      onClick={() => pickAddressSuggestion(suggestion)}
+                    >
+                      {suggestion.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <BoxField label="Apt, suite, floor etc.">
               <input className={boxInputCls} value={extra.addressLine2} placeholder="VD: Căn 201, tầng 2" onChange={(e) => setExtra({ ...extra, addressLine2: e.target.value })} />
             </BoxField>
             <BoxField label="City" required>
-              <input className={boxInputCls} value={hotel.city ?? ""} placeholder="VD: Thành phố Hồ Chí Minh" onChange={(e) => setHotel({ ...hotel, city: e.target.value })} />
+              <input className={boxInputCls} value={hotel.city ?? ""} placeholder="VD: Thành phố Hồ Chí Minh" onChange={(e) => setHotel((prev) => ({ ...prev, city: e.target.value }))} onBlur={() => scheduleGeocode(0)} />
             </BoxField>
             <BoxField label="State / Province">
-              <select className={`${boxInputCls} cursor-pointer`} value={extra.state} onChange={(e) => setExtra({ ...extra, state: e.target.value })}>
+              <select className={`${boxInputCls} cursor-pointer`} value={extra.state} onChange={(e) => setExtra((prev) => ({ ...prev, state: e.target.value }))}>
                 <option value="">Select...</option>
                 {stateOptions.filter((s) => s !== "").map((s) => (<option key={s}>{s}</option>))}
               </select>
             </BoxField>
             <BoxField label="Postal / ZIP Code">
-              <input className={boxInputCls} value={extra.postalCode} placeholder="VD: 700000" onChange={(e) => setExtra({ ...extra, postalCode: e.target.value })} />
+              <input className={boxInputCls} value={extra.postalCode} placeholder="VD: 700000" onChange={(e) => setExtra((prev) => ({ ...prev, postalCode: e.target.value }))} onBlur={() => scheduleGeocode(0)} />
             </BoxField>
           </div>
 
           {/* Ban do Leaflet: ghim xanh keo duoc de doi toa do. */}
           <div ref={mapDivRef} className="mt-4 h-[300px] w-full overflow-hidden rounded-lg border border-line" />
-          <p className="mt-2 text-[13px] text-muted">
-            Nếu vị trí khách sạn trên bản đồ chưa đúng, kéo ghim xanh tới đúng vị trí để cập nhật tọa độ.
+          <p className="mt-2 text-[13px] text-muted" aria-live="polite">
+            {geocoding
+              ? "Đang tìm vị trí của địa chỉ trên bản đồ..."
+              : "Gõ địa chỉ rồi chọn một gợi ý, ghim xanh sẽ nhảy tới đúng vị trí. Nếu chưa đúng, kéo ghim tới đúng vị trí để cập nhật tọa độ."}
           </p>
         </div>
 

@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1253-20261222 — doanh thu dem theo gia da chot; con no dung cong thuc Folio.
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
 // CASE24FIX-20261213 — doanh thu phong Folio tinh 1 lan theo ngay ghi dong.
 // SPLITFIX1 — loader phan trang + doc split fields.
@@ -10,7 +11,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { CHANNELS, getChannelName, type FolioItem, type Reservation, type ReservationStatus } from "@/lib/mock-data";
 import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
-import { terminalFolioTotals } from "@/lib/booking-rules";
+import { folioExtrasTotal, folioServiceVatTotal, terminalFolioTotals } from "@/lib/booking-rules"; // AUDIT1253-20261222
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
@@ -66,6 +67,7 @@ type DbReservation = {
   channex_booking_id?: string | null;
   payment_collector?: string | null;
   group_id?: string | null;
+  nightly_rates?: Record<string, number> | null; // AUDIT1253
 };
 
 export default function ReportsPage() {
@@ -88,7 +90,7 @@ export default function ReportsPage() {
     (async () => {
       const [hotelRes, res, rr, rooms, folio, ar] = await Promise.all([
         supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
-        fetchAllPages((from, to) => supabase.from("reservations").select("id, guest_name, guest_phone, channel_code, check_in, check_out, total_amount, paid_amount, status, split_stay_id, split_index, channex_booking_id, payment_collector, group_id").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("reservations").select("id, guest_name, guest_phone, channel_code, check_in, check_out, total_amount, paid_amount, status, split_stay_id, split_index, channex_booking_id, payment_collector, group_id, nightly_rates").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
         supabase.from("rooms").select("id").eq("hotel_id", HOTEL_ID),
         fetchAllPages((from, to) => supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
@@ -136,6 +138,19 @@ export default function ReportsPage() {
   const roomRevenueInRange = (channel?: string) => roomRevenueItems.filter((f) => f.date >= rangeFrom && f.date < rangeTo && (!channel || valid.find((r) => r.id === f.reservationId)?.channel_code === channel)).reduce((a, f) => a + f.amount, 0);
   const nightsOfRes = (r: DbReservation) => Math.max(1, Math.round((toTime(r.check_out) - toTime(r.check_in)) / DAY_MS));
   const roomsOfRes = (r: DbReservation) => Math.max(1, roomsByReservation[r.id] ?? 0);
+  // AUDIT1253: doanh thu 1 dem theo gia da chot tung dem (nightly_rates),
+  // khong chia deu total_amount — don Override/mixed-rate khop Folio.
+  // Thieu snapshot (don cu) moi chia deu nhu cu.
+  const nightlyRevenueOf = (r: DbReservation, d: string) => {
+    const v = r.nightly_rates?.[d];
+    return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : r.total_amount / nightsOfRes(r);
+  };
+  // AUDIT1253: con phai thu dung cong thuc Folio (tien phong + dich vu +
+  // VAT dich vu - da thu - da chuyen), khong chi total_amount.
+  const folioDueOf = (r: DbReservation) => {
+    const items = folioItems.filter((f) => f.reservationId === r.id);
+    return r.total_amount + folioExtrasTotal(items) + folioServiceVatTotal(items); // folioExtrasTotal da gom room_revenue
+  };
 
   // Khoang ngay hieu luc (o trong = toan bo du lieu).
   const rangeFrom = from || (valid.length > 0 ? valid.reduce((a, r) => (r.check_in < a ? r.check_in : a), valid[0].check_in) : "");
@@ -231,7 +246,7 @@ export default function ReportsPage() {
       for (const r of rangeValid) {
         if (r.check_in <= d && d < r.check_out) {
           roomNights += roomsOfRes(r);
-          revenue += r.total_amount / nightsOfRes(r);
+          revenue += nightlyRevenueOf(r, d); // AUDIT1253
         }
       }
       revenue += roomRevenueItems.filter((f) => f.date === d).reduce((a, f) => a + f.amount, 0);
@@ -264,7 +279,7 @@ export default function ReportsPage() {
       cancelled: all.filter((r) => r.status === "cancelled" && inRange(r)).length,
       noShow: all.filter((r) => r.status === "no_show" && inRange(r)).length,
       occupancy: dayAvgOcc,
-      outstanding: rangeValid.reduce((a, r) => a + Math.max(r.total_amount + roomRevenueOf(r.id) - r.paid_amount - arEntries.filter((e) => e.reservationId === r.id).reduce((x, e) => x + e.amount, 0), 0), 0) + terminalRows.filter((r) => inRange(r)).reduce((a, r) => a + Math.max(terminalOf(r).balance, 0), 0),
+      outstanding: rangeValid.reduce((a, r) => a + Math.max(folioDueOf(r) - r.paid_amount - arEntries.filter((e) => e.reservationId === r.id).reduce((x, e) => x + e.amount, 0), 0), 0) + terminalRows.filter((r) => inRange(r)).reduce((a, r) => a + Math.max(terminalOf(r).balance, 0), 0),
       net: chTotal.net,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -277,7 +292,7 @@ export default function ReportsPage() {
   const arTransferredOf = (id: string) => arEntries.filter((e) => e.reservationId === id).reduce((a, e) => a + e.amount, 0);
   const guestDebtOpen = arEntries.filter((e) => e.debtorType === "guest" && e.status === "open").reduce((a, e) => a + Math.max(0, e.amount - e.paidAmount), 0);
   const channelDebtOpen = arEntries.filter((e) => e.debtorType !== "guest" && e.status === "open").reduce((a, e) => a + Math.max(0, e.amount - e.paidAmount), 0);
-  const balanceOf = (r: DbReservation) => ["cancelled", "no_show"].includes(r.status) ? Math.max(terminalOf(r).balance, 0) : Math.max(r.total_amount + roomRevenueOf(r.id) - r.paid_amount - arTransferredOf(r.id), 0); // CASE40FIX2-20261215
+  const balanceOf = (r: DbReservation) => ["cancelled", "no_show"].includes(r.status) ? Math.max(terminalOf(r).balance, 0) : Math.max(folioDueOf(r) - r.paid_amount - arTransferredOf(r.id), 0); // AUDIT1253-20261222
   // Nhan trang thai tieng Viet: status doc tu DB la chuoi thuong nen phai ep
   // ve kieu ReservationStatus truoc khi tra trong bang STATUS_LABELS.
   const statusLabel = (s: string) => STATUS_LABELS[s as ReservationStatus] ?? s;
@@ -300,7 +315,7 @@ export default function ReportsPage() {
   };
   const exportOpsCsv = () => {
     const row = (kind: string, r: DbReservation) =>
-      [kind, `"${r.guest_name}"`, `"${roomsOf(r)}"`, r.check_in, r.check_out, getChannelName(r.channel_code), statusLabel(r.status), r.total_amount + roomRevenueOf(r.id), r.paid_amount, balanceOf(r)].join(",");
+      [kind, `"${r.guest_name}"`, `"${roomsOf(r)}"`, r.check_in, r.check_out, getChannelName(r.channel_code), statusLabel(r.status), folioDueOf(r), r.paid_amount, balanceOf(r)].join(",");
     downloadCsv(
       `khach-den-di-${opsDate}.csv`,
       "Loại,Khách,Phòng,Nhận phòng,Trả phòng,Kênh,Trạng thái,Tổng tiền,Đã thu,Còn nợ",

@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1251-20261222 — dong phong hang loat ca 2 loai deu tru ton + day Channex (ke ca hoan tac).
 // AUDIT1222-20261221 — xoa gia (hoan tac) giu han che: price=NULL thay vi xoa ca dong rate_prices.
 // CHANCERT5-20261221 — nhap bulk giu qua kenh/tab/che do/khoang ngay, 1 nut luu ca dot + 1 lan xep hang Channex.
 // VERCELFIX2-20261221 — ban bulk moi nhat (STOPSYN1+BULKFIX2+CHANPART2+CURR3): pending Promise<boolean>, het loi TS2345 boolean/void khi build Vercel.
@@ -749,11 +750,11 @@ export default function BulkRatesPage() {
 
   // ---------- tab Phong trong ----------
   // So phong con trong cua 1 loai phong vao 1 ngay — giong cong thuc o Lich gia
-  // (phong hong tru, phong tam dong khong tru, don dang giu tru).
+  // AUDIT1251: ca 2 loai chan phong deu tru, don dang giu tru — giong Lich phong/wizard/Channex.
   const roomTypeOf = (num: string) => roomsDb.find((r) => r.number === num)?.roomTypeId;
   function availOn(typeId: string, date: string): number {
     const typeRooms = roomsDb.filter((r) => r.roomTypeId === typeId);
-    const sellable = typeRooms.filter((r) => r.housekeepingStatus !== "out_of_order" && !roomBlockOn(roomBlocksDb, r.number, date, "out_of_order")).length; // CASE18FIX-20261213
+    const sellable = typeRooms.filter((r) => r.housekeepingStatus !== "out_of_order" && !roomBlockOn(roomBlocksDb, r.number, date)).length; // AUDIT1251
     const held = typeRooms.filter((r) => holdOn(holdsDb, r.number, date)).length;
     let used = 0;
     for (const r of reservationsDb) {
@@ -1350,7 +1351,7 @@ export default function BulkRatesPage() {
     }
     setProgress(100);
     roomBlocksRef.current = [...roomBlocksRef.current, ...createdBlocks]; setRoomBlocksDb(roomBlocksRef.current);
-    if (availKind === "out_of_order") queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...savedTypes] });
+    queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...savedTypes] }); // AUDIT1251: ca 2 loai chan deu day Channex
     if (done > 0) {
       const typeNames = [...savedTypes].map((id) => roomTypesDb.find((t) => t.id === id)?.name ?? id).join(", ");
       writeAuditLog({
@@ -1370,7 +1371,7 @@ export default function BulkRatesPage() {
         setRoomBlocksDb((prev) => prev.filter((b) => !createdIds.includes(b.id)));
         void (async () => {
           await Promise.all(createdIds.map((id) => supabase.from("room_blocks").delete().eq("id", id)));
-          if (availKind === "out_of_order") queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...savedTypes] });
+          queueChannexDates([...changedDates], HOTEL_ID, { roomTypeIds: [...savedTypes] }); // AUDIT1251: ca 2 loai chan deu day Channex
         })();
         showToast("Đã hoàn tác.");
       }
@@ -1588,8 +1589,8 @@ export default function BulkRatesPage() {
           <label className="flex items-center gap-2">
             <span className="font-bold text-ink">Đóng phòng dạng</span>
             <select value={availKind} onChange={(e) => setAvailKind(e.target.value as "out_of_order" | "out_of_service")} className={`${inputCls} text-sm`} disabled={saving}>
-              <option value="out_of_order">Phòng hỏng (trừ tồn, đẩy lên kênh)</option>
-              <option value="out_of_service">Tạm đóng (chỉ nội bộ)</option>
+              <option value="out_of_order">Blocked Dates · Phòng hỏng (trừ tồn, đẩy lên kênh)</option>
+              <option value="out_of_service">Out of Service · Tạm đóng (trừ tồn, đẩy lên kênh)</option>
             </select>
           </label>
           <span className="text-xs text-muted">Chặn phòng áp dụng cho mọi kênh — phòng đã chặn thì kênh nào cũng không bán được. Mở lại phòng đã chặn ở trang Lịch phòng hoặc Chặn phòng &amp; Đóng bán.</span>

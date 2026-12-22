@@ -1,3 +1,4 @@
+// AUDIT1253-20261222 — dong bo tien moi man hinh lien doi (quy tac Vos 2026-12-22).
 // AUDIT1236-20261222 — gop doan: dem doan sau ap gia goi doan truoc, khong nhan ti le gia doan sau.
 // CURR3-20261218 — chia tien tach ky + thong bao theo tien te khach san.
 // FREEZE2-20261217 — Split Cloudbeds co ban: Quick Edit moi cua, Override, tra toan ky khong huy doan sau.
@@ -68,8 +69,19 @@ export function applicablePlansForSplit(allPlans: RatePlan[], originalPlan: Rate
   return allPlans.filter((p) => p.channelCode === originalPlan.channelCode && p.roomTypeId === newRoomTypeId);
 }
 export function equivalentPlanFor(allPlans: RatePlan[], originalPlan: RatePlan, newRoomTypeId: string): RatePlan | undefined {
+  // AUDIT1253: cung thu tu chon goi chuan voi wizard/Lich gia (standardPlanFor):
+  // cung bua an truoc, roi room_only, roi goi khong ke thua — Quick Edit khong
+  // duoc chon khac goi wizard da dung khi co nhieu goi cung kenh/loai.
   const list = applicablePlansForSplit(allPlans, originalPlan, newRoomTypeId);
-  return list.find((p) => !p.derivedFromId) ?? list[0];
+  const meal = originalPlan.mealPlan ?? "room_only";
+  return (
+    list.find((p) => !p.derivedFromId && (p.mealPlan ?? "room_only") === meal) ??
+    list.find((p) => (p.mealPlan ?? "room_only") === meal) ??
+    list.find((p) => !p.derivedFromId && p.mealPlan === "room_only") ??
+    list.find((p) => !p.derivedFromId) ??
+    list.find((p) => p.derivedFromId) ??
+    list[0]
+  );
 }
 
 // Ngay tach som nhat / muon nhat cho phep (de khoa o chon ngay).

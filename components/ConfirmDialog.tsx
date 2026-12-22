@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1244-20261222 — hop xac nhan rong, nut can doi.
 // CONFIRM1 — components/ConfirmDialog.tsx (hop xac nhan dung chung)
 // Cung layout chuan nhu AlertDialog: giua man hinh, nen trong suot
 // (bam ngoai hoac Esc de huy), khong gioi han chieu cao.
@@ -13,14 +14,14 @@ export default function ConfirmDialog({ message, confirmLabel = "Xác nhận", o
   }, [onCancel]);
   return (
     <div className="fixed inset-0 z-[70] flex items-center justify-center bg-transparent p-4" onClick={onCancel}>
-      <div className="w-full max-w-sm rounded-xl border border-line bg-surface p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-start gap-3">
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-warning-soft text-base text-warning">⚠</span>
-          <p className="whitespace-pre-line pt-1.5 text-sm leading-relaxed text-ink">{message}</p>
+      <div className="w-full max-w-xl rounded-2xl border border-line bg-surface p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-start gap-4">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-warning-soft text-lg text-warning">⚠</span>
+          <p className="min-w-0 flex-1 whitespace-pre-line pt-2 text-[15px] leading-relaxed text-ink">{message}</p>
         </div>
-        <div className="mt-5 flex justify-end gap-2">
-          <button onClick={onCancel} className="cb-btn-ghost px-4 py-2 text-sm">Huỷ</button>
-          <button onClick={onConfirm} className="cb-btn-primary px-5 py-2 text-sm">{confirmLabel}</button>
+        <div className="mt-6 grid grid-cols-2 gap-3 border-t border-line pt-5">
+          <button onClick={onCancel} className="cb-btn-ghost w-full whitespace-nowrap px-4 py-2.5 text-sm">Huỷ</button>
+          <button onClick={onConfirm} className="cb-btn-primary w-full whitespace-nowrap px-4 py-2.5 text-sm">{confirmLabel}</button>
         </div>
       </div>
     </div>

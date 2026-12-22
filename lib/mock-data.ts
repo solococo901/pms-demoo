@@ -1,5 +1,6 @@
 // CURR3-20261218 — applyFormula tron theo so le tien te (VND tron nghin, USD 2 le).
 import { currencyDecimals, roundMoney } from "@/lib/money";
+// AUDIT1252-20261222 — Courtesy Hold co email khach; giu phong tru ton + day Channex.
 // REG40FIX-20261216 — % kenh am/thap phan giu dung dau.
 // CASE40FIX3-20261215 — AR khach bo di theo tung Folio, bu so du thua, nhan khach ro rang.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -249,8 +250,8 @@ export type RoomBlock = {
   reason: string;
 };
 
-// Giu phong tam (muc 1): le tan giu 1 phong cho khach dang can nhac.
-// Chi chan trong PMS, KHONG day len kenh. Het gio giu thi tu nha.
+// Giu phong tam (Courtesy Hold): le tan giu 1 phong cho khach dang can nhac.
+// Tru ton trong PMS + day Channex (AUDIT1251). Het gio giu thi tu nha.
 export type RoomHold = {
   id: string;
   roomNumber: string;
@@ -258,6 +259,7 @@ export type RoomHold = {
   to: string; // dem giu cuoi cung (tinh ca dem nay)
   guestName: string;
   guestPhone: string;
+  guestEmail?: string; // AUDIT1252: cot room_holds.guest_email (SQL 67)
   reason: string;
   expiresAt: string; // ISO — qua gio nay thi tu nha
   status: "active" | "released" | "converted";
