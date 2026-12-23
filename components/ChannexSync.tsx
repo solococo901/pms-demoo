@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Dong bo Channex can channels.sync (FO Supervisor tro len); FO chi xem.
 
 // AUDIT1222-20261221 — gui token dang nhap + hotelId cho route sync; ma tai khoan lay tu toa, bo ma demo.
 // CHANCERT4-20261221 — full sync ghi nen da gui de luu y het khong gui trung.
@@ -8,6 +9,7 @@
 // Doi sang token toi gian 2026-11-21.
 
 import { useEffect, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { hotelAccountId, sessionAuthHeaders } from "@/lib/current-account"; // AUDIT1222-20261221
@@ -20,6 +22,7 @@ export default function ChannexSync() {
   // Khach san lay tu URL khi co, khong thi dung khach san da luu theo tab.
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const canSync = useHotelPermissions(HOTEL_ID).can("channels.sync");
   const [propertyId, setPropertyId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -42,6 +45,7 @@ export default function ChannexSync() {
   }, [HOTEL_ID]);
 
   async function runSync() {
+    if (!canSync) { setError("Vai của bạn chỉ xem kênh bán — đồng bộ cần quyền FO Supervisor trở lên."); return; }
     if (!propertyId) return;
     setBusy(true);
     setMsg("");
@@ -113,7 +117,7 @@ export default function ChannexSync() {
         </p>
       ) : (
         <div className="mt-4 flex items-center gap-3">
-          <select
+          <select disabled={!canSync}
             value={days}
             onChange={(e) => setDays(Number(e.target.value))}
             className="rounded-lg border border-line bg-surface px-2 py-2 text-sm text-ink"
@@ -122,7 +126,7 @@ export default function ChannexSync() {
             <option value={30}>30 ngày tới</option>
             <option value={500}>500 ngày (toàn bộ — dùng cho kiểm định)</option>
           </select>
-          <button onClick={runSync} disabled={busy} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-60">
+          <button onClick={runSync} disabled={!canSync || (busy)} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-60">
             {busy ? "Đang đồng bộ..." : "Đồng bộ ngay"}
           </button>
           <span className="text-xs text-muted">Đồng bộ toàn bộ (full sync) — an toàn khi bấm lại nhiều lần.</span>

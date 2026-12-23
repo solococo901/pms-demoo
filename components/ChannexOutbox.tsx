@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — chip Channex chi cho vai co channels.view.
 
 // CHANOUT2 — components/ChannexOutbox.tsx (chip hang doi dong bo Channex)
 // Gan trong khung app; tu chay moi 60 giay va ngay khi co muc moi vao hang doi; hien 1 chip nho goc duoi TRAI bao trang thai dong bo.
@@ -7,11 +8,13 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { supabase } from "@/lib/supabase";
 import { countPendingOutbox, drainChannexOutbox, getChannexQueueErrors, retryChannexQueue, stampSyncTimes, type QueueError } from "@/lib/channex-outbox";
+import { fetchHotelAccess } from "@/lib/current-role";
 
 type Conn = { hotelId: string; propertyId: string };
 
 export default function ChannexOutbox() {
   const [conns, setConns] = useState<Conn[]>([]);
+  const [syncHotelIds, setSyncHotelIds] = useState<Set<string>>(new Set()); // AUDIT1256: chi vai channels.sync moi gui tay/tu dong tu trinh duyet
   // pending = null: chua tai xong so dem (mo trang) — chua duoc hien "da dong bo".
   const [pending, setPending] = useState<number | null>(null);
   const [lastOk, setLastOk] = useState<string | null>(null);
@@ -27,17 +30,18 @@ export default function ChannexOutbox() {
   const draining = useRef(false);
 
   useEffect(() => {
-    supabase
-      .from("channel_connections")
-      .select("hotel_id, external_property_id, status")
-      .eq("provider", "channex")
-      .eq("status", "connected")
-      .then(({ data }) => {
-        const list = (data ?? [])
-          .filter((c) => c.external_property_id)
-          .map((c) => ({ hotelId: c.hotel_id, propertyId: c.external_property_id as string }));
-        setConns(list);
-      });
+    Promise.all([
+      supabase.from("channel_connections").select("hotel_id, external_property_id, status")
+        .eq("provider", "channex").eq("status", "connected"),
+      fetchHotelAccess(),
+    ]).then(([{ data }, access]) => {
+      const list = (data ?? [])
+        .filter((c) => c.external_property_id && (access.globalRole === "admin"
+          || access.grants[c.hotel_id]?.permissions.includes("channels.view")))
+        .map((c) => ({ hotelId: c.hotel_id, propertyId: c.external_property_id as string }));
+      setConns(list);
+      setSyncHotelIds(new Set(list.filter((c) => access.globalRole === "admin" || access.grants[c.hotelId]?.permissions.includes("channels.sync")).map((c) => c.hotelId)));
+    });
   }, []);
 
   const refreshPending = useCallback(async (list: Conn[]): Promise<number> => {
@@ -54,7 +58,7 @@ export default function ChannexOutbox() {
     try {
       let sentAny = false;
       let firstError: string | null = null;
-      for (const c of conns) {
+      for (const c of conns.filter((x) => syncHotelIds.has(x.hotelId))) {
         const r = await drainChannexOutbox(c.hotelId, c.propertyId);
         if (r.sent > 0) {
           sentAny = true;
@@ -82,7 +86,7 @@ export default function ChannexOutbox() {
     } finally {
       draining.current = false;
     }
-  }, [conns, refreshPending]);
+  }, [conns, refreshPending, syncHotelIds]);
 
   useEffect(() => {
     if (conns.length === 0) return;
@@ -117,7 +121,7 @@ export default function ChannexOutbox() {
   }, []);
 
   const retryQueue = useCallback(async () => {
-    for (const q of queueErrors) {
+    for (const q of queueErrors.filter((x) => syncHotelIds.has(x.hotelId))) {
       try {
         await retryChannexQueue(q.hotelId);
       } catch {
@@ -126,7 +130,7 @@ export default function ChannexOutbox() {
     }
     setQueueErrors(getChannexQueueErrors());
     await drain();
-  }, [queueErrors, drain]);
+  }, [queueErrors, drain, syncHotelIds]);
 
   if (conns.length === 0) return null;
 
@@ -141,7 +145,7 @@ export default function ChannexOutbox() {
     padding: "6px 12px",
     fontSize: 12,
     boxShadow: "var(--nui-shadow-card)",
-    cursor: error || hasQueueError ? "pointer" : "default",
+    cursor: syncHotelIds.size > 0 && (error || hasQueueError) ? "pointer" : "default",
     background: error ? "var(--nui-danger-soft)" : hasQueueError || dirty || pending === null || (pending ?? 0) > 0 ? "var(--nui-warning-soft)" : "var(--nui-success-soft)",
     color: error ? "var(--nui-danger)" : hasQueueError || dirty || pending === null || (pending ?? 0) > 0 ? "var(--nui-warning)" : "var(--nui-success)",
     border: "1px solid var(--nui-border)",
@@ -158,7 +162,8 @@ export default function ChannexOutbox() {
             ? `Channex: ⏳ ${pending} mục đang chờ gửi`
             : `Channex: ⏳ đang chờ gửi`
           : `Channex: ✓ đã đồng bộ${lastOk ? ` lúc ${lastOk}` : ""}`;
-  const onClick = error ? drain : hasQueueError ? () => void retryQueue() : undefined;
+  const canSyncAny = syncHotelIds.size > 0;
+  const onClick = !canSyncAny ? undefined : error ? drain : hasQueueError ? () => void retryQueue() : undefined;
   const title = error ?? (hasQueueError ? queueErrors.map((q) => q.message).join("; ") : undefined);
 
   return (

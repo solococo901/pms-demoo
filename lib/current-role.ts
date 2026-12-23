@@ -1,154 +1,228 @@
 "use client";
-
-// ============================================================
-// lib/current-role.ts — vai tro cua nguoi dang dang nhap
-// Doc user_profiles.role (admin | staff) mot lan roi nho lai
-// (cache) cho ca phien lam viec. Giao dien (menu, chan trang)
-// dua vao day de chia Staff / Admin.
-// SEC1 (2026-11-03, fail-closed): Khong co ho so (profile) ->
-// mac dinh staff (quyen thap nhat). Chi co role = 'admin' ghi
-// ro trong ho so moi duoc quyen admin — tai khoan moi tao ma
-// quen gan ho so se KHONG tu thanh admin nua (truoc day mac
-// dinh admin, la lo hong bao mat).
-// SEC2 (2026-11-03, doi tai khoan): Cache cu chi nho role ma
-// khong nho la cua tai khoan nao, lai them khung app (Shell)
-// khong tai lai khi chuyen trang — nen dang nhap admin roi
-// dang xuat, vao lai bang staff van thay tab admin cho den
-// khi an F5. Nay cache gan theo tung user_id, va hook tu
-// kiem tra lai ngay khi co su kien dang nhap/dang xuat, nen
-// doi tai khoan xong la tab doi theo ngay, khong can F5.
-// ============================================================
-
+// AUDIT1261-20261224 — loi/timeout doc quyen khong con thanh staff/none gia; trang thai loi rieng + thu lai.
+// AUDIT1258-20261224 — chainHotelIds: toa duoc xem Bao cao chuoi (Admin moi toa; nguoi khac chi toa co vai chua reports.chain).
+// AUDIT1257-20261223 — permissionsForHotel dung chung: admin/grant/legacy FO, de cua vao khong tu suy quyen rieng.
+// AUDIT1256-20261223 — vai + quyen hieu luc theo tung toa.
+// Admin toan he toan quyen; nguoi khac theo vai duoc gan o toa do.
 import { useEffect, useState } from "react";
 import { supabase } from "./supabase";
+import { ADMIN_ONLY_PERMISSIONS, ALL_PERMISSIONS, templatePermissions, systemRoleName, type PermissionKey } from "./permissions";
 
 export type UserRole = "admin" | "staff";
-
 let cached: UserRole | null = null;
 let cachedFor: string | null = null;
 let inflight: Promise<UserRole> | null = null;
+const ACCESS_TIMEOUT_MS = 10000;
+async function withTimeout<T>(work: PromiseLike<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve(work),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("access-timeout")), ACCESS_TIMEOUT_MS); }),
+    ]);
+  } finally { if (timer) clearTimeout(timer); }
+}
+async function retryOnce<T>(work: () => Promise<T>): Promise<T> {
+  try { return await work(); } catch { return work(); }
+}
 
 export function fetchCurrentRole(): Promise<UserRole> {
   if (inflight) return inflight;
   inflight = (async () => {
-    const { data } = await supabase.auth.getUser();
-    if (!data.user) {
-      // Chua dang nhap -> hep nhat, dong thoi xoa cache cu.
-      cached = null;
-      cachedFor = null;
-      return "staff" as UserRole;
-    }
-    // Cache chi dung khi van la dung tai khoan do.
+    const { data, error } = await retryOnce(() => withTimeout(supabase.auth.getUser()));
+    if (error) throw error;
+    if (!data.user) { cached = null; cachedFor = null; return "staff" as UserRole; }
     if (cached && cachedFor === data.user.id) return cached;
-    const { data: profile } = await supabase
-      .from("user_profiles")
-      .select("role")
-      .eq("user_id", data.user.id)
-      .single();
+    const { data: profile, error: profileError } = await retryOnce(() => withTimeout(
+      supabase.from("user_profiles").select("role").eq("user_id", data.user.id).maybeSingle()));
+    if (profileError) throw profileError;
     const role: UserRole = profile?.role === "admin" ? "admin" : "staff";
-    cached = role;
-    cachedFor = data.user.id;
+    cached = role; cachedFor = data.user.id;
     return role;
   })();
-  // Xong mot luot thi tha inflight de lan goi sau kiem tra lai
-  // tai khoan (neu doi tai khoan thi tu lay lai, khong an cache cu).
-  inflight.then(
-    () => {
-      inflight = null;
-    },
-    () => {
-      inflight = null;
-    }
-  );
+  inflight.then(() => { inflight = null; }, () => { inflight = null; });
   return inflight;
 }
 
-/** Hook: tra ve null khi dang tai, sau do la "admin" | "staff". */
 export function useCurrentRole(): UserRole | null {
   const [role, setRole] = useState<UserRole | null>(cached);
   useEffect(() => {
     let on = true;
-    fetchCurrentRole().then((r) => {
-      if (on) setRole(r);
-    });
-    // Khung app khong tai lai khi chuyen trang, nen phai nghe
-    // truc tiep su kien dang nhap/dang xuat de doi vai tro ngay.
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((event) => {
+    fetchCurrentRole().then((r) => { if (on) setRole(r); }).catch(() => { if (on) setRole(null); });
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event) => {
       if (event === "SIGNED_IN" || event === "SIGNED_OUT") {
-        cached = null;
-        cachedFor = null;
-        inflight = null;
-        fetchCurrentRole().then((r) => {
-          if (on) setRole(r);
-        });
+        cached = null; cachedFor = null; inflight = null; accessCache = null; accessFor = null;
+        fetchCurrentRole().then((r) => { if (on) setRole(r); }).catch(() => { if (on) setRole(null); });
       }
     });
-    return () => {
-      on = false;
-      subscription.unsubscribe();
-    };
+    return () => { on = false; subscription.unsubscribe(); };
   }, []);
   return role;
 }
 
-// PROPPERM1-20261221 — quyen theo tung toa.
-// Admin toan he vao moi toa; nhan vien chi toa co dong trong
-// user_hotel_roles. Chua chay SQL 62 thi bang chua co: tra ve
-// danh sach rong (fail-closed o giao dien, RLS cu van la khoa).
+export type HotelGrant = {
+  roleKey: string;
+  roleId: string | null;
+  roleName: string;
+  permissions: PermissionKey[];
+};
 export type HotelAccess = {
   globalRole: UserRole;
   hotelRoles: Record<string, string>;
-  migrated: boolean; // false = chua chay SQL 62, dung quyen cu
+  grants: Record<string, HotelGrant>;
+  migrated: boolean;
+  error?: string;
 };
-
 let accessCache: HotelAccess | null = null;
 let accessFor: string | null = null;
 
-export async function fetchHotelAccess(): Promise<HotelAccess> {
+async function fetchHotelAccessInner(force = false): Promise<HotelAccess> {
   const globalRole = await fetchCurrentRole();
-  const { data } = await supabase.auth.getUser();
-  if (!data.user) return { globalRole, hotelRoles: {}, migrated: true };
-  if (accessCache && accessFor === data.user.id) return accessCache;
-  const { data: rows, error } = await supabase
-    .from("user_hotel_roles")
-    .select("hotel_id, role")
-    .eq("user_id", data.user.id);
-  if (error) return { globalRole, hotelRoles: {}, migrated: false };
+  const { data, error } = await retryOnce(() => withTimeout(supabase.auth.getUser()));
+  if (error) throw error;
+  if (!data.user) return { globalRole, hotelRoles: {}, grants: {}, migrated: true };
+  if (!force && accessCache && accessFor === data.user.id) return accessCache;
+
+  // SQL 68 them role_id; chua chay thi doc cot cu va dung vai mau.
+  let rows: Record<string, unknown>[] | null = null;
+  let migrated = true;
+  const withRoleId = await retryOnce(() => withTimeout(
+    supabase.from("user_hotel_roles").select("hotel_id, role, role_id").eq("user_id", data.user.id)));
+  if (withRoleId.error) {
+    migrated = false;
+    const legacy = await retryOnce(() => withTimeout(
+      supabase.from("user_hotel_roles").select("hotel_id, role").eq("user_id", data.user.id)));
+    if (legacy.error) throw legacy.error;
+    rows = (legacy.data ?? []) as Record<string, unknown>[];
+  } else rows = (withRoleId.data ?? []) as Record<string, unknown>[];
+
+  const roleIds = [...new Set(rows.map((r) => r.role_id).filter(Boolean).map(String))];
+  const roleRows = new Map<string, Record<string, unknown>>();
+  if (roleIds.length) {
+    const { data: roles, error: rolesError } = await retryOnce(() => withTimeout(
+      supabase.from("pms_roles").select("id, system_key, name, permissions").in("id", roleIds)));
+    if (rolesError) throw rolesError;
+    for (const r of roles ?? []) roleRows.set(String(r.id), r as Record<string, unknown>);
+  }
   const hotelRoles: Record<string, string> = {};
-  for (const r of rows ?? []) hotelRoles[String(r.hotel_id)] = String(r.role);
-  accessCache = { globalRole, hotelRoles, migrated: true };
+  const grants: Record<string, HotelGrant> = {};
+  for (const r of rows) {
+    const hotelId = String(r.hotel_id);
+    const legacyKey = String(r.role ?? "staff");
+    const roleId = r.role_id ? String(r.role_id) : null;
+    const roleRow = roleId ? roleRows.get(roleId) : undefined;
+    const roleKey = String(roleRow?.system_key ?? legacyKey);
+    const permissions = (Array.isArray(roleRow?.permissions)
+      ? (roleRow.permissions as string[]).filter((p): p is PermissionKey => (ALL_PERMISSIONS as string[]).includes(p))
+      : templatePermissions(roleKey))
+      .filter((p) => !(ADMIN_ONLY_PERMISSIONS as string[]).includes(p));
+    hotelRoles[hotelId] = roleKey;
+    grants[hotelId] = {
+      roleKey, roleId,
+      roleName: String(roleRow?.name ?? systemRoleName(roleKey)),
+      permissions,
+    };
+  }
+  accessCache = { globalRole, hotelRoles, grants, migrated };
   accessFor = data.user.id;
   return accessCache;
 }
 
-/** Vai tro hieu luc o 1 toa: admin | staff | none (chua gan). */
+let accessInflight: Promise<HotelAccess> | null = null;
+export function fetchHotelAccess(force = false): Promise<HotelAccess> {
+  if (!force && accessInflight) return accessInflight;
+  const work = fetchHotelAccessInner(force).catch((): HotelAccess => ({
+    globalRole: "staff", hotelRoles: {}, grants: {}, migrated: true,
+    error: "Chưa đọc được quyền truy cập. Kiểm tra mạng rồi thử lại.",
+  }));
+  if (!force) {
+    accessInflight = work;
+    work.then(() => { if (accessInflight === work) accessInflight = null; });
+  }
+  return work;
+}
+export function clearHotelAccessCache() { accessCache = null; accessFor = null; accessInflight = null; }
+
+// AUDIT1257-20261223: quyen hieu luc o 1 toa tu 1 lan fetchHotelAccess —
+// dung chung cho cua vao sau dang nhap, danh sach khach san, doi khach san.
+// Chua chay SQL 62/68 (!migrated): giu quyen FO cu nhu useHotelPermissions.
+export function permissionsForHotel(access: HotelAccess, hotelId: string): PermissionKey[] {
+  if (access.globalRole === "admin") return ALL_PERMISSIONS;
+  return access.grants[hotelId]?.permissions ?? (!access.migrated ? templatePermissions("fo") : []);
+}
+
+// AUDIT1258-20261224: danh sach toa hien o /chain. Admin thay moi toa
+// da tao; Quan ly toa/nguoi khac chi thay toa duoc gan vai co
+// reports.chain (vai mau khong co quyen nay — phai cap rieng).
+// Chua chay SQL 68 (!migrated): chi Admin, khong mo theo quyen FO cu.
+export function chainHotelIds(access: HotelAccess, hotelIds: string[]): string[] {
+  if (access.globalRole === "admin") return [...hotelIds];
+  if (!access.migrated) return [];
+  return hotelIds.filter((id) => access.grants[id]?.permissions.includes("reports.chain"));
+}
+export function hasChainAccess(access: HotelAccess | null): boolean {
+  if (!access) return false;
+  if (access.globalRole === "admin") return true;
+  return access.migrated && Object.values(access.grants).some((g) => g.permissions.includes("reports.chain"));
+}
+
 export function useHotelRole(hotelId: string | undefined): UserRole | "none" | null {
-  const [state, setState] = useState<UserRole | "none" | null>(null);
+  const access = useHotelAccess(hotelId);
+  if (!hotelId || !access || access.error) return null;
+  if (access.globalRole === "admin") return "admin";
+  return access.grants[hotelId] || !access.migrated ? "staff" : "none";
+}
+
+export function useHotelAccess(hotelId: string | undefined): HotelAccess | null {
+  const [state, setState] = useState<HotelAccess | null>(accessCache);
   useEffect(() => {
     let on = true;
-    if (!hotelId) {
-      setState(null);
-      return;
-    }
-    fetchHotelAccess().then((a) => {
-      if (!on) return;
-      if (a.globalRole === "admin") setState("admin");
-      else setState(!a.migrated || a.hotelRoles[hotelId] ? "staff" : "none");
-    });
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((event) => {
+    if (!hotelId) { setState(accessCache); return; }
+    fetchHotelAccess().then((a) => { if (on) setState(a); }).catch(() => undefined);
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event) => {
       if (event === "SIGNED_IN" || event === "SIGNED_OUT") {
-        accessCache = null;
-        accessFor = null;
+        accessCache = null; accessFor = null;
+        fetchHotelAccess(true).then((a) => { if (on) setState(a); }).catch(() => undefined);
       }
     });
-    return () => {
-      on = false;
-      subscription.unsubscribe();
-    };
+    return () => { on = false; subscription.unsubscribe(); };
   }, [hotelId]);
   return state;
+}
+
+export type HotelPermissions = {
+  loading: boolean;
+  error: string;
+  isAdmin: boolean;
+  roleKey: string;
+  roleName: string;
+  permissions: PermissionKey[];
+  can: (permission: PermissionKey) => boolean;
+  canAny: (...permissions: PermissionKey[]) => boolean;
+};
+
+export function useHotelPermissions(hotelId: string | undefined): HotelPermissions {
+  const access = useHotelAccess(hotelId);
+  const isAdmin = access?.globalRole === "admin";
+  const grant = hotelId ? access?.grants[hotelId] : undefined;
+  // Chua chay SQL 62/68: giu quyen FO cu de khong khoa dot ngot;
+  // database cu van la khoa that cho den khi chay SQL 68.
+  const permissions = access && hotelId ? permissionsForHotel(access, hotelId) : isAdmin ? ALL_PERMISSIONS : [];
+  const set = new Set<string>(permissions);
+  return {
+    loading: !access,
+    error: access?.error ?? "",
+    isAdmin: !!isAdmin,
+    roleKey: isAdmin ? "admin" : grant?.roleKey ?? "",
+    roleName: isAdmin ? "Admin" : grant?.roleName ?? "",
+    permissions,
+    can: (p) => !!isAdmin || set.has(p),
+    canAny: (...ps) => !!isAdmin || ps.some((p) => set.has(p)),
+  };
+}
+
+export async function fetchHotelPermissions(hotelId: string): Promise<Set<PermissionKey>> {
+  const access = await fetchHotelAccess();
+  if (access.globalRole === "admin") return new Set(ALL_PERMISSIONS);
+  return new Set(access.grants[hotelId]?.permissions ?? []);
 }

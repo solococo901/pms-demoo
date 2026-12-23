@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1258-20261224 — OCC/doanh thu dem dong bo dinh nghia Bao cao chuoi (lib/chain-report): ban = confirmed/in_house/checked_out, ban duoc tru Ngung ban HK + ca 2 loai chan, doanh thu gia tung dem da chot.
+// AUDIT1256-20261223 — dashboard.view + checkin/checkout + an tien khi thieu folio.view.
 // AUDIT1230-20261222 — bo lich rieng o Tong quan, dung DatePicker dung chung (bam ngoai/Esc dong khong chon).
 // REG40FIX-20261216 — ton am hien "Thua N" dong bo lich, khong kep ve 0.
 // CASE39FIX3-20261215 — no khach tai quay chan tuyet doi tra phong, khong ngoai le AR; tien phong kenh thu ho khong chan, phat sinh tai quay van chan.
@@ -11,6 +13,7 @@ import { useEffect, useMemo, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
+import { useHotelPermissions } from "@/lib/current-role"; // AUDIT1256-20261223
 import { markRoomsDirtyAfterCheckout } from "@/lib/checkout-housekeeping";
 import { DEFAULT_LATE_CHECKOUT_POLICY, lateCheckoutLabel, lateCheckoutPolicyFromHotel, lateCheckoutWarnings, type LateCheckoutPolicy } from "@/lib/late-checkout"; // CASE23FIX-20261213
 import { queueChannexDates, stayDates } from "@/lib/channex-outbox";
@@ -53,6 +56,7 @@ import {
 import { useToast } from "@/components/Toast";
 import { writeAuditLog } from "@/lib/audit-log";
 import { formatMoney, formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
+import { isSoldStatus, nightlyRevenueForDate, unsellableRoomNumbersOn } from "@/lib/chain-report"; // AUDIT1258-20261224
 import ConfirmDialog from "@/components/ConfirmDialog";
 import EarlyCheckoutDialog, { earlyCheckoutInfo, type EarlyCheckoutChoice, type EarlyCheckoutInfo } from "@/components/EarlyCheckoutDialog";
 import { adjustedExtrasDue, syncAssignmentCheckout, adjustedServiceItems, applyShortenServiceAdjustment, deleteRetainedEarlyCheckoutLines, insertRetainedEarlyCheckoutLines, isRetainedEarlyCheckoutItem, rollbackRetainedEarlyCheckoutLines, withoutRetainedEarlyCheckoutItems } from "@/lib/early-checkout-services"; // CASE24FIX-20261213
@@ -121,6 +125,9 @@ function DashboardPage() {
   // Khach san lay tu URL /h/[hotelId] khi co; neu khong thi dung khach san da luu theo tab.
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perm = useHotelPermissions(HOTEL_ID); // AUDIT1256-20261223
+  const canMoney = perm.can("folio.view"); // AUDIT1256: an so tien khi khong co quyen Folio
+  const permTitle = (ok: boolean, label: string) => (ok ? undefined : `Vai của bạn không có quyền ${label} ở tòa này`);
   // FIN1 — tien te doc tu hotels.currency (khong gan cung theo ten KS).
   const [currency, setCurrency] = useState("VND");
   const fmtMoney = (n: number) => formatMoneyExact(n, currency); // CURR3: so chinh xac, giu xu USD
@@ -164,7 +171,10 @@ function DashboardPage() {
   const outOfService = rooms.filter(
     (r) => r.housekeepingStatus === "out_of_order"
   ).length;
-  const sellableUnits = Math.max(totalRooms - outOfService, 0);
+  // AUDIT1258-20261224: phong ban duoc cua ngay dang xem = tong phong
+  // tru Ngung ban (HK) va ca 2 loai chan phong dem do (khop /chain).
+  const sellableUnits = Math.max(
+    totalRooms - unsellableRoomNumbersOn(rooms, blocks, selectedDate).size, 0);
   // Phong chua don + tien chua thu (hien tren Tong quan).
   const dirtyRooms = rooms.filter((r) => r.housekeepingStatus === "dirty").length;
   let unpaidTotal = 0;
@@ -356,16 +366,9 @@ function DashboardPage() {
     r.checkIn <= day &&
     day < r.checkOut;
 
-  // Rooms blocked OUT OF ORDER (subtracted from sellable) on a night
-  const oooRoomsOn = (day: string) => {
-    const set = new Set<string>();
-    blocks
-      .filter((b) => b.kind === "out_of_order" && b.fromDate <= day && day <= b.toDate)
-      .forEach((b) => set.add(b.roomNumber));
-    // CASE18FIX-20261213: Ngung ban o Buong phong cung tru ton.
-    rooms.filter((r) => r.housekeepingStatus === "out_of_order").forEach((r) => set.add(r.number));
-    return set;
-  };
+  // AUDIT1258-20261224: phong khong ban duoc 1 dem (Ngung ban HK +
+  // Blocked Dates + Out of Service), dung chung dinh nghia /chain.
+  const unsellableRoomsOn = (day: string) => unsellableRoomNumbersOn(rooms, blocks, day);
   // REG40FIX-20261216: cung phep dem voi Lich phong/Lich gia; am = thua don.
   const roomsLeftOn = (day: string, typeId?: string) => {
     if (typeId) return availabilityBreakdown(availData, typeId, day).left;
@@ -375,11 +378,14 @@ function DashboardPage() {
   // ---------- occupancy donut (selected date) ----------
   const occupiedUnits = useMemo(() => {
     let n = 0;
+    // AUDIT1258-20261224: dem da ban gom ca don da tra phong (OCC thuc
+    // te cua dem do), khong kep o so phong ban duoc — ban vuot ton thi
+    // OCC tren 100% nhu /chain. covers() van giu cho kiem tra con phong.
     reservations
-      .filter((r) => covers(r, selectedDate))
+      .filter((r) => isSoldStatus(r.status) && r.checkIn <= selectedDate && selectedDate < r.checkOut)
       .forEach((r) => { n += Math.max(r.roomNumbers.length, 1); });
-    return Math.min(n, sellableUnits);
-  }, [reservations, selectedDate, sellableUnits]);
+    return n;
+  }, [reservations, selectedDate]);
   const occupancyPct =
     sellableUnits > 0 ? Math.round((occupiedUnits / sellableUnits) * 10000) / 100 : 0;
   const blockedDates = blocks.filter(
@@ -482,6 +488,10 @@ function DashboardPage() {
   const rows = listForTab[tab];
 
   const setStatus = async (id: string, status: Reservation["status"], earlyChoice?: EarlyCheckoutChoice) => {
+    // AUDIT1256-20261223: chan o handler, khong chi an nut.
+    if (status === "in_house" && !perm.can("reservations.checkin")) { showToast("Vai của bạn không có quyền nhận phòng ở tòa này.", "error"); return; }
+    if (status === "checked_out" && !perm.can("reservations.checkout")) { showToast("Vai của bạn không có quyền trả phòng ở tòa này.", "error"); return; }
+    if (status !== "in_house" && status !== "checked_out" && !perm.can("reservations.edit")) { showToast("Vai của bạn không có quyền sửa đơn ở tòa này.", "error"); return; }
     const r = reservations.find((x) => x.id === id);
     if (!r) return;
     // Chay qua bo kiem tra dung chung truoc khi doi trang thai
@@ -571,22 +581,25 @@ function DashboardPage() {
   const forecast = useMemo(() => {
     let roomNights = 0;
     let revenue = 0;
+    let availableNights = 0;
     const pctSeries: number[] = [];
     const availSeries: number[] = [];
     for (const day of fcDays) {
-      const ooo = oooRoomsOn(day);
-      // CASE18FIX-20261213: ooo da gom Ngung ban, khong tru 2 lan.
+      // AUDIT1258-20261224: ban duoc tru ca 2 loai chan + Ngung ban HK.
+      const unsellable = unsellableRoomsOn(day);
       const sellableDay = Math.max(
-        rooms.filter((rm) => !ooo.has(rm.number)).length, 0
+        rooms.filter((rm) => !unsellable.has(rm.number)).length, 0
       );
+      availableNights += sellableDay;
       let occupied = 0;
       reservations
-        .filter((r) => covers(r, day))
+        .filter((r) => isSoldStatus(r.status) && r.checkIn <= day && day < r.checkOut)
         .forEach((r) => {
           const roomsCount = Math.max(r.roomNumbers.length, 1);
           occupied += roomsCount;
           roomNights += roomsCount;
-          revenue += r.totalAmount / Math.max(nightsBetween(r.checkIn, r.checkOut), 1);
+          // AUDIT1258-20261224: gia tung dem da chot, khong chia deu tong don.
+          revenue += nightlyRevenueForDate(r, day).amount;
         });
       // CASE24FIX-20261213: doanh thu phong ghi Folio (dem chua o giu tien)
       // tinh vao ngay ghi dong, khong tinh them dem phong.
@@ -594,9 +607,6 @@ function DashboardPage() {
       pctSeries.push(sellableDay > 0 ? (Math.min(occupied, sellableDay) / sellableDay) * 100 : 0);
       availSeries.push(Math.max(sellableDay - occupied, 0));
     }
-    const availableNights = Math.max(
-      rooms.filter((rm) => true).length - outOfService, 0
-    ) * fcNights;
     return {
       pctSeries, availSeries, roomNights, revenue,
       occupancy: availableNights > 0 ? (roomNights / availableNights) * 100 : 0,
@@ -657,8 +667,15 @@ function DashboardPage() {
 
   // Donut geometry
   const CIRC = 2 * Math.PI * 54;
-  const donutDash = `${(occupancyPct / 100) * CIRC} ${CIRC}`;
+  const donutDash = `${(Math.min(occupancyPct, 100) / 100) * CIRC} ${CIRC}`; // AUDIT1258: vong tron kep 100%, so % van hien thuc te
 
+  if (perm.loading) return <p className="p-6 text-sm text-muted">Đang tải quyền của bạn ở tòa này...</p>;
+  if (!perm.can("dashboard.view")) return (
+    <div className="cb-card mt-10 p-6 text-center">
+      <h1 className="text-xl font-bold text-ink">Vai của bạn không có quyền xem Tổng quan</h1>
+      <p className="mt-2 text-sm text-muted">Tổng quan cần quyền “Xem Tổng quan” ở tòa này. Buồng phòng làm việc ở trang Buồng phòng.</p>
+    </div>
+  );
   if (loading) return <p className="p-6 text-sm text-muted">Đang tải dashboard...</p>;
 
   return (
@@ -710,25 +727,27 @@ function DashboardPage() {
               <div className="flex justify-between"><span className="text-muted">Phòng đã đặt</span><b>{occupiedUnits}</b></div>
               <div className="flex justify-between"><span className="text-muted">Phòng còn trống</span><b>{Math.max(sellableUnits - occupiedUnits, 0)}</b></div>
               <div className="flex justify-between"><span className="text-muted">Ngừng bán</span><b>{outOfService}</b></div>
-              <div className="flex justify-between"><span className="text-muted">Phòng chưa dọn</span><b>{dirtyRooms > 0 ? <Link href={`/${HOTEL_ID}/housekeeping`} className="text-primary hover:underline">{dirtyRooms}</Link> : 0}</b></div>
+              <div className="flex justify-between"><span className="text-muted">Phòng chưa dọn</span><b>{dirtyRooms > 0 && perm.can("housekeeping.view") ? <Link href={`/${HOTEL_ID}/housekeeping`} className="text-primary hover:underline">{dirtyRooms}</Link> : dirtyRooms}</b></div>
               <div className="flex justify-between"><span className="text-muted">Ngày bị chặn</span><b>{blockedDates}</b></div>
             </div>
           </div>
 
+          {canMoney && (
           <div className="cb-card p-5">
             <span className="text-sm text-muted">Tiền chưa thu</span>
             <div className="mt-1 text-2xl font-bold text-ink">{fmtMoney(unpaidTotal + channelOutstanding)}</div>
             <div className="mt-2 space-y-1.5 text-sm">
               <div className="flex items-baseline justify-between gap-2">
                 <span className="text-muted">Trong Folio: {fmtMoney(unpaidTotal)} · {unpaidCount} đơn</span>
-                <Link href={`/${HOTEL_ID}/reservations`} className="shrink-0 text-xs font-medium text-primary hover:underline">Xem đơn →</Link>
+                {perm.can("reservations.view") && <Link href={`/${HOTEL_ID}/reservations`} className="shrink-0 text-xs font-medium text-primary hover:underline">Xem đơn →</Link>}
               </div>
               <div className="flex items-baseline justify-between gap-2">
                 <span className="text-muted">Kênh đang nợ: {fmtMoney(channelOutstanding)} · {arOpenCount} khoản</span>
-                <Link href={`/${HOTEL_ID}/receivables`} className="shrink-0 text-xs font-medium text-primary hover:underline">Sổ phải thu →</Link>
+                {perm.can("receivables.view") && <Link href={`/${HOTEL_ID}/receivables`} className="shrink-0 text-xs font-medium text-primary hover:underline">Sổ phải thu →</Link>}
               </div>
             </div>
           </div>
+          )}
         </div>
 
         {/* ===== Activity ===== */}
@@ -774,8 +793,8 @@ function DashboardPage() {
                   <tr key={r.id} className="border-b border-[var(--nui-bg)] align-top">
                     <td className="py-3 pr-2">
                       <span className="inline-flex items-center gap-1.5">
-                        <Link href={`/${HOTEL_ID}/reservations/${r.id}`} className="font-semibold text-ink hover:text-primary hover:underline">{r.guestName}</Link>
-                        {specialRequestText(r.note) && (
+                        {perm.can("reservations.view") ? <Link href={`/${HOTEL_ID}/reservations/${r.id}`} className="font-semibold text-ink hover:text-primary hover:underline">{perm.can("guests.view") ? r.guestName : "Khách"}</Link> : <span className="font-semibold text-ink">{perm.can("guests.view") ? r.guestName : "Khách"}</span>}
+                        {perm.can("guests.view") && specialRequestText(r.note) && (
                           <span title={specialRequestText(r.note)} aria-label="Có yêu cầu đặc biệt" className="inline-flex text-warning">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                           </span>
@@ -784,7 +803,7 @@ function DashboardPage() {
                       <div className="text-xs text-muted">{hotelName} – {r.id}</div>
                       {chip && <span className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] ${chip.cls}`}>{chip.label}</span>}
                       
-                      {lateCheckoutLabel(r, currency) && <span className="mt-1 ml-1 inline-block rounded-full bg-warning-soft px-2 py-0.5 text-[11px] font-semibold text-warning">{lateCheckoutLabel(r, currency)}</span>} {/* CASE23FIX-20261213 */}
+                      {canMoney && lateCheckoutLabel(r, currency) && <span className="mt-1 ml-1 inline-block rounded-full bg-warning-soft px-2 py-0.5 text-[11px] font-semibold text-warning">{lateCheckoutLabel(r, currency)}</span>} {/* CASE23FIX-20261213 */}
                     </td>
                     <td className="py-3 pr-2">
                       {r.roomNumbers.length > 0 ? (
@@ -809,14 +828,14 @@ function DashboardPage() {
                     </td>
                     <td className="py-3">
                       {tab === "arrivals" && (
-                        <button className="cb-btn-primary rounded-full px-4 py-1.5 text-xs" onClick={() => setStatus(r.id, "in_house")}>Check-in</button>
+                        <button className="cb-btn-primary rounded-full px-4 py-1.5 text-xs disabled:opacity-50" disabled={!perm.can("reservations.checkin")} title={permTitle(perm.can("reservations.checkin"), "nhận phòng")} onClick={() => setStatus(r.id, "in_house")}>Check-in</button>
                       )}
                       {/* Nut Check-out chi hien khi don dang o: tab Khach di
                           con giu ca don da tra trong ngay (de doi chieu) va
                           don cho xac nhan tra trong ngay — bam vao 2 loai
                           nay deu bao loi "Chi tra phong duoc don dang o". */}
                       {r.status === "in_house" && (
-                        <button className="cb-btn-primary rounded-full px-4 py-1.5 text-xs" onClick={() => setStatus(r.id, "checked_out")}>Check-out</button>
+                        <button className="cb-btn-primary rounded-full px-4 py-1.5 text-xs disabled:opacity-50" disabled={!perm.can("reservations.checkout")} title={permTitle(perm.can("reservations.checkout"), "trả phòng")} onClick={() => setStatus(r.id, "checked_out")}>Check-out</button>
                       )}
                       {tab !== "arrivals" && r.status !== "in_house" && (
                         <span className="text-xs text-muted">{STATUS_LABELS[r.status] ?? r.status}</span>
@@ -861,9 +880,11 @@ function DashboardPage() {
           {[
             { label: "Công suất", value: `${forecast.occupancy.toFixed(2)}%` },
             { label: "Đêm phòng", value: String(forecast.roomNights) },
-            { label: "ADR", value: fmtMoney(forecast.adr) },
-            { label: "RevPAR", value: fmtMoney(forecast.revpar) },
-            { label: "Doanh thu", value: fmtMoney(forecast.revenue) },
+            ...(canMoney ? [
+              { label: "ADR", value: fmtMoney(forecast.adr) },
+              { label: "RevPAR", value: fmtMoney(forecast.revpar) },
+              { label: "Doanh thu", value: fmtMoney(forecast.revenue) },
+            ] : []),
           ].map((k) => (
             <div key={k.label} className="rounded-xl border border-line px-4 py-2">
               <div className="text-base font-bold text-ink">{k.value}</div>

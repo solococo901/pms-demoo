@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — chi tiet don/Folio/khach/email theo quyen toa.
 // AUDIT1254-20261222 — Add Payment offline dung chung, khong the/cong thanh toan.
 // AUDIT1238-20261222 — Quick Edit gia han/giam dem; don kenh chi xem.
 // AUDIT1222-20261221 — khoan thu giong het trong 10 giay phai xac nhan lai moi ghi tiep.
@@ -74,7 +75,7 @@ import { currentHotelId } from "@/lib/current-hotel";
 import { markRoomsDirtyAfterCheckout } from "@/lib/checkout-housekeeping";
 import { DEFAULT_LATE_CHECKOUT_POLICY, lateCheckoutChannelWarning, lateCheckoutConflictText, lateCheckoutFee, lateCheckoutLabel, lateCheckoutPolicyFromHotel, lateCheckoutWarnings, type LateCheckoutPolicy, type LateCheckoutStatus } from "@/lib/late-checkout"; // CASE23FIX-20261213
 import { writeAuditLog } from "@/lib/audit-log";
-import { useCurrentRole } from "@/lib/current-role";
+import { useCurrentRole, useHotelPermissions } from "@/lib/current-role"; // AUDIT1256-20261223
 import { STATUS_LABELS, STATUS_STYLES } from "@/components/ReservationBar";
 import AlertDialog from "@/components/AlertDialog";
 import ConfirmDialog from "@/components/ConfirmDialog";
@@ -275,6 +276,15 @@ export default function ReservationDetailPage() {
   const router = useRouter();
   const { showToast } = useToast();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perm = useHotelPermissions(HOTEL_ID); // AUDIT1256-20261223
+  const canEditRes = perm.can("reservations.edit");
+  const canMoney = perm.can("folio.view");
+  const canGuests = perm.can("guests.view");
+  const canAr = perm.can("receivables.record"); // AUDIT1256: AR/walk-out/bo sung = Supervisor/Quan ly/Admin
+  const canSupervisor = perm.isAdmin || perm.roleKey === "fo_supervisor" || perm.roleKey === "property_manager"; // AUDIT1256
+  const permTitle = (ok: boolean, label: string) => (ok ? undefined : `Vai của bạn không có quyền ${label} ở tòa này`);
+  const denyPerm = (ok: boolean, label: string) => { if (!ok) showToast(`Vai của bạn không có quyền ${label} ở tòa này.`, "error"); return !ok; };
+  const statusPermOk = (st: ReservationStatus) => perm.can(st === "in_house" ? "reservations.checkin" : st === "checked_out" ? "reservations.checkout" : st === "cancelled" || st === "no_show" ? "reservations.cancel" : "reservations.edit");
   const RES_ID = typeof params.id === "string" ? params.id : "";
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [loading, setLoading] = useState(true);
@@ -294,13 +304,17 @@ export default function ReservationDetailPage() {
   const [invoiceSuffix, setInvoiceSuffix] = useState("");
   const [allowPending, setAllowPending] = useState(true);
   const [acceptCards, setAcceptCards] = useState(true);
-  const fmtM = (n: number) => formatMoneyExact(n, currency); // FOLIOFIX4-20261216
+  const fmtM = (n: number) => (canMoney ? formatMoneyExact(n, currency) : "—"); // AUDIT1256 an tien khi thieu folio.view
   const [roomBlocks, setRoomBlocks] = useState<RoomBlock[]>([]);
   const [holds, setHolds] = useState<RoomHold[]>([]);
   const [invBlocks, setInvBlocks] = useState<InventoryBlock[]>([]);
   const [priceOverrides, setPriceOverrides] = useState<Record<string, number>>({});
   const [baseRatePeriods, setBaseRatePeriods] = useState<BaseRatePeriod[]>([]);
   const [restrictions, setRestrictions] = useState<StayRestrictions>({});
+  // AUDIT1256: vuot han che chi bo min/max + CTA/CTD; stop-sell van chan.
+  const effectiveRestrictions: StayRestrictions = perm.can("reservations.override_restrictions")
+    ? Object.fromEntries(Object.entries(restrictions).map(([k, v]) => [k, { stopSell: v.stopSell }]))
+    : restrictions;
   const [catalog, setCatalog] = useState<{ roomTypes: RoomType[]; ratePlans: RatePlan[]; rooms: Room[] }>({
     roomTypes: [],
     ratePlans: [],
@@ -574,6 +588,7 @@ export default function ReservationDetailPage() {
   }, [HOTEL_ID]);
 
   async function reviewChannex(apply: boolean) {
+    if (denyPerm(canEditRes, "sửa đơn / áp dụng thay đổi từ kênh")) return; // AUDIT1256
     if (!detail || !pendingChannex || channexReviewBusy) return;
     setChannexReviewBusy(true);
     try {
@@ -1161,6 +1176,7 @@ export default function ReservationDetailPage() {
   // ---------- khoa / mo khoa phong (LOCK2) ----------
   // Chi khoa phong da gan: khoa chan keo-tha tren Lich phong.
   async function toggleLock(roomNumber: string) {
+    if (denyPerm(perm.can("reservations.assign_room"), "gán / khoá phòng")) return; // AUDIT1256
     if (!detail) return;
     const locked = (detail.lockedRooms ?? []).includes(roomNumber);
     const { error } = await supabase.from("reservation_rooms").update({ locked: !locked }).eq("reservation_id", detail.id).eq("room_number", roomNumber);
@@ -1176,6 +1192,7 @@ export default function ReservationDetailPage() {
   // Tra ve true neu da xu ly xong (ke ca khi bi chan), false neu khong
   // phai ky tach (de luong huy thuong chay tiep).
   async function cancelSegment(r: Reservation, status: "cancelled" | "no_show", opts?: { skipConfirm?: boolean; receiverId?: string; receiverPaidBase?: number; onSuccess?: () => void }): Promise<boolean> { // REG40FIX-20261216
+    if (!perm.can("reservations.cancel")) { showToast("Vai của bạn không có quyền huỷ đơn ở tòa này.", "error"); return true; } // AUDIT1256: true = da xu ly (chan), khong chay huy thuong
     const segs = activeSegmentsOf(r, reservations);
     if (segs.length <= 1) return false;
     const idx = segs.findIndex((x) => x.id === r.id);
@@ -1437,6 +1454,7 @@ export default function ReservationDetailPage() {
   }
 
   async function changeStatus(id: string, status: ReservationStatus, earlyChoice?: EarlyCheckoutChoice, departure?: WholeStayDeparture) { // REG40FIX-20261216
+    if (!statusPermOk(status)) { showToast("Vai của bạn không có quyền làm thao tác này ở tòa này.", "error"); return; } // AUDIT1256
     const r = reservations.find((x) => x.id === id);
     if (!r) return;
     if (["checked_out", "cancelled", "no_show"].includes(r.status)) {
@@ -1568,7 +1586,7 @@ export default function ReservationDetailPage() {
   // cho nut Tra phong thuong. No khach chuyen AR rieng, phong Chua don.
   async function openWalkOut() {
     if (!detail || detail.status !== "in_house") return; // REG40FIX-20261216
-    if (role !== "admin") { setAlertMsg("Chỉ admin mới xác nhận khách bỏ đi còn nợ."); return; }
+    if (!canAr) { setAlertMsg("Khách bỏ đi còn nợ: chỉ FO Supervisor/Quản lý/Admin mới xác nhận được."); return; } // AUDIT1256
     const check = await validateFreshCheckout(HOTEL_ID, detail.id, { walkOut: true });
     if (!check.ok) { setAlertMsg(check.error ?? "Chưa kiểm tra được số nợ."); return; }
     if (check.deskDue <= 0) { setAlertMsg("Khách không còn nợ tại quầy — dùng nút Trả phòng bình thường."); return; }
@@ -1597,7 +1615,7 @@ export default function ReservationDetailPage() {
 
   async function submitWalkOut() {
     if (!detail || !walkOut || walkOut.busy) return;
-    if (role !== "admin") { setAlertMsg("Chỉ admin mới xác nhận khách bỏ đi còn nợ."); return; }
+    if (!canAr) { setAlertMsg("Khách bỏ đi còn nợ: chỉ FO Supervisor/Quản lý/Admin mới xác nhận được."); return; } // AUDIT1256
     const reason = walkOut.reason.trim();
     const left = new Date(walkOut.leftAt);
     if (!reason) { showToast("Nhập lý do / tình trạng khách bỏ đi.", "error"); return; }
@@ -1606,7 +1624,7 @@ export default function ReservationDetailPage() {
     const collectionOwner = walkOut.collectionOwner.trim();
     if (!shiftName || !responsibleStaff || !handoverTo || !evidenceNote || !collectionOwner || !walkOut.collectionDeadline) { showToast("Điền đủ ca trực, nhân viên phụ trách, người nhận bàn giao, bằng chứng, người theo dõi thu nợ và hạn thu.", "error"); return; }
     if (walkOut.collectionDeadline < new Date().toISOString().slice(0, 10)) { showToast("Hạn theo dõi thu nợ không được ở quá khứ.", "error"); return; }
-    if (!walkOut.acknowledged) { showToast("Admin cần xác nhận đã cảnh báo checkout còn nợ và chịu trách nhiệm phê duyệt.", "error"); return; }
+    if (!walkOut.acknowledged) { showToast("Người phê duyệt cần xác nhận đã cảnh báo checkout còn nợ và chịu trách nhiệm phê duyệt.", "error"); return; } // AUDIT1256
     if (!walkOut.leftAt || Number.isNaN(left.getTime()) || left.getTime() > Date.now()) { showToast("Thời điểm khách bỏ đi không hợp lệ hoặc ở tương lai.", "error"); return; }
     const actualDate = walkOut.leftAt.slice(0, 10);
     if (actualDate < detail.checkIn) { showToast("Thời điểm khách bỏ đi trước ngày nhận phòng.", "error"); return; }
@@ -1876,11 +1894,11 @@ export default function ReservationDetailPage() {
   };
   async function transferChannelToAr() { // FOLIOFIX5-20261216
     if (!detail || arTransferBusy) return;
-    if (role !== "admin") { showToast("Chỉ admin mới được chuyển nợ kênh sang sổ phải thu.", "error"); return; }
+    if (!canAr) { showToast("Chuyển nợ kênh sang sổ phải thu cần quyền của FO Supervisor/Quản lý/Admin.", "error"); return; } // AUDIT1256
     if (detail.status !== "checked_out" || detail.paymentCollector !== "channel_collect" || !payBreakdown || payBreakdown.channelCollectible <= 0) {
       showToast("Chỉ chuyển nợ kênh sang phải thu sau khi khách đã trả phòng và kênh còn phải trả.", "error"); return;
     }
-    if (!(await askConfirm(`Admin chuyển ${fmtM(payBreakdown.channelCollectible)} nợ kênh ${getChannelName(detail.channelCode)} sang sổ phải thu theo từng Folio? Khi kênh trả tiền, ghi thu trong Sổ phải thu.`, "Chuyển sang phải thu"))) return;
+    if (!(await askConfirm(`Chuyển ${fmtM(payBreakdown.channelCollectible)} nợ kênh ${getChannelName(detail.channelCode)} sang sổ phải thu theo từng Folio? Khi kênh trả tiền, ghi thu trong Sổ phải thu.`, "Chuyển sang phải thu"))) return;
     setArTransferBusy(true);
     try {
       const { result, error } = await callFolioRpc("ar_transfer_channel_atomic", {
@@ -1910,6 +1928,7 @@ export default function ReservationDetailPage() {
   // MVP1B-20261218: chuyen tien thua sang don lien ket (gia han/doan cung
   // ky) con no — cap dong chuyen ghi ro nguon tien, may chu kiem lai.
   async function transferExcessTo(target: Reservation, targetBalance: number) {
+    if (denyPerm(perm.can("folio.move"), "chuyển tiền giữa các Folio/đơn")) return; // AUDIT1256
     if (!detail || creditBusy || !payBreakdown || payBreakdown.excess <= 0) return;
     const amount = Math.min(payBreakdown.excess, targetBalance);
     if (amount <= 0) return;
@@ -1934,7 +1953,7 @@ export default function ReservationDetailPage() {
   // lai/hoan cho khach — khong phai hoan tien mat cho khach tai quay.
   async function returnChannelExcess() {
     if (!detail || creditBusy || !payBreakdown || payBreakdown.channelExcess <= 0) return;
-    if (role !== "admin") { showToast("Chỉ admin mới ghi trả lại tiền thừa cho kênh.", "error"); return; }
+    if (!canAr) { showToast("Ghi trả lại tiền thừa cho kênh cần quyền của FO Supervisor/Quản lý/Admin.", "error"); return; } // AUDIT1256
     const amount = payBreakdown.channelExcess;
     if (!(await askConfirm(`Ghi trả lại ${fmtM(amount)} tiền thừa cho kênh ${getChannelName(detail.channelCode)}? Chỉ ghi khi kênh đã trừ lại khoản này vào tiền trả khách sạn hoặc đã hoàn cho khách và khách sạn phải trả lại kênh. Đây không phải hoàn tiền mặt cho khách tại quầy.`, "Đã trả lại kênh"))) return;
     setCreditBusy(true);
@@ -1955,10 +1974,10 @@ export default function ReservationDetailPage() {
   // admin chuyen sang So phai thu (Cloudbeds Transfer to AR sau checkout).
   async function transferGuestDebtToAr() {
     if (!detail || arTransferBusy || !payBreakdown) return;
-    if (role !== "admin") { showToast("Chỉ admin mới được chuyển nợ khách sang sổ phải thu.", "error"); return; }
+    if (!canAr) { showToast("Chuyển nợ khách sang sổ phải thu cần quyền của FO Supervisor/Quản lý/Admin.", "error"); return; } // AUDIT1256
     const amount = payBreakdown.deskCollectible;
     if (detail.status !== "checked_out" || amount <= 0) { showToast("Chỉ chuyển nợ khách sang phải thu sau khi đã trả phòng và còn nợ tại quầy.", "error"); return; }
-    if (!(await askConfirm(`Admin chuyển ${fmtM(amount)} nợ khách ${detail.guestName} (phát sinh sau trả phòng) sang Sổ phải thu theo từng Folio? Khách trả sau thì ghi thu trong Sổ phải thu.`, "Chuyển nợ khách sang phải thu"))) return;
+    if (!(await askConfirm(`Chuyển ${fmtM(amount)} nợ khách ${detail.guestName} (phát sinh sau trả phòng) sang Sổ phải thu theo từng Folio? Khách trả sau thì ghi thu trong Sổ phải thu.`, "Chuyển nợ khách sang phải thu"))) return;
     setArTransferBusy(true);
     try {
       const { result, error } = await callFolioRpc("ar_transfer_guest_atomic", {
@@ -1984,6 +2003,9 @@ export default function ReservationDetailPage() {
 
   const drawerIntentKey = useRef("");
   function openFolioDrawer(kind: "pay" | "refund" | "adjust" | "revenue" | "service") { // CASE31FIX2-20261214
+    // AUDIT1256-20261223: tung ngan Folio theo dung quyen.
+    const drawerPerm = kind === "pay" ? "folio.payment" as const : kind === "refund" ? "folio.refund" as const : kind === "adjust" ? "folio.adjustment" as const : "folio.charge" as const;
+    if (denyPerm(perm.can(drawerPerm), kind === "pay" ? "thu tiền" : kind === "refund" ? "hoàn tiền" : kind === "adjust" ? "điều chỉnh giảm" : "thêm dịch vụ / phí")) return;
     if (!detail) return;
     drawerMinus.reset(); // NOMINUS2-20261217: ngan moi, bo co cu cua o da dong
     drawerIntentKey.current = folioIdempotencyKey(); // FREEZE1-20261217: khoa theo y dinh, duc khi mo ngan
@@ -2029,6 +2051,7 @@ export default function ReservationDetailPage() {
   }
 
   async function submitPayment() {
+    if (denyPerm(perm.can("folio.payment"), "thu tiền / ghi nhận thanh toán")) return; // AUDIT1256
     if (!detail || busyRef.current) return;
     const fb = folioBalance(folioId);
     // MVP1B-20261218: tien kenh ghi du so kenh thuc tra ke ca vuot so con
@@ -2037,13 +2060,13 @@ export default function ReservationDetailPage() {
     const payCap = payIsChannel && payBreakdown ? payBreakdown.channelRecordable : fb;
     const check = validatePayment(dAmount, payCap, currency);
     if (!check.ok) { showToast(`Folio ${folioName(folioId)}: ${payIsChannel ? `Kênh còn ghi nhận được tối đa ${fmtM(payCap)} (tiền phòng gốc kênh phải trả trừ phần kênh đã trả).` : check.error ?? "Có lỗi xảy ra."}${!payIsChannel && dAmount > 0 && dAmount <= balance ? ` Cả đơn còn nợ ${fmtM(balance)} — chọn folio khác hoặc chuyển dòng sang folio này.` : ""}`, "error"); return; }
-    if (dMethod === "direct_bill") { showToast("“Công nợ” không phải tiền đã thu — không ghi thanh toán bằng hình thức này. Khách bỏ đi còn nợ: admin dùng nút riêng ở đầu đơn.", "error"); return; }
+    if (dMethod === "direct_bill") { showToast("“Công nợ” không phải tiền đã thu — không ghi thanh toán bằng hình thức này. Khách bỏ đi còn nợ: FO Supervisor/Quản lý/Admin dùng nút riêng ở đầu đơn.", "error"); return; }
     if (!offlinePayMethods.some((m) => m.code === dMethod)) { showToast("Chọn Payment method offline (tiền mặt/chuyển khoản) — Add Payment không trừ thẻ.", "error"); return; } // AUDIT1254
     if (dDate && dDate > (todayStr || localToday())) { showToast("Ngày ghi không được sau hôm nay — ngày tương lai (hẹn thu) để làm sau.", "error"); return; }
     if (businessDate !== null && dDate && dDate < businessDate) { showToast(`Ngày ghi ${fmtDate(dDate)} đã chốt kiểm đêm — chọn ngày làm việc hiện tại ${fmtDate(businessDate)} để ghi.`, "error"); return; }
     if (isChannelPay && payBreakdown && !payIsChannel && dAmount > payBreakdown.deskCollectible) { showToast(`Không thu tại quầy ${fmtM(dAmount)} được: tiền phòng do ${getChannelName(detail.channelCode)} thu hộ, quầy chỉ thu dịch vụ/phát sinh còn nợ ${fmtM(payBreakdown.deskCollectible)}. Thu thêm sẽ trùng tiền phòng kênh.`, "error"); return; }
     if (isChannelPay && payBreakdown && payIsChannel && dAmount > payBreakdown.channelRecordable) { showToast(`Kênh còn ghi nhận được tối đa ${fmtM(payBreakdown.channelRecordable)} — không ghi nhận tiền kênh ${fmtM(dAmount)} (phần còn lại là tiền khách trả tại quầy cho phát sinh).`, "error"); return; }
-    if (payIsChannel && dAmount > fb && !(await askConfirm(`Ghi nhận tiền kênh ${fmtM(dAmount)} trong khi Folio chỉ còn nợ ${fmtM(Math.max(0, fb))}: phần thừa ${fmtM(dAmount - Math.max(0, fb))} (do điều chỉnh giảm chỉ ghi PMS, kênh vẫn trả đủ) sẽ hiện là tiền thừa chờ xử lý — chuyển sang đơn gia hạn/đoạn còn nợ, hoặc admin ghi trả lại cho kênh khi kênh trừ lại. Không hoàn phần này cho khách tại quầy. Tiếp tục?`, "Ghi đủ tiền kênh"))) return; // MVP1B-20261218
+    if (payIsChannel && dAmount > fb && !(await askConfirm(`Ghi nhận tiền kênh ${fmtM(dAmount)} trong khi Folio chỉ còn nợ ${fmtM(Math.max(0, fb))}: phần thừa ${fmtM(dAmount - Math.max(0, fb))} (do điều chỉnh giảm chỉ ghi PMS, kênh vẫn trả đủ) sẽ hiện là tiền thừa chờ xử lý — chuyển sang đơn gia hạn/đoạn còn nợ, hoặc FO Supervisor/Quản lý/Admin ghi trả lại cho kênh khi kênh trừ lại. Không hoàn phần này cho khách tại quầy. Tiếp tục?`, "Ghi đủ tiền kênh"))) return; // MVP1B-20261218
     if (isChannelPay && !payIsChannel && !(await askConfirm(`Thu tại quầy ${fmtM(dAmount)} — đây chỉ là tiền dịch vụ/phát sinh khách dùng thêm, KHÔNG phải tiền phòng (tiền phòng do ${getChannelName(detail.channelCode)} thu hộ). Đúng thì xác nhận.`, "Đúng, thu tiền phát sinh"))) return;
     busyRef.current = true;
     setDrawerBusy(true);
@@ -2095,6 +2118,7 @@ export default function ReservationDetailPage() {
   }
 
   async function submitRefund() {
+    if (denyPerm(perm.can("folio.refund"), "hoàn tiền")) return; // AUDIT1256
     if (!detail || busyRef.current) return;
     const original = selectedRefundOriginal;
     if (!original) { showToast(`Folio ${folioName(folioId)} không có khoản thu tại quầy nào còn hoàn được — không hoàn tiền của Folio khác hoặc tiền kênh.`, "error"); return; }
@@ -2128,6 +2152,7 @@ export default function ReservationDetailPage() {
   }
 
   async function submitRoomRevenue() {
+    if (denyPerm(perm.can("folio.charge"), "thêm dịch vụ / phí")) return; // AUDIT1256
     if (!detail || busyRef.current) return;
     if (!(dAmount > 0)) { showToast("Số tiền cộng thêm phải lớn hơn 0.", "error"); return; }
     // FREEZE1-20261217: nhu dich vu — don da ket thuc khong them doanh
@@ -2194,6 +2219,7 @@ export default function ReservationDetailPage() {
   }, [drawer, serviceLineSubtotal, serviceNights, dService, HOTEL_ID]);
 
   async function submitService() {
+    if (denyPerm(perm.can("folio.charge"), "thêm dịch vụ / phí")) return; // AUDIT1256
     if (!detail || busyRef.current) return;
     const [productCode, productName] = dService.split("|");
     const postCheckout = detail.status === "checked_out"; // MVP1B-20261218
@@ -2202,7 +2228,7 @@ export default function ReservationDetailPage() {
     const isDamage = productName === "Bồi thường / hỏng đồ"; // CASE33FIX-20261215
     if (isDamage && !dNote.trim()) { showToast("Bồi thường/hỏng đồ: bắt buộc ghi rõ đồ bị hỏng/mất trong ghi chú.", "error"); return; }
     if (isDamage && !dDamageConfirmed && !postCheckout) { showToast("Bồi thường/hỏng đồ: cần khách xác nhận (in Folio ký) trước khi ghi.", "error"); return; }
-    if (postCheckout && role !== "admin") { showToast("Phát sinh sau trả phòng: chỉ admin ghi được (quyền ghi phí ngày đã qua kiểu Cloudbeds). Nhờ admin ghi kèm lý do.", "error"); return; } // MVP1B-20261218
+    if (postCheckout && !canSupervisor) { showToast("Phát sinh sau trả phòng: chỉ FO Supervisor/Quản lý/Admin ghi được (quyền ghi phí ngày đã qua kiểu Cloudbeds). Nhờ cấp trên ghi kèm lý do.", "error"); return; } // AUDIT1256
     if (postCheckout && !dNote.trim()) { showToast("Phát sinh sau trả phòng: bắt buộc ghi lý do/căn cứ (vd kiểm phòng thấy minibar đã dùng, ảnh chụp...) trong ghi chú.", "error"); return; }
     if (!(dAmount > 0)) { showToast("Giá sản phẩm/dịch vụ phải lớn hơn 0.", "error"); return; }
     if (!Number.isInteger(dServiceQty) || dServiceQty < 1 || dServiceQty > 20) { showToast("Số lượng phải là số nguyên từ 1 đến 20.", "error"); return; }
@@ -2214,7 +2240,7 @@ export default function ReservationDetailPage() {
     // tuong lai (se thanh "Cho ghi" du da cong vao so no).
     if (postCheckout && addDays(dServiceEnd, -1) > (businessDate ?? (todayStr || localToday()))) { showToast(`Phát sinh sau trả phòng không đăng phí ngày tương lai — chọn ngày đăng phí không sau ngày làm việc hiện tại ${fmtDate(businessDate ?? (todayStr || localToday()))}.`, "error"); return; }
     if (detail.status === "cancelled" || detail.status === "no_show") { showToast("Đơn đã huỷ/khách không đến — không thêm dịch vụ được nữa (chỉ ghi phí huỷ/không đến).", "error"); return; } // MVP1B-20261218: checked_out ghi phat sinh duoc (admin + ly do o tren)
-    if (postCheckout && !(await askConfirm(`Khách đã trả phòng. Ghi phát sinh ${productName} ${fmtM(serviceSubtotal)} (chưa VAT) ngày đăng phí ${fmtDate(dServiceStart)} vào Folio? Sau khi ghi, đơn còn nợ tại quầy — thu tiền khách trả thêm hoặc admin chuyển nợ khách sang Sổ phải thu. Lý do: ${dNote.trim()}`, "Ghi phát sinh sau trả phòng"))) return; // MVP1B-20261218
+    if (postCheckout && !(await askConfirm(`Khách đã trả phòng. Ghi phát sinh ${productName} ${fmtM(serviceSubtotal)} (chưa VAT) ngày đăng phí ${fmtDate(dServiceStart)} vào Folio? Sau khi ghi, đơn còn nợ tại quầy — thu tiền khách trả thêm hoặc FO Supervisor/Quản lý/Admin chuyển nợ khách sang Sổ phải thu. Lý do: ${dNote.trim()}`, "Ghi phát sinh sau trả phòng"))) return; // MVP1B-20261218
     busyRef.current = true;
     setDrawerBusy(true);
     try {
@@ -2225,7 +2251,7 @@ export default function ReservationDetailPage() {
       const lineVat = serviceVatForNewLine(serviceLineSubtotal, productCode, taxTables.taxes, taxTables.productAssignments, currency);
       const totalVat = lineVat.taxAmount * serviceNights;
       const channelNote = isTrueChannelBooking(detail) ? "Phí sản phẩm/dịch vụ thu tại quầy — chỉ ghi PMS, không đồng bộ OTA" : "";
-      const note = [`Gán cho: ${assignedGuestName}`, channelNote, postCheckout ? `Phát sinh sau trả phòng (admin ghi): ${dNote.trim()}` : isDamage ? `Đồ hỏng/mất: ${dNote.trim()} · Khách đã xác nhận (ký Folio in)` : dNote.trim()].filter(Boolean).join(" · "); // MVP1B-20261218
+      const note = [`Gán cho: ${assignedGuestName}`, channelNote, postCheckout ? `Phát sinh sau trả phòng (cấp trên ghi): ${dNote.trim()}` : isDamage ? `Đồ hỏng/mất: ${dNote.trim()} · Khách đã xác nhận (ký Folio in)` : dNote.trim()].filter(Boolean).join(" · "); // MVP1B-20261218
       const createdAt = new Date().toISOString();
       // Cloudbeds Add Products: moi ngay dang phi la 1 dong Folio rieng,
       // so luong/gia/VAT cua ngay do; insert ca lo de loi thi khong ghi nua chung.
@@ -2249,7 +2275,7 @@ export default function ReservationDetailPage() {
         setFolioItems((prev) => [...prev, ...items]);
       }
       setDrawer("");
-      showToast(postCheckout ? `Đã ghi phát sinh sau trả phòng ${productName} ${fmtM(serviceSubtotal + totalVat)} gồm VAT — đơn còn nợ tại quầy, thu thêm hoặc admin chuyển nợ khách sang Sổ phải thu.` : `Đã thêm ${productName} cho ${assignedGuestName}: ${serviceNights} dòng ngày đăng phí, ${fmtM(serviceSubtotal + totalVat)} gồm VAT. Ghi sai thì admin huỷ từng dòng ở menu ⋮.`); // MVP1B-20261218
+      showToast(postCheckout ? `Đã ghi phát sinh sau trả phòng ${productName} ${fmtM(serviceSubtotal + totalVat)} gồm VAT — đơn còn nợ tại quầy, thu thêm hoặc FO Supervisor/Quản lý/Admin chuyển nợ khách sang Sổ phải thu.` : `Đã thêm ${productName} cho ${assignedGuestName}: ${serviceNights} dòng ngày đăng phí, ${fmtM(serviceSubtotal + totalVat)} gồm VAT. Ghi sai thì admin huỷ từng dòng ở menu ⋮.`); // MVP1B-20261218
       await writeAuditLog({
         hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "booking_updated", entityType: "reservation", entityId: detail.id,
         summary: `Thêm sản phẩm/dịch vụ ${productName} cho ${assignedGuestName} · ${serviceNights} ngày đăng phí ${fmtDate(dServiceStart)} → ${fmtDate(addDays(dServiceEnd, -1))} × ${dServiceQty} — ${fmtM(serviceSubtotal + totalVat)} gồm VAT`,
@@ -2262,6 +2288,7 @@ export default function ReservationDetailPage() {
   }
 
   async function submitAdjust() {
+    if (denyPerm(perm.can("folio.adjustment"), "điều chỉnh giảm")) return; // AUDIT1256
     if (!detail || busyRef.current) return;
     if (!(dAmount > 0)) { showToast("Số tiền trừ phải lớn hơn 0.", "error"); return; }
     if (!dNote.trim()) { showToast("Điều chỉnh giảm: bắt buộc ghi lý do (vd khách khiếu nại phòng ồn/bẩn/mất đồ) trước khi lưu.", "error"); return; }
@@ -2311,7 +2338,7 @@ export default function ReservationDetailPage() {
       if (transferredOut > 0)
         return `Đoạn này đã chuyển ${fmtM(transferredOut)} sang đoạn sau — huỷ khoản thu gốc sẽ làm lệch tổng tiền 2 đoạn. Quick Edit Remove đoạn để đảo chuyển tiền trước, hoặc dùng Hoàn tiền phần còn ở đoạn này (${fmtM(Math.max(0, detail.paidAmount))})`;
     }
-    if (role !== "admin") return "Chỉ admin mới huỷ được giao dịch";
+    if (!perm.isAdmin) return "Chỉ admin mới huỷ được giao dịch"; // AUDIT1256 folio.void admin-only
     if (r.kind === "refund") return "Dòng hoàn tiền không huỷ được — ghi sai thì ghi nhận thanh toán bù lại đúng số đó";
     if (r.invoiceId) return "Dòng này đã xuất hoá đơn — huỷ hoá đơn trước đã";
     if (r.kind === "room") return "Tiền phòng đã ghi không huỷ trực tiếp — dùng Điều chỉnh giảm để sửa giá đêm đó";
@@ -2336,7 +2363,7 @@ export default function ReservationDetailPage() {
     if (isTransferItem(item)) { showToast("Dòng chuyển tiền tách kỳ không huỷ trực tiếp — muốn bỏ tách thì bấm Quick Edit Remove đoạn để chuyển tiền sang đoạn còn lại.", "error"); return; }
     const mutCheck = validateFolioItemMutation(item, "void", folioItems, { paidAmount: detail.paidAmount, currency });
     if (!mutCheck.ok) { showToast(mutCheck.error ?? "Không huỷ được dòng này.", "error"); return; }
-    if (role !== "admin") { showToast("Chỉ admin mới huỷ được giao dịch.", "error"); return; }
+    if (!perm.isAdmin) { showToast("Chỉ admin mới huỷ được giao dịch.", "error"); return; } // AUDIT1256
     if (item.kind === "refund") { showToast("Dòng hoàn tiền không huỷ được — ghi sai thì ghi nhận thanh toán bù lại đúng số đó.", "error"); return; }
     if (item.invoiceId) { showToast("Dòng này đã xuất hoá đơn — huỷ hoá đơn trước đã.", "error"); return; }
     if (item.kind === "room") { showToast("Tiền phòng đã ghi không huỷ trực tiếp — dùng Điều chỉnh giảm để sửa giá đêm đó.", "error"); return; }
@@ -2365,6 +2392,7 @@ export default function ReservationDetailPage() {
   // Sua ngay dich vu (FOLIOTAB1, kieu Cloudbeds): doi ngay ap dung cua 1 dong,
   // khong doi ngay gio tao. Dong da huy / da xuat hoa don khong sua duoc.
   async function saveServiceDate(itemId: string, newDate: string) {
+    if (denyPerm(perm.can("folio.charge"), "sửa dòng dịch vụ / phí")) return; // AUDIT1256
     if (!detail) return;
     const item = folioItems.find((f) => f.id === itemId);
     if (!item || !newDate || newDate === item.date) return;
@@ -2400,8 +2428,8 @@ export default function ReservationDetailPage() {
 
   async function addFolio() {
     if (!detail) return;
-    // FOLIOFIX C9: chỉ admin được đổi cấu trúc folio (thêm/đổi tên/xoá).
-    if (role !== "admin") { showToast("Chỉ admin mới được thêm folio.", "error"); return; }
+    // AUDIT1256: them folio theo folio.create (FO lam duoc).
+    if (!perm.can("folio.create")) { showToast("Vai của bạn không có quyền tạo Folio ở tòa này.", "error"); return; }
     const name = newFolioName.trim();
     if (!name) { showToast("Nhập tên folio trước đã.", "error"); return; }
     if (name === "Folio 1") { showToast("Tên \"Folio 1\" dành cho folio gốc — đặt tên khác cho folio mới.", "error"); return; } // FREEZE1-20261217
@@ -2440,8 +2468,8 @@ export default function ReservationDetailPage() {
 
   async function saveRenameFolio() {
     if (!detail || !renameId) return;
-    // FOLIOFIX C9: chỉ admin được đổi cấu trúc folio (thêm/đổi tên/xoá).
-    if (role !== "admin") { showToast("Chỉ admin mới được đổi tên folio.", "error"); return; }
+    // AUDIT1256: doi ten folio theo folio.create.
+    if (!perm.can("folio.create")) { showToast("Vai của bạn không có quyền tạo/đổi tên Folio ở tòa này.", "error"); return; }
     const name = renameName.trim();
     if (!name) { showToast("Tên folio không được trống.", "error"); return; }
     // FREEZE1-20261217: Folio 1 la folio goc — khong doi ten, khong tao
@@ -2463,8 +2491,8 @@ export default function ReservationDetailPage() {
 
   async function deleteFolio(id: string) {
     if (!detail) return;
-    // FOLIOFIX C9: chỉ admin được đổi cấu trúc folio (thêm/đổi tên/xoá).
-    if (role !== "admin") { showToast("Chỉ admin mới được xoá folio.", "error"); return; }
+    // AUDIT1256: xoa folio van admin-only (folio.delete).
+    if (!perm.isAdmin) { showToast("Chỉ admin mới được xoá folio.", "error"); return; }
     if (folios.length <= 1) { showToast("Phải còn ít nhất 1 folio.", "error"); return; }
     // FOLIOFIX4-20261216: folio con dong (ke ca da huy), AR hoac hoa don thi khong xoa de tranh mo coi tham chieu.
     if (folioItemsOf(id).length > 0 || arEntries.some((a) => (a.folioId ?? roomFolioId) === id) || invoices.some((inv) => inv.lines.some((l) => l.folioId === id)) || roomNights.some((n) => roomChargeFolioId(detailExtras, n.date, roomFolioId) === id)) { showToast("Folio này còn giao dịch/phải thu/hoá đơn — không xoá được để giữ đối chiếu.", "error"); return; }
@@ -2483,6 +2511,7 @@ export default function ReservationDetailPage() {
   }
 
   async function moveFolioItems(ids: string[], destId: string) { // FOLIOFIX4-20261216
+    if (denyPerm(perm.can("folio.move"), "chuyển giao dịch giữa các Folio")) return; // AUDIT1256
     if (!detail || ids.length === 0) return;
     const virtualRoomIds = ids.filter((id) => id === pendingRoomChargeId(detail.id, id.slice(-10)) && !folioItems.some((f) => f.id === id));
     const virtualDates = virtualRoomIds.map((id) => id.slice(-10));
@@ -2500,6 +2529,7 @@ export default function ReservationDetailPage() {
     await loadActivityLogs();
   }
   async function moveSelectedFolios() {
+    if (denyPerm(perm.can("folio.move"), "chuyển giao dịch giữa các Folio")) return; // AUDIT1256
     if (!detail || moveSel.length === 0) return;
     const destId = moveTo || folioList.find((f) => f.id !== folioId)?.id || "";
     if (!destId) return;
@@ -2769,6 +2799,7 @@ export default function ReservationDetailPage() {
   // ---------- ghi chu (mau BookingPopup) ----------
   // CASE9FIX-20261213: sua yeu cau dac biet ngay tren banner, dong bo moi noi doc note.
   async function saveSpecialRequest() {
+    if (denyPerm(canEditRes, "sửa đơn")) return; // AUDIT1256
     if (!detail) return;
     const value = specialRequestText(reqDraft);
     setReqSaving(true);
@@ -2783,6 +2814,9 @@ export default function ReservationDetailPage() {
   // CASE23FIX-20261213 — duyệt trả muộn: phí ghi dòng dịch vụ Folio (VAT10),
   // không đổi ngày đi/tồn; miễn phí/không duyệt thì huỷ dòng phí chưa xuất hoá đơn.
   async function saveLateCheckout(status: LateCheckoutStatus) {
+    // AUDIT1256: ghi nhan yeu cau = sua don; duyet/mien phi/khong duyet =
+    // quyet dinh phi (mien phi = bo phi) nen can folio.adjustment cap tren.
+    if (status === "requested" ? denyPerm(canEditRes, "sửa đơn") : denyPerm(perm.can("folio.adjustment"), "duyệt / miễn phí trả muộn")) return;
     if (!detail || lateBusy) return;
     if (lateMinus.minusAttempt || isNegativeMoneyText(lateFeeDraft)) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; } // NOMINUS2-20261217
     // CASE23FIX2-20261213 — tải chính sách mới nhất trước khi duyệt, tránh
@@ -2833,6 +2867,7 @@ export default function ReservationDetailPage() {
     } finally { setLateBusy(false); }
   }
   async function addNote() {
+    if (denyPerm(canEditRes, "sửa đơn / thêm ghi chú")) return; // AUDIT1256
     if (!detail || !noteBody.trim()) return;
     const { data: userData } = await supabase.auth.getUser();
     const author = userData.user?.email ?? "Lễ tân";
@@ -2870,6 +2905,7 @@ export default function ReservationDetailPage() {
     return ins.id;
   }
   async function sendGuestNote() {
+    if (denyPerm(perm.can("guests.edit"), "sửa thông tin khách")) return; // AUDIT1256
     const body = guestDraft.trim();
     if (!body || guestSending) return;
     setGuestSending(true);
@@ -2882,6 +2918,7 @@ export default function ReservationDetailPage() {
     setGuestDraft("");
   }
   async function archiveGuestNote(noteId: string, archived: boolean) {
+    if (denyPerm(perm.can("guests.edit"), "sửa thông tin khách")) return; // AUDIT1256
     const { error } = await supabase.from("guest_notes").update({ archived }).eq("id", noteId);
     if (error) { setAlertMsg("Không lưu được: " + error.message); return; }
     setGuestNotes((prev) => prev.map((n) => (n.id === noteId ? { ...n, archived } : n)));
@@ -2932,6 +2969,7 @@ export default function ReservationDetailPage() {
   // gia/tong tien (nen tong don, folio, so con no khong doi). Tra ve false
   // khi loi — ban nhap giu nguyen de le tan sua lai roi luu tiep.
   async function saveBookerGuest(f: GuestForm): Promise<boolean> {
+    if (!perm.can("guests.edit")) { showToast("Vai của bạn không có quyền sửa thông tin khách ở tòa này.", "error"); return false; } // AUDIT1256
     if (!detail) return false;
     const fullName = guestDisplayName(f.firstName.trim(), f.lastName.trim());
     const combinedAddress = [f.street.trim(), f.apt.trim(), f.state.trim(), f.city.trim()].filter(Boolean).join(", ");
@@ -2970,6 +3008,7 @@ export default function ReservationDetailPage() {
     return true;
   }
   async function saveGuestForm() {
+    if (denyPerm(perm.can("guests.edit"), "sửa thông tin khách")) return; // AUDIT1256
     if (!detail || guestSaving) return;
     const f = guestForm(guestSel);
     const isBooker = guestSel === "booker";
@@ -3030,6 +3069,7 @@ export default function ReservationDetailPage() {
     showToast("Đã lưu thông tin khách.", "success");
   }
   async function deleteAdditionalGuest(g: AdditionalGuest) {
+    if (denyPerm(perm.can("guests.edit"), "sửa thông tin khách")) return; // AUDIT1256
     if (!detail) return;
     if (!(await askConfirm(`Xoá khách đi cùng ${guestDisplayName(g.firstName, g.lastName)} khỏi đơn này? Ghi chú của khách này cũng mất theo.`, "Xoá khách đi cùng"))) return;
     const { error } = await supabase.from("reservation_guests").delete().eq("id", g.id).eq("reservation_id", detail.id);
@@ -3043,12 +3083,14 @@ export default function ReservationDetailPage() {
   // Ghi chu cua khach di cung: luu trong reservation_guests.notes (chi
   // archive/khoi phuc, khong xoa) — khong dung chung ho so khach cua nguoi dat.
   async function saveAdditionalGuestNotes(g: AdditionalGuest, notes: AdditionalGuest["notes"]) {
+    if (denyPerm(perm.can("guests.edit"), "sửa thông tin khách")) return; // AUDIT1256
     const { error } = await supabase.from("reservation_guests").update({ notes }).eq("id", g.id).eq("reservation_id", detail?.id ?? "");
     if (error) { showToast("Lưu ghi chú không thành công: " + error.message, "error"); return false; }
     setAdditionalGuests((prev) => prev.map((x) => (x.id === g.id ? { ...x, notes } : x)));
     return true;
   }
   async function addAdditionalGuestNote(g: AdditionalGuest) {
+    if (denyPerm(perm.can("guests.edit"), "sửa thông tin khách")) return; // AUDIT1256
     const body = (guestNoteDrafts[g.id] ?? "").trim();
     if (!body) return;
     const note = { id: `agn-${Date.now()}`, body, archived: false, createdAt: new Date().toISOString() };
@@ -3056,6 +3098,7 @@ export default function ReservationDetailPage() {
     setGuestNoteDrafts((prev) => ({ ...prev, [g.id]: "" }));
   }
   async function archiveAdditionalGuestNote(g: AdditionalGuest, noteId: string, archived: boolean) {
+    if (denyPerm(perm.can("guests.edit"), "sửa thông tin khách")) return; // AUDIT1256
     await saveAdditionalGuestNotes(g, g.notes.map((n) => (n.id === noteId ? { ...n, archived } : n)));
   }
   useEffect(() => {
@@ -3071,6 +3114,7 @@ export default function ReservationDetailPage() {
   // moi doi (tinh theo snapshot moi); dem da chot lay tax_amount da luu
   // nen giu nguyen. Ghi nhat ky de lan sau biet ai bam, luc nao.
   async function recalcTax() {
+    if (denyPerm(perm.can("folio.adjustment"), "tính lại thuế / điều chỉnh")) return; // AUDIT1256
     if (!detail || taxBusy) return;
     if (!(await askConfirm("Tính lại thuế cho đơn này theo bảng gán hiện tại? Chỉ VAT các đêm chưa chốt mới đổi — đêm đã chốt (Kiểm đêm đã ghi) giữ nguyên.", "Tính lại thuế"))) return;
     setTaxBusy(true);
@@ -3085,6 +3129,7 @@ export default function ReservationDetailPage() {
 
   // ---------- hoa don (INVOICE1) ----------
   function openInvoiceDrawer() {
+    if (denyPerm(perm.can("folio.invoice"), "tạo hoá đơn")) return; // AUDIT1256
     drawerMinus.reset(); // NOMINUS2-20261217: ngan hoa don khong co o tien, bo co cu
     // CASE36FIX-20261215: mac dinh folio dang mo, chon san moi dong cua folio do.
     const fid = folioList.some((f) => f.id === folioId) ? folioId : roomFolioId;
@@ -3097,6 +3142,7 @@ export default function ReservationDetailPage() {
     setInvSel(invoiceableAll.filter((r) => (r.folioId ?? roomFolioId) === fid && (allowPending || r.status === "posted")).map((r) => r.key));
   }
   async function submitInvoice() {
+    if (denyPerm(perm.can("folio.invoice"), "tạo hoá đơn")) return; // AUDIT1256
     if (!detail || busyRef.current) return;
     const selected = invSelectedRows.map((r) => r.kind === "room"
       ? { type: "room", serviceDate: r.serviceDate }
@@ -3127,7 +3173,7 @@ export default function ReservationDetailPage() {
   }
   async function voidInvoice(inv: Invoice) {
     if (!detail || inv.kind !== "invoice" || inv.status === "voided" || busyRef.current) return;
-    if (role !== "admin") { showToast("Chỉ admin mới huỷ được hoá đơn.", "error"); return; }
+    if (!perm.isAdmin) { showToast("Chỉ admin mới huỷ được hoá đơn.", "error"); return; } // AUDIT1256 admin-only
     if (!(await askConfirm(`Huỷ hoá đơn ${inv.number} (${fmtM(inv.totalAmount)})? Hệ thống sẽ tạo phiếu điều chỉnh với số tiếp theo, các dòng được mở khoá để xuất lại.`, "Huỷ hoá đơn"))) return;
     busyRef.current = true;
     try {
@@ -3146,7 +3192,7 @@ export default function ReservationDetailPage() {
   }
   async function toggleInvoicePaid(inv: Invoice) {
     if (!detail || inv.kind !== "invoice" || inv.status === "voided" || busyRef.current) return;
-    if (role !== "admin") { showToast("Chỉ admin mới được đổi trạng thái hoá đơn.", "error"); return; }
+    if (!perm.can("folio.invoice")) { showToast("Vai của bạn không có quyền tạo/cập nhật hoá đơn ở tòa này.", "error"); return; } // AUDIT1256
     if (invoicePaymentStates.get(inv.id)?.autoAllocated) { showToast("Hoá đơn này tự đồng bộ theo tiền thu của Folio — ghi thu/hoàn tiền ở Folio để đổi trạng thái.", "error"); return; }
     busyRef.current = true;
     try {
@@ -3164,12 +3210,14 @@ export default function ReservationDetailPage() {
     }
   }
   function printLatestInvoice() {
+    if (denyPerm(perm.can("folio.invoice"), "in hoá đơn")) return; // AUDIT1256
     if (!latestInvoice) { showToast("Chưa có hoá đơn nào — bấm Generate New Invoice trước đã.", "error"); return; }
     window.open(`/print/invoice/${latestInvoice.id}`, "_blank");
   }
 
   // EMAIL3-20261216 — Export/Print that trong ACTIONS, khong nut gia.
   function exportFolioXls() {
+    if (denyPerm(perm.can("reservations.export"), "xuất Folio")) return; // AUDIT1256
     if (!detail) return;
     const esc = (v: unknown) => String(v ?? "").split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;");
     const filterText = [
@@ -3194,6 +3242,7 @@ export default function ReservationDetailPage() {
     showToast(`Đã xuất ${folioName(folioId)} theo bộ lọc đang hiện.`, "success");
   }
   function printConfirmation() { // EMAIL5FIX-20261216
+    if (denyPerm(perm.can("reservations.view") && canGuests, "in xác nhận đặt phòng")) return; // AUDIT1256
     if (!detail) return;
     const w = window.open("", "_blank");
     if (!w) { showToast("Trình duyệt chặn cửa sổ in xác nhận đặt phòng.", "error"); return; }
@@ -3245,12 +3294,15 @@ export default function ReservationDetailPage() {
   }
 
   function openEdit() {
+    if (denyPerm(canEditRes, "sửa đơn")) return; // AUDIT1256
     if (!detail) return;
     setEditing(true);
     setTab("stay");
   }
 
   async function saveEdit(draft: EditReservationDraft): Promise<string | null> {
+    if (!canEditRes) return "Vai của bạn không có quyền sửa đơn ở tòa này."; // AUDIT1256
+    if (draft.priceMode === "override" && !perm.can("reservations.override_rate")) return "Override giữ nguyên tổng cần quyền của FO Supervisor/Quản lý/Admin."; // AUDIT1256
     if (!detail) return "Chưa tải được đơn.";
     const editable = canEdit(detail);
     if (!editable.ok) return editable.error ?? "Không sửa được đơn này.";
@@ -3278,11 +3330,11 @@ export default function ReservationDetailPage() {
       overrides: priceOverrides,
       nightlyRates: detail.nightlyRates ?? undefined,
       baseRatePeriods,
-      restrictions,
+      restrictions: effectiveRestrictions, // AUDIT1256
       channelCode: detail.channelCode,
       isLongStay: freshDetail.isLongStay,
       currency,
-      today: todayStr,
+      today: perm.can("reservations.past_dates") && draft.checkIn < todayStr ? draft.checkIn : todayStr, // AUDIT1256
       booking: freshDetail,
     });
     if (!check.ok) return check.error ?? "Không lưu được thay đổi.";
@@ -3338,6 +3390,7 @@ export default function ReservationDetailPage() {
   }
 
   function openExtend() {
+    if (denyPerm(canEditRes, "sửa / gia hạn đơn")) return; // AUDIT1256
     if (!detail) return;
     const segBlock = segExtendBlock(detail);
     if (segBlock) return showToast(segBlock, "error");
@@ -3362,6 +3415,9 @@ export default function ReservationDetailPage() {
   const extTotal = detail ? detail.totalAmount + extAdded : 0;
 
   async function saveExtend(targetRoomNumber?: string) { // CASE28FIX-20261214
+    if (denyPerm(canEditRes, "sửa / gia hạn đơn")) return; // AUDIT1256
+    if (extIsChannel && denyPerm(perm.can("reservations.create"), "tạo đơn trực tiếp cho đêm thêm")) return; // AUDIT1256
+    if (targetRoomNumber && denyPerm(perm.can("reservations.assign_room"), "gán / chuyển phòng")) return; // AUDIT1256
     if (!detail) return;
     if (!extCheckOut) return setExtError("Chưa chọn ngày đi mới.");
     if (!extPlan) return setExtError("Không tìm thấy gói giá của đơn này — không tính được tiền các đêm thêm.");
@@ -3376,7 +3432,7 @@ export default function ReservationDetailPage() {
     const useAltRoom = !!targetRoomNumber && !detail.roomNumbers.includes(targetRoomNumber);
     const savePlan = useAltRoom ? extAltPlan : extPlan;
     if (!savePlan) return setExtError("Chưa có gói giá Lễ tân cho loại phòng này — không tính được tiền đêm thêm khi chuyển phòng.");
-    const check = validateExtend(fresh.data, freshDetail, extCheckOut, savePlan, catalog.ratePlans, priceOverrides, detail.channelCode, baseRatePeriods, restrictions, { currency, ...(targetRoomNumber ? { targetRoomNumbers: [targetRoomNumber] } : {}) });
+    const check = validateExtend(fresh.data, freshDetail, extCheckOut, savePlan, catalog.ratePlans, priceOverrides, detail.channelCode, baseRatePeriods, effectiveRestrictions, { currency, ...(targetRoomNumber ? { targetRoomNumbers: [targetRoomNumber] } : {}) }); // AUDIT1256
     if (!check.ok) {
       setExtBlockers(check.blockers ?? []);
       setExtAltRooms((check.alternateRooms ?? []).map((r) => r.number)); // CASE28FIX-20261214
@@ -3462,6 +3518,7 @@ export default function ReservationDetailPage() {
   // khach khong tra them, khach san chiu chenh lech. Chi don 1 phong,
   // chua nhan phong (pending/confirmed).
   async function upgradeBlockingBooking(b: Reservation, newRoomNumber: string, diff: number) {
+    if (denyPerm(perm.can("reservations.move_room") && perm.can("reservations.override_rate"), "nâng hạng đơn khác giữ nguyên giá")) return; // AUDIT1256
     if (!detail) return;
     if (b.status === "in_house") return setExtError("Đơn đang ở không chuyển cả kỳ sang loại phòng khác được — mở đơn đó và bấm Quick Edit cho các đêm còn lại.");
     const room = availData.rooms.find((rm) => rm.number === newRoomNumber);
@@ -3507,7 +3564,7 @@ export default function ReservationDetailPage() {
       ...availData,
       reservations: availData.reservations.map((r) => (r.id === b.id ? moved : r)),
     };
-    const check = validateExtend(newAvail, detail, extCheckOut, extPlan, catalog.ratePlans, priceOverrides, detail.channelCode, baseRatePeriods, restrictions, { currency });
+    const check = validateExtend(newAvail, detail, extCheckOut, extPlan, catalog.ratePlans, priceOverrides, detail.channelCode, baseRatePeriods, effectiveRestrictions, { currency }); // AUDIT1256
     if (!check.ok) {
       setExtBlockers(check.blockers ?? []);
       setExtError(check.error ?? "Không gia hạn được.");
@@ -3525,13 +3582,16 @@ export default function ReservationDetailPage() {
   // FREEZE2-20261217: chi tiet mo cung Quick Edit nhu Lich phong
   // (Cloudbeds: Quick Edit o ca Reservation Details va Calendar).
   function openSplit(_prefill?: { splitDate?: string; splitTypeId?: string }) {
+    if (denyPerm(canEditRes, "sửa đơn / Quick Edit")) return; // AUDIT1256
     setQuickEditOpen(true);
   }
   async function combineWithNext() {
+    if (denyPerm(canEditRes, "sửa đơn / gộp đoạn")) return; // AUDIT1256
     setQuickEditOpen(true);
   }
 
   async function moveToNextSegment() {
+    if (denyPerm(perm.can("reservations.assign_room") && canEditRes, "chuyển phòng đoạn sau")) return; // AUDIT1256
     if (!detail || !nextSeg || splitBusy || busyRef.current) return;
     const current = detail;
     const next = nextSeg;
@@ -3638,6 +3698,14 @@ export default function ReservationDetailPage() {
   const gfCountryOpts = (v: string) => (v !== "" && !COUNTRIES.includes(v) ? [v, ...COUNTRIES] : COUNTRIES);
   const gfNotesCount = gfIsBooker ? guestNotes.filter((n) => !n.archived).length : selectedGuest ? selectedGuest.notes.filter((n) => !n.archived).length : 0;
 
+  // AUDIT1256-20261223: chi tiet don can reservations.view (Buong phong khong vao).
+  if (perm.loading) return <p className="mt-10 text-sm text-muted">Đang tải quyền của bạn ở tòa này...</p>;
+  if (!perm.can("reservations.view")) return (
+    <div className="cb-card mt-10 p-6 text-center">
+      <h1 className="text-xl font-bold text-ink">Vai của bạn không có quyền xem chi tiết đơn</h1>
+      <p className="mt-2 text-sm text-muted">Chi tiết đơn cần quyền “Xem đơn và Lịch phòng” ở tòa này. Buồng phòng làm việc ở trang Buồng phòng.</p>
+    </div>
+  );
   if (loading) {
     return (
       <div>
@@ -3669,10 +3737,10 @@ export default function ReservationDetailPage() {
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl font-extrabold tracking-tight text-ink">{detail.guestName}</h1>
               {earlyCheckoutLabel(detail) && <span className="rounded-full bg-warning-soft px-3 py-1 text-xs font-semibold text-warning">{earlyCheckoutLabel(detail)}</span>} {/* CASE29FIX-20261214 */}
-              {balance > 0 && (
+              {canMoney && balance > 0 && (
                 <span className="rounded-full bg-danger-soft px-3 py-1 text-xs font-semibold text-danger">{detail.status === "checked_out" && detail.paymentCollector === "channel_collect" && payBreakdown && payBreakdown.deskDue <= 0 && payBreakdown.channelRoomDue > 0 ? `Kênh còn phải trả ${fmtM(payBreakdown.channelRoomDue)}` : `Còn nợ ${fmtM(balance)}`}</span>
               )}
-              {balance < 0 && (
+              {canMoney && balance < 0 && (
                 <span className="rounded-full bg-warning-soft px-3 py-1 text-xs font-semibold text-warning">{payBreakdown && payBreakdown.channelExcess > 0 && payBreakdown.counterExcess <= 0 ? `Tiền kênh dư chờ xử lý ${fmtM(payBreakdown.channelExcess)} — không hoàn khách tại quầy` : payBreakdown && payBreakdown.channelExcess > 0 ? `Thừa tiền chờ xử lý ${fmtM(-balance)} (kênh ${fmtM(payBreakdown.channelExcess)} không hoàn tại quầy · quầy ${fmtM(payBreakdown.counterExcess)} cần hoàn khách)` : `Cần hoàn khách ${fmtM(-balance)}`}</span> // POSTFIX1-20261218: nhan theo nguon tien thua, tien kenh khong bao hoan khach
               )}
               {isGroup && (
@@ -3686,7 +3754,7 @@ export default function ReservationDetailPage() {
               {detail.isLongStay && (
                 <span className="rounded-full bg-warning-soft px-3 py-1 text-xs font-semibold text-warning">Dài hạn</span>
               )}
-              {balance === 0 && totalDue > 0 && (
+              {canMoney && balance === 0 && totalDue > 0 && (
                 <span className="rounded-full bg-success-soft px-3 py-1 text-xs font-semibold text-success">Đã thanh toán đủ</span>
               )}
             </div>
@@ -3709,7 +3777,7 @@ export default function ReservationDetailPage() {
                   {statusMenuOpen && (
                     <div className="absolute left-0 top-full z-40 mt-1 w-56 rounded-xl border border-line bg-surface py-1 shadow-lg">
                       {headerStatusOptions.map((s) => (
-                        <button key={s} onClick={() => { setStatusMenuOpen(false); changeStatus(detail.id, s); }} className="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-ink hover:bg-[var(--nui-bg)]">
+                        <button key={s} onClick={() => { setStatusMenuOpen(false); changeStatus(detail.id, s); }} disabled={!statusPermOk(s)} title={statusPermOk(s) ? undefined : "Vai của bạn không có quyền làm thao tác này ở tòa này"} className="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-ink hover:bg-[var(--nui-bg)] disabled:cursor-not-allowed disabled:opacity-50">
                           <span className={`inline-block h-2.5 w-2.5 rounded-full ${STATUS_STYLES[s].split(" ")[0]}`} />
                           {STATUS_EN[s]}
                         </button>
@@ -3730,27 +3798,27 @@ export default function ReservationDetailPage() {
                   <button className="fixed inset-0 z-10 cursor-default" onClick={() => setActionsOpen(false)} aria-label="Đóng menu" />
                   <div className="absolute right-0 top-11 z-20 max-h-[80vh] w-72 overflow-y-auto rounded-xl border border-line bg-surface py-1 shadow-lg">
                     <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">INVOICE</div>
-                    <button onClick={() => { setActionsOpen(false); openInvoiceDrawer(); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Generate New Invoice</button>
-                    <button onClick={() => { setActionsOpen(false); setEmailInvoice(null); setEmailCompose("invoice"); }} disabled={!latestInvoice} title={!latestInvoice ? "Tạo hoá đơn trước rồi mới gửi email" : undefined} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:opacity-50">Email Invoice{latestInvoice ? ` (${latestInvoice.number})` : ""}</button>
+                    <button onClick={() => { setActionsOpen(false); openInvoiceDrawer(); }} disabled={!perm.can("folio.invoice")} title={permTitle(perm.can("folio.invoice"), "tạo hoá đơn")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50">Generate New Invoice</button>
+                    <button onClick={() => { setActionsOpen(false); setEmailInvoice(null); setEmailCompose("invoice"); }} disabled={!latestInvoice || !perm.can("email.send")} title={!latestInvoice ? "Tạo hoá đơn trước rồi mới gửi email" : permTitle(perm.can("email.send"), "gửi email cho khách")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:opacity-50">Email Invoice{latestInvoice ? ` (${latestInvoice.number})` : ""}</button>
                     <div className="mx-4 my-1 border-t border-line" />
                     <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">EMAIL</div>
-                    <button onClick={() => { setActionsOpen(false); setEmailInvoice(null); setEmailCompose("folio"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Email Folio</button>
-                    <button onClick={() => { setActionsOpen(false); setEmailInvoice(null); setEmailCompose("custom"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Compose Message</button>
-                    <button onClick={() => { setActionsOpen(false); setEmailInvoice(null); setEmailCompose("confirmation"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Email Confirmation</button>
-                    <button onClick={() => { setActionsOpen(false); setTab("email"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Email Messages</button>
+                    <button onClick={() => { setActionsOpen(false); setEmailInvoice(null); setEmailCompose("folio"); }} disabled={!perm.can("email.send")} title={permTitle(perm.can("email.send"), "gửi email cho khách")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50">Email Folio</button>
+                    <button onClick={() => { setActionsOpen(false); setEmailInvoice(null); setEmailCompose("custom"); }} disabled={!perm.can("email.send")} title={permTitle(perm.can("email.send"), "gửi email cho khách")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50">Compose Message</button>
+                    <button onClick={() => { setActionsOpen(false); setEmailInvoice(null); setEmailCompose("confirmation"); }} disabled={!perm.can("email.send")} title={permTitle(perm.can("email.send"), "gửi email cho khách")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50">Email Confirmation</button>
+                    <button onClick={() => { setActionsOpen(false); setTab("email"); }} disabled={!canGuests} title={permTitle(canGuests, "xem thông tin khách / email")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50">Email Messages</button>
                     <div className="mx-4 my-1 border-t border-line" />
                     <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">PRINT</div>
-                    <button onClick={() => { setActionsOpen(false); window.open(printFolioUrl(), "_blank"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Print Folio</button>
-                    <button onClick={() => { setActionsOpen(false); printConfirmation(); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Print Confirmation</button>
-                    <button onClick={() => { setActionsOpen(false); printLatestInvoice(); }} disabled={!latestInvoice} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:opacity-50">Print Invoice{latestInvoice ? ` (${latestInvoice.number})` : ""}</button>
+                    <button onClick={() => { setActionsOpen(false); if (!denyPerm(perm.can("folio.invoice"), "in Folio")) window.open(printFolioUrl(), "_blank"); }} disabled={!perm.can("folio.invoice")} title={permTitle(perm.can("folio.invoice"), "in Folio")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50">Print Folio</button>
+                    <button onClick={() => { setActionsOpen(false); printConfirmation(); }} disabled={!canGuests} title={permTitle(canGuests, "in xác nhận đặt phòng")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50">Print Confirmation</button>
+                    <button onClick={() => { setActionsOpen(false); printLatestInvoice(); }} disabled={!latestInvoice || !perm.can("folio.invoice")} title={permTitle(perm.can("folio.invoice"), "in hoá đơn")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:opacity-50">Print Invoice{latestInvoice ? ` (${latestInvoice.number})` : ""}</button>
                     <div className="mx-4 my-1 border-t border-line" />
                     <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">EXPORT</div>
-                    <button onClick={() => { setActionsOpen(false); exportFolioXls(); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Export to XLS</button>
-                    <button onClick={() => { setActionsOpen(false); window.open(printFolioUrl(), "_blank"); }} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99]">Export to PDF</button>
+                    <button onClick={() => { setActionsOpen(false); exportFolioXls(); }} disabled={!perm.can("reservations.export")} title={permTitle(perm.can("reservations.export"), "xuất Folio")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50">Export to XLS</button>
+                    <button onClick={() => { setActionsOpen(false); if (!denyPerm(perm.can("reservations.export"), "xuất Folio")) window.open(printFolioUrl(), "_blank"); }} disabled={!perm.can("reservations.export")} title={permTitle(perm.can("reservations.export"), "xuất Folio")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50">Export to PDF</button>
                     {detail.status === "checked_out" && detail.paymentCollector === "channel_collect" && payBreakdown && payBreakdown.channelCollectible > 0 && (<>
                       <div className="mx-4 my-1 border-t border-line" />
                       <div className="px-4 pb-1 pt-2 text-xs font-bold tracking-wide text-muted">ACCOUNTS RECEIVABLE</div>
-                      <button onClick={() => { setActionsOpen(false); void transferChannelToAr(); }} disabled={arTransferBusy || role !== "admin"} title={role !== "admin" ? "Chỉ admin mới được chuyển nợ kênh sang phải thu" : undefined} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:opacity-50">{arTransferBusy ? "Đang chuyển..." : `Chuyển nợ kênh sang phải thu (${fmtM(payBreakdown.channelCollectible)})`}</button>
+                      <button onClick={() => { setActionsOpen(false); void transferChannelToAr(); }} disabled={arTransferBusy || !canAr} title={permTitle(canAr, "chuyển nợ kênh sang sổ phải thu")} className="block w-full px-4 py-2.5 text-left text-sm transition hover:bg-[var(--nui-bg)] active:scale-[0.99] disabled:opacity-50">{arTransferBusy ? "Đang chuyển..." : `Chuyển nợ kênh sang phải thu (${fmtM(payBreakdown.channelCollectible)})`}</button>
                     </>)}
                   </div>
                 </>
@@ -3759,34 +3827,34 @@ export default function ReservationDetailPage() {
             </div>
             <div className="flex flex-wrap justify-end gap-2">
             {detail.status === "pending" && (
-              <button onClick={() => changeStatus(detail.id, "confirmed")} className="cb-btn-primary px-4 py-2 text-sm">Duyệt đơn</button>
+              <button onClick={() => changeStatus(detail.id, "confirmed")} disabled={!canEditRes} title={permTitle(canEditRes, "sửa / duyệt đơn")} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">Duyệt đơn</button>
             )}
             {detail.status === "confirmed" && (
-              <button onClick={() => changeStatus(detail.id, "in_house")} className="cb-btn-primary px-4 py-2 text-sm">Nhận phòng</button>
+              <button onClick={() => changeStatus(detail.id, "in_house")} disabled={!perm.can("reservations.checkin")} title={permTitle(perm.can("reservations.checkin"), "nhận phòng")} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">Nhận phòng</button>
             )}
             {detail.status === "in_house" && nextSeg && (
-              <button onClick={moveToNextSegment} disabled={splitBusy} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">Chuyển phòng</button>
+              <button onClick={moveToNextSegment} disabled={splitBusy || !(perm.can("reservations.assign_room") && canEditRes)} title={permTitle(perm.can("reservations.assign_room") && canEditRes, "chuyển phòng đoạn sau")} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">Chuyển phòng</button>
             )}
             {detail.status === "in_house" && (
-              <button onClick={() => changeStatus(detail.id, "checked_out")} className={nextSeg ? "cb-btn-ghost px-4 py-2 text-sm" : "cb-btn-primary px-4 py-2 text-sm"}>{nextSeg ? "Trả phòng toàn kỳ" : "Trả phòng"}</button>
+              <button onClick={() => changeStatus(detail.id, "checked_out")} disabled={!perm.can("reservations.checkout")} title={permTitle(perm.can("reservations.checkout"), "trả phòng")} className={`${nextSeg ? "cb-btn-ghost" : "cb-btn-primary"} px-4 py-2 text-sm disabled:opacity-50`}>{nextSeg ? "Trả phòng toàn kỳ" : "Trả phòng"}</button>
             )}
             {detail.status === "in_house" && (
-              <button onClick={() => void openWalkOut()} disabled={role !== "admin"} title={role !== "admin" ? "Chỉ admin mới xác nhận khách bỏ đi còn nợ" : undefined} className="rounded-lg border border-danger px-4 py-2 text-sm font-semibold text-danger transition hover:bg-danger-soft active:scale-95 disabled:opacity-50">Khách bỏ đi còn nợ</button>
+              <button onClick={() => void openWalkOut()} disabled={!canAr} title={canAr ? undefined : "Khách bỏ đi còn nợ: chỉ FO Supervisor/Quản lý/Admin mới xác nhận được"} className="rounded-lg border border-danger px-4 py-2 text-sm font-semibold text-danger transition hover:bg-danger-soft active:scale-95 disabled:opacity-50">Khách bỏ đi còn nợ</button>
             )}
             {!["cancelled", "no_show", "checked_out"].includes(detail.status) && (
-              <button onClick={openEdit} className="cb-btn-ghost px-4 py-2 text-sm">Edit Reservation</button>
+              <button onClick={openEdit} disabled={!canEditRes} title={permTitle(canEditRes, "sửa đơn")} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Edit Reservation</button>
             )}
             {["pending", "confirmed", "in_house"].includes(detail.status) && (
-              <button onClick={() => openSplit()} className="cb-btn-ghost px-4 py-2 text-sm">Quick Edit</button>
+              <button onClick={() => openSplit()} disabled={!canEditRes} title={permTitle(canEditRes, "sửa đơn / Quick Edit")} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Quick Edit</button>
             )}
             {["pending", "confirmed", "in_house"].includes(detail.status) && (
-              <button onClick={openExtend} className="cb-btn-ghost px-4 py-2 text-sm">Gia hạn</button>
+              <button onClick={openExtend} disabled={!canEditRes} title={permTitle(canEditRes, "sửa / gia hạn đơn")} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Gia hạn</button>
             )}
             {detail.status === "confirmed" && (
-              <button onClick={() => changeStatus(detail.id, "no_show")} className="cb-btn-ghost px-4 py-2 text-sm">Khách không đến</button>
+              <button onClick={() => changeStatus(detail.id, "no_show")} disabled={!perm.can("reservations.cancel")} title={permTitle(perm.can("reservations.cancel"), "huỷ / không đến")} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Khách không đến</button>
             )}
             {["pending", "confirmed"].includes(detail.status) && (
-              <button onClick={() => changeStatus(detail.id, "cancelled")} className="rounded-lg border border-danger px-4 py-2 text-sm font-semibold text-danger hover:bg-danger-soft">Huỷ đơn</button>
+              <button onClick={() => changeStatus(detail.id, "cancelled")} disabled={!perm.can("reservations.cancel")} title={permTitle(perm.can("reservations.cancel"), "huỷ đơn")} className="rounded-lg border border-danger px-4 py-2 text-sm font-semibold text-danger hover:bg-danger-soft disabled:cursor-not-allowed disabled:opacity-50">Huỷ đơn</button>
             )}
             {/* Nut khoa phong (LOCK2b): nut gon, cung hang voi cac nut hanh dong. */}
             {/* Nut khoa chi co nghia khi don con hieu luc (khoa de tranh keo
@@ -3798,7 +3866,8 @@ export default function ReservationDetailPage() {
                 <button
                   key={n}
                   onClick={() => toggleLock(n)}
-                  title={locked ? "Bấm để mở khoá phòng" : "Bấm để khoá phòng, tránh kéo nhầm trên Lịch phòng"}
+                  disabled={!perm.can("reservations.assign_room")}
+                  title={!perm.can("reservations.assign_room") ? "Vai của bạn không có quyền gán / khoá phòng ở tòa này" : locked ? "Bấm để mở khoá phòng" : "Bấm để khoá phòng, tránh kéo nhầm trên Lịch phòng"}
                   className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-4 py-2 text-sm font-semibold ${locked ? "border-primary bg-primary-soft text-primary" : "border-line bg-surface text-ink hover:bg-surface-muted"}`}
                 >
                   {locked ? <IconLock className="h-4 w-4" /> : <IconLockOpen className="h-4 w-4" />}
@@ -3831,8 +3900,8 @@ export default function ReservationDetailPage() {
           <p className="font-bold">Kênh đã sửa đơn đang ở/đã trả — chưa áp dụng</p>
           <p className="mt-1">{String(pendingChannex.payload.summary ?? "Kiểm tra sửa đổi từ kênh trước khi áp dụng.")}</p>
           <div className="mt-3 flex flex-wrap gap-2">
-            <button disabled={channexReviewBusy} onClick={() => void reviewChannex(true)} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">Áp dụng sửa đổi</button>
-            <button disabled={channexReviewBusy} onClick={() => void reviewChannex(false)} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Giữ nguyên trong PMS</button>
+            <button disabled={channexReviewBusy || !canEditRes} title={permTitle(canEditRes, "sửa đơn / áp dụng thay đổi từ kênh")} onClick={() => void reviewChannex(true)} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">Áp dụng sửa đổi</button>
+            <button disabled={channexReviewBusy || !canEditRes} title={permTitle(canEditRes, "sửa đơn / áp dụng thay đổi từ kênh")} onClick={() => void reviewChannex(false)} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Giữ nguyên trong PMS</button>
           </div>
         </div>
       )}
@@ -3876,7 +3945,7 @@ export default function ReservationDetailPage() {
               {nextSeg.roomNumbers.length > 0 ? ` phòng ${nextSeg.roomNumbers.join(", ")}` : " (chưa gán phòng — gán trên Lịch phòng trước)"}
               {" "}({fmtDate(nextSeg.checkIn)} → {fmtDate(nextSeg.checkOut)}).
             </p>
-            <button onClick={moveToNextSegment} disabled={splitBusy} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">Chuyển phòng</button>
+            <button onClick={moveToNextSegment} disabled={splitBusy || !(perm.can("reservations.assign_room") && canEditRes)} title={permTitle(perm.can("reservations.assign_room") && canEditRes, "chuyển phòng đoạn sau")} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">Chuyển phòng</button>
           </div>
         </div>
       )}
@@ -3889,7 +3958,7 @@ export default function ReservationDetailPage() {
           plans={catalog.ratePlans} overrides={priceOverrides} basePeriods={baseRatePeriods}
           restrictions={restrictions} availData={availData} currency={currency}
           today={todayStr || localToday()}
-          canOverride={role === "admin" && !isTrueChannelBooking(detail)}
+          canOverride={!isTrueChannelBooking(detail)}
           readOnlyReason={isTrueChannelBooking(detail) ? "Đơn kênh không tách/gộp/đổi loại phòng/gia hạn/giảm đêm trong PMS — sửa trên kênh rồi kéo revision về; trong PMS chỉ gán phòng vật lý cùng loại." : undefined}
           onClose={() => setQuickEditOpen(false)}
           onQuickEditSaved={(segments, removedIds, quickFolio) => {
@@ -3923,7 +3992,7 @@ export default function ReservationDetailPage() {
               </p>
             </div>
             {nextSeg && (
-              <button onClick={combineWithNext} disabled={splitBusy} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Quick Edit (gộp/tách đoạn)</button>
+              <button onClick={combineWithNext} disabled={splitBusy || !canEditRes} title={permTitle(canEditRes, "sửa đơn / gộp đoạn")} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Quick Edit (gộp/tách đoạn)</button>
             )}
           </div>
           <table className="mt-3 w-full text-sm">
@@ -4001,7 +4070,7 @@ export default function ReservationDetailPage() {
         <div className="flex items-center justify-between gap-3">
           <h2 className="text-base font-bold text-ink">Yêu cầu đặc biệt</h2>
           {!reqEditing && (
-            <button onClick={() => { setReqDraft(specialRequestText(detail.note)); setReqEditing(true); }} className="cb-btn-ghost px-3 py-1 text-xs">Sửa</button>
+            <button onClick={() => { setReqDraft(specialRequestText(detail.note)); setReqEditing(true); }} disabled={!canEditRes} title={permTitle(canEditRes, "sửa đơn")} className="cb-btn-ghost px-3 py-1 text-xs disabled:opacity-50">Sửa</button>
           )}
         </div>
         {reqEditing ? (
@@ -4049,17 +4118,17 @@ export default function ReservationDetailPage() {
             <label className="text-sm text-ink">Phí ({currency})
               <input onKeyDown={lateMinus.keyDown} onPaste={lateMinus.paste} onBeforeInput={lateMinus.beforeInput} onDrop={lateMinus.drop} onInput={lateMinus.input} type="text" inputMode="numeric" value={lateFeeDraft} aria-invalid={lateMinus.minusAttempt || isNegativeMoneyText(lateFeeDraft)} onChange={(e) => setLateFeeDraft(moneyInputText(e.target.value, currency))} className={`mt-1 block w-40 rounded-lg border px-3 py-2 text-sm text-ink outline-none ${lateMinus.minusAttempt || isNegativeMoneyText(lateFeeDraft) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />{(lateMinus.minusAttempt || isNegativeMoneyText(lateFeeDraft)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
             </label>
-            <button disabled={lateBusy || lateMinus.minusAttempt} onClick={() => void saveLateCheckout("requested")} className="cb-btn-ghost px-3 py-2 text-xs disabled:opacity-50">Ghi yêu cầu</button>
-            <button disabled={lateBusy || lateMinus.minusAttempt} onClick={() => void saveLateCheckout("approved")} className="cb-btn-primary px-3 py-2 text-xs disabled:opacity-50">Duyệt có phí</button>
-            <button disabled={lateBusy || lateMinus.minusAttempt} onClick={() => void saveLateCheckout("free")} className="cb-btn-ghost px-3 py-2 text-xs disabled:opacity-50">Duyệt miễn phí</button>
-            <button disabled={lateBusy || lateMinus.minusAttempt} onClick={() => void saveLateCheckout("declined")} className="cb-btn-ghost px-3 py-2 text-xs disabled:opacity-50">Không duyệt</button>
+            <button disabled={lateBusy || lateMinus.minusAttempt || !canEditRes} title={permTitle(canEditRes, "sửa đơn")} onClick={() => void saveLateCheckout("requested")} className="cb-btn-ghost px-3 py-2 text-xs disabled:opacity-50">Ghi yêu cầu</button>
+            <button disabled={lateBusy || lateMinus.minusAttempt || !perm.can("folio.adjustment")} title={permTitle(perm.can("folio.adjustment"), "duyệt / miễn phí trả muộn")} onClick={() => void saveLateCheckout("approved")} className="cb-btn-primary px-3 py-2 text-xs disabled:opacity-50">Duyệt có phí</button>
+            <button disabled={lateBusy || lateMinus.minusAttempt || !perm.can("folio.adjustment")} title={permTitle(perm.can("folio.adjustment"), "duyệt / miễn phí trả muộn")} onClick={() => void saveLateCheckout("free")} className="cb-btn-ghost px-3 py-2 text-xs disabled:opacity-50">Duyệt miễn phí</button>
+            <button disabled={lateBusy || lateMinus.minusAttempt || !perm.can("folio.adjustment")} title={permTitle(perm.can("folio.adjustment"), "duyệt / miễn phí trả muộn")} onClick={() => void saveLateCheckout("declined")} className="cb-btn-ghost px-3 py-2 text-xs disabled:opacity-50">Không duyệt</button>
           </div>
         </div>
       )}
 
       {/* tab bar — 8 tab nhu Cloudbeds */}
       <div className="mt-4 flex flex-wrap gap-1 border-b border-line">
-        {TABS.map((t) => (
+        {TABS.filter((t) => (t.key !== "folio" || canMoney) && (t.key !== "guest" || canGuests) && (t.key !== "activity" || perm.can("audit.view")) && (t.key !== "email" || canGuests)).map((t) => (
           <button
             key={t.key}
             onClick={() => setTab(t.key)}
@@ -4132,7 +4201,7 @@ export default function ReservationDetailPage() {
                 </table>
               </div>
               <div className="mt-4 space-y-2">
-                <DetailRow label="Số điện thoại" value={detail.guestPhone || "—"} />
+                {canGuests && <DetailRow label="Số điện thoại" value={detail.guestPhone || "—"} />}
                 <DetailRow label="Thu tiền bởi" value={detail.paymentCollector === "channel_collect" ? "Kênh thu hộ" : "Khách sạn tự thu"} />
                 <DetailRow label="Nguồn đặt phòng" value={bookingSourceLabel(detail.channelCode, detail.sourceId ? sourceNames.get(detail.sourceId) : null, detail.channexBookingId)} /> {/* CASE38FIX-20261215 */}
                 <DetailRow label="Ngày đặt" value={fmtDate(detail.createdAt)} />
@@ -4158,7 +4227,7 @@ export default function ReservationDetailPage() {
                     <p className="mt-2 text-xs text-muted">Đơn chưa gán phòng — trước khi lưu sẽ kiểm tra còn phòng trống loại {roomTypeName(detail.roomTypeId)} các đêm thêm.</p>
                   )}
                   {extError && <p className="mt-2 text-sm text-danger">{extError}</p>}
-                  {extAltRooms.length > 0 && (<div className="mt-3 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning"><div className="font-semibold">Phòng hiện tại đã có khách đêm thêm — khách có thể chuyển sang phòng trống cùng loại:</div>{extAltRooms.map((rn) => (<button key={rn} onClick={() => saveExtend(rn)} className="mt-2 block w-full rounded-lg border border-line bg-surface px-2 py-1.5 text-left text-ink">Gia hạn chuyển sang phòng {rn} · thêm {fmtM(extAltAdded)} · khách chuyển phòng ngày {fmtDate(detail.checkOut)}</button>))}</div>)}
+                  {extAltRooms.length > 0 && (<div className="mt-3 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning"><div className="font-semibold">Phòng hiện tại đã có khách đêm thêm — khách có thể chuyển sang phòng trống cùng loại:</div>{extAltRooms.map((rn) => (<button key={rn} onClick={() => saveExtend(rn)} disabled={!perm.can("reservations.assign_room")} title={permTitle(perm.can("reservations.assign_room"), "gán / chuyển phòng")} className="mt-2 block w-full rounded-lg border border-line bg-surface px-2 py-1.5 text-left text-ink disabled:cursor-not-allowed disabled:opacity-50">Gia hạn chuyển sang phòng {rn} · thêm {fmtM(extAltAdded)} · khách chuyển phòng ngày {fmtDate(detail.checkOut)}</button>))}</div>)}
                   {extBlockers.length > 0 && (
                     <div className="mt-3 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">
                       <div className="font-semibold">Phòng đang bị đơn khác giữ — có thể nâng hạng đơn đó sang phòng trống để giải phóng phòng:</div>
@@ -4174,7 +4243,7 @@ export default function ReservationDetailPage() {
                                 <div className="mt-2 space-y-1">
                                   {cands.length === 0 && <div>Không có phòng trống phù hợp để nâng hạng (chỉ hiện phòng đã dọn xong, giá bằng hoặc cao hơn).</div>}
                                   {cands.map(({ room, diff }) => (
-                                    <button key={room.number} onClick={() => upgradeBlockingBooking(b, room.number, diff)} className="block w-full rounded-lg border border-line bg-surface px-2 py-1.5 text-left text-ink">
+                                    <button key={room.number} onClick={() => upgradeBlockingBooking(b, room.number, diff)} disabled={!(perm.can("reservations.move_room") && perm.can("reservations.override_rate"))} title={permTitle(perm.can("reservations.move_room") && perm.can("reservations.override_rate"), "nâng hạng đơn khác giữ nguyên giá")} className="block w-full rounded-lg border border-line bg-surface px-2 py-1.5 text-left text-ink disabled:cursor-not-allowed disabled:opacity-50">
                                       Phòng {room.number} · {roomTypeName(room.roomTypeId)}{diff > 0 ? ` — khách vẫn trả ${fmtM(b.totalAmount)}, khách sạn chịu thêm ${fmtM(diff)}` : " — cùng giá, không phát sinh thêm"}
                                     </button>
                                   ))}
@@ -4192,7 +4261,7 @@ export default function ReservationDetailPage() {
                     </div>
                   )}
                   <div className="mt-3 flex gap-2">
-                    <button onClick={() => saveExtend()} className="cb-btn-primary px-3 py-2 text-sm">{extIsChannel ? "Tạo đơn trực tiếp cho đêm thêm" : "Xác nhận gia hạn"}</button>
+                    <button onClick={() => saveExtend()} disabled={!canEditRes} title={permTitle(canEditRes, "sửa / gia hạn đơn")} className="cb-btn-primary px-3 py-2 text-sm disabled:opacity-50">{extIsChannel ? "Tạo đơn trực tiếp cho đêm thêm" : "Xác nhận gia hạn"}</button>
                     <button onClick={() => setExtending(false)} className="cb-btn-ghost px-3 py-2 text-sm">Huỷ</button>
                   </div>
                 </div>
@@ -4203,7 +4272,7 @@ export default function ReservationDetailPage() {
       )}
 
       {/* ---------- tab Folio (kieu Cloudbeds, FOLIO1) ---------- */}
-      {tab === "folio" && (
+      {tab === "folio" && canMoney && (
         <div className="mt-4 flex gap-4">
           {/* Sidebar: danh sach folio */}
           <div className="w-52 shrink-0">
@@ -4220,8 +4289,8 @@ export default function ReservationDetailPage() {
                     </button>
                     {folios.length > 0 && fo.id !== "default" && (
                       <>
-                        <button onClick={() => { setRenameId(fo.id); setRenameName(fo.name); }} disabled={role !== "admin"} className="text-muted hover:text-ink disabled:opacity-40" title={role !== "admin" ? "Chỉ admin mới được đổi tên folio" : "Đổi tên folio"}>✎</button>
-                        <button onClick={() => deleteFolio(fo.id)} disabled={role !== "admin"} className="text-danger disabled:opacity-40" title={role !== "admin" ? "Chỉ admin mới được xoá folio" : "Xoá folio"}>✕</button>
+                        <button onClick={() => { setRenameId(fo.id); setRenameName(fo.name); }} disabled={!perm.can("folio.create")} className="text-muted hover:text-ink disabled:opacity-40" title={perm.can("folio.create") ? "Đổi tên folio" : "Vai của bạn không có quyền tạo/đổi tên Folio ở tòa này"}>✎</button>
+                        <button onClick={() => deleteFolio(fo.id)} disabled={!perm.isAdmin} className="text-danger disabled:opacity-40" title={perm.isAdmin ? "Xoá folio" : "Chỉ admin mới được xoá folio"}>✕</button>
                       </>
                     )}
                   </div>
@@ -4230,13 +4299,13 @@ export default function ReservationDetailPage() {
               {renameId && (
                 <div className="mt-2 flex gap-1">
                   <input value={renameName} onChange={(e) => setRenameName(e.target.value)} className="min-w-0 flex-1 rounded-lg border border-line px-2 py-1 text-sm outline-none focus:border-primary" />
-                  <button onClick={saveRenameFolio} className="cb-btn-primary px-2 py-1 text-xs">Lưu</button>
+                  <button onClick={saveRenameFolio} disabled={!perm.can("folio.create")} title={permTitle(perm.can("folio.create"), "tạo/đổi tên Folio")} className="cb-btn-primary px-2 py-1 text-xs disabled:opacity-50">Lưu</button>
                   <button onClick={() => setRenameId("")} className="cb-btn-ghost px-2 py-1 text-xs">Huỷ</button>
                 </div>
               )}
               <div className="mt-3 flex gap-1">
-                <input value={newFolioName} onChange={(e) => setNewFolioName(e.target.value)} disabled={role !== "admin"} title={role !== "admin" ? "Chỉ admin mới được thêm folio" : undefined} placeholder="Tên folio mới" className="min-w-0 flex-1 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary disabled:opacity-50" />
-                <button onClick={addFolio} disabled={role !== "admin"} title={role !== "admin" ? "Chỉ admin mới được thêm folio" : undefined} className="cb-btn-ghost px-2 py-2 text-xs font-semibold disabled:opacity-50">+ ADD FOLIO</button>
+                <input value={newFolioName} onChange={(e) => setNewFolioName(e.target.value)} disabled={!perm.can("folio.create")} title={permTitle(perm.can("folio.create"), "tạo Folio")} placeholder="Tên folio mới" className="min-w-0 flex-1 rounded-lg border border-line px-2 py-2 text-sm outline-none focus:border-primary disabled:opacity-50" />
+                <button onClick={addFolio} disabled={!perm.can("folio.create")} title={permTitle(perm.can("folio.create"), "tạo Folio")} className="cb-btn-ghost px-2 py-2 text-xs font-semibold disabled:opacity-50">+ ADD FOLIO</button>
               </div>
               <p className="mt-2 text-xs text-muted">Folio 1 giữ tiền phòng. Tạo thêm folio khi có bên khác trả (công ty, đại lý): chuyển dòng sang folio đó. Hoá đơn xuất theo từng folio — mở ngăn hoá đơn sẽ mặc định folio đang xem.</p>
             </div>
@@ -4251,8 +4320,8 @@ export default function ReservationDetailPage() {
                   <>
                     <button className="fixed inset-0 z-10 cursor-default" onClick={() => setMenuOpen("")} aria-label="Đóng menu" />
                     <div className="absolute left-0 top-11 z-20 w-56 overflow-hidden rounded-xl border border-line bg-surface shadow-lg">
-                      <button onClick={() => openFolioDrawer("pay")} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)]">Add Payment</button>
-                      <button onClick={() => openFolioDrawer("refund")} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)]">Refund Payment</button>
+                      <button onClick={() => openFolioDrawer("pay")} disabled={!perm.can("folio.payment")} title={permTitle(perm.can("folio.payment"), "thu tiền")} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)] disabled:cursor-not-allowed disabled:opacity-50">Add Payment</button>
+                      <button onClick={() => openFolioDrawer("refund")} disabled={!perm.can("folio.refund")} title={permTitle(perm.can("folio.refund"), "hoàn tiền")} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)] disabled:cursor-not-allowed disabled:opacity-50">Refund Payment</button>
                     </div>
                   </>
                 )}
@@ -4263,14 +4332,14 @@ export default function ReservationDetailPage() {
                   <>
                     <button className="fixed inset-0 z-10 cursor-default" onClick={() => setMenuOpen("")} aria-label="Đóng menu" />
                     <div className="absolute left-0 top-11 z-20 w-56 overflow-hidden rounded-xl border border-line bg-surface shadow-lg">
-                      <button onClick={() => openFolioDrawer("adjust")} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)]">Adjust Charge</button>
-                      <button onClick={() => openFolioDrawer("revenue")} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)]">Add Room Revenue</button>
-                      <button onClick={() => openFolioDrawer("service")} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)]">Thêm sản phẩm/dịch vụ</button>
+                      <button onClick={() => openFolioDrawer("adjust")} disabled={!perm.can("folio.adjustment")} title={permTitle(perm.can("folio.adjustment"), "điều chỉnh giảm")} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)] disabled:cursor-not-allowed disabled:opacity-50">Adjust Charge</button>
+                      <button onClick={() => openFolioDrawer("revenue")} disabled={!perm.can("folio.charge")} title={permTitle(perm.can("folio.charge"), "thêm dịch vụ / phí")} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)] disabled:cursor-not-allowed disabled:opacity-50">Add Room Revenue</button>
+                      <button onClick={() => openFolioDrawer("service")} disabled={!perm.can("folio.charge") || (detail.status === "checked_out" && !canSupervisor)} title={detail.status === "checked_out" && !canSupervisor ? "Phát sinh sau trả phòng: chỉ FO Supervisor/Quản lý/Admin ghi được" : permTitle(perm.can("folio.charge"), "thêm dịch vụ / phí")} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)] disabled:cursor-not-allowed disabled:opacity-50">Thêm sản phẩm/dịch vụ</button>
                     </div>
                   </>
                 )}
               </div>
-              <button onClick={openInvoiceDrawer} className="rounded-full border border-line bg-surface px-4 py-2 text-sm font-semibold text-ink">Tạo hoá đơn</button>
+              <button onClick={openInvoiceDrawer} disabled={!perm.can("folio.invoice")} title={permTitle(perm.can("folio.invoice"), "tạo hoá đơn")} className="rounded-full border border-line bg-surface px-4 py-2 text-sm font-semibold text-ink disabled:cursor-not-allowed disabled:opacity-50">Tạo hoá đơn</button>
             </div>
             {moveSel.length > 0 && (
               <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-line bg-[var(--nui-bg)] px-3 py-2 text-sm">
@@ -4279,7 +4348,7 @@ export default function ReservationDetailPage() {
                   <option value="">Chọn folio đích…</option>
                   {folioList.filter((f) => f.id !== folioId).map((f) => (<option key={f.id} value={f.id}>{f.name}</option>))}
                 </select>
-                <button onClick={moveSelectedFolios} className="cb-btn-primary px-3 py-1.5 text-xs">Chuyển</button>
+                <button onClick={moveSelectedFolios} disabled={!perm.can("folio.move")} title={permTitle(perm.can("folio.move"), "chuyển giao dịch giữa các Folio")} className="cb-btn-primary px-3 py-1.5 text-xs disabled:opacity-50">Chuyển</button>
                 <button onClick={() => { setMoveSel([]); setMoveTo(""); }} className="cb-btn-ghost px-3 py-1.5 text-xs">Bỏ chọn</button>
               </div>
             )}
@@ -4349,7 +4418,7 @@ export default function ReservationDetailPage() {
                     {g.label && (<tr className="bg-[var(--nui-bg)]"><td colSpan={11} className="px-2 py-1.5 text-xs font-bold text-ink">{g.label}</td></tr>)}
                     {g.rows.map((r) => (
                       <tr key={r.key} className={`border-b border-line ${r.voided ? "bg-pink-100" : r.kind === "transfer" ? "bg-yellow-100" : r.status === "pending" ? "opacity-70" : ""}`}>
-                        <td className="py-2 pr-2">{r.itemId ? (<input type="checkbox" disabled={!!r.invoiceId || (r.status === "pending" && (r.pendingMoves ?? 0) >= 1)} title={r.invoiceId ? "Dòng đã xuất hoá đơn — huỷ hoá đơn trước đã" : r.status === "pending" && (r.pendingMoves ?? 0) >= 1 ? "Dòng chờ ghi chỉ chuyển được 1 lần — dòng này đã chuyển 1 lần rồi" : undefined} checked={moveSel.includes(r.itemId)} onChange={(e) => setMoveSel((prev) => (e.target.checked ? [...prev, r.itemId!] : prev.filter((x) => x !== r.itemId)))} aria-label={`Chọn dòng ${r.name}`} />) : null}</td>
+                        <td className="py-2 pr-2">{r.itemId ? (<input type="checkbox" disabled={!perm.can("folio.move") || !!r.invoiceId || (r.status === "pending" && (r.pendingMoves ?? 0) >= 1)} title={r.invoiceId ? "Dòng đã xuất hoá đơn — huỷ hoá đơn trước đã" : r.status === "pending" && (r.pendingMoves ?? 0) >= 1 ? "Dòng chờ ghi chỉ chuyển được 1 lần — dòng này đã chuyển 1 lần rồi" : undefined} checked={moveSel.includes(r.itemId)} onChange={(e) => setMoveSel((prev) => (e.target.checked ? [...prev, r.itemId!] : prev.filter((x) => x !== r.itemId)))} aria-label={`Chọn dòng ${r.name}`} />) : null}</td>
                         <td className="py-2 pr-2 whitespace-nowrap">{fmtDate(r.serviceDate)}</td>
                         <td className="py-2 pr-2 whitespace-nowrap text-muted">{r.createdAt ? fmtDateTime(r.createdAt) : "—"}</td>
                         <td className="py-2 pr-2">{r.name}{r.voided ? (<span className="text-danger"> · Đã huỷ</span>) : null}{r.status === "pending" ? (<span className="text-muted"> · Chờ ghi</span>) : null}</td>
@@ -4408,35 +4477,35 @@ export default function ReservationDetailPage() {
                 {detail.totalAmount === 0 && detailNights > 0 && !["cancelled", "no_show"].includes(detail.status) && (<p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">⚠ Tổng đơn đang là {formatMoneyExact(0, currency)} — có thể do chưa nhập giá cho các đêm này ở Lịch giá. Kiểm tra giá theo kênh rồi sửa đơn.</p>)}
                 {["pending", "confirmed", "in_house"].includes(detail.status) && (
                   <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
-                    <button onClick={() => void recalcTax()} disabled={taxBusy} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">{taxBusy ? "Đang tính lại..." : "Tính lại thuế"}</button>
+                    <button onClick={() => void recalcTax()} disabled={taxBusy || !perm.can("folio.adjustment")} title={permTitle(perm.can("folio.adjustment"), "tính lại thuế / điều chỉnh")} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">{taxBusy ? "Đang tính lại..." : "Tính lại thuế"}</button>
                     <span className="text-xs text-muted">Chụp lại thuế theo bảng gán hiện tại — chỉ đổi VAT các đêm chưa chốt, đêm đã chốt giữ nguyên.</span>
                   </div>
                 )}
               </div>
               {detail.status === "checked_out" && detail.paymentCollector === "channel_collect" && payBreakdown && payBreakdown.channelCollectible > 0 && (
                 <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
-                  <button onClick={() => void transferChannelToAr()} disabled={arTransferBusy || role !== "admin"} title={role !== "admin" ? "Chỉ admin mới được chuyển nợ kênh sang phải thu" : undefined} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">{arTransferBusy ? "Đang chuyển..." : `Chuyển nợ kênh sang phải thu (${fmtM(payBreakdown.channelCollectible)})`}</button>
-                  <span className="text-xs text-muted">Khách đã trả phòng; khoản này là tiền kênh còn phải trả, không thu lại tại quầy. Chỉ admin chuyển sang Sổ phải thu theo từng Folio.</span>
+                  <button onClick={() => void transferChannelToAr()} disabled={arTransferBusy || !canAr} title={permTitle(canAr, "chuyển nợ kênh sang sổ phải thu")} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">{arTransferBusy ? "Đang chuyển..." : `Chuyển nợ kênh sang phải thu (${fmtM(payBreakdown.channelCollectible)})`}</button>
+                  <span className="text-xs text-muted">Khách đã trả phòng; khoản này là tiền kênh còn phải trả, không thu lại tại quầy. FO Supervisor/Quản lý/Admin chuyển sang Sổ phải thu theo từng Folio.</span>
                 </div>
               )}
               {payBreakdown && payBreakdown.excess > 0 && (
                 <div className="mt-3 rounded-lg bg-warning-soft px-3 py-2 text-sm text-warning">
                   <div className="font-semibold">Tiền thừa chờ xử lý: {fmtM(payBreakdown.excess)}{payBreakdown.channelExcess > 0 ? ` · tiền kênh ${fmtM(payBreakdown.channelExcess)}` : ""}{payBreakdown.counterExcess > 0 ? ` · tiền khách trả tại quầy ${fmtM(payBreakdown.counterExcess)}` : ""}</div>
-                  <p className="mt-1 text-xs">Tiền kênh thừa (điều chỉnh giảm chỉ ghi PMS, kênh vẫn trả đủ) không hoàn cho khách tại quầy — chuyển sang đơn gia hạn/đoạn còn nợ, hoặc admin ghi trả lại cho kênh khi kênh trừ lại. Tiền quầy thừa thì hoàn khách ở ADD/REFUND PAYMENT → Refund Payment.</p>
+                  <p className="mt-1 text-xs">Tiền kênh thừa (điều chỉnh giảm chỉ ghi PMS, kênh vẫn trả đủ) không hoàn cho khách tại quầy — chuyển sang đơn gia hạn/đoạn còn nợ, hoặc FO Supervisor/Quản lý/Admin ghi trả lại cho kênh khi kênh trừ lại. Tiền quầy thừa thì hoàn khách ở ADD/REFUND PAYMENT → Refund Payment.</p>
                   <div className="mt-2 flex flex-wrap gap-2">
                     {excessTargets.map(({ r, bal }) => (
-                      <button key={r.id} onClick={() => void transferExcessTo(r, bal)} disabled={creditBusy} className="cb-btn-primary px-3 py-1.5 text-xs disabled:opacity-50">{creditBusy ? "Đang chuyển..." : `Chuyển ${fmtM(Math.min(payBreakdown.excess, bal))} sang đơn ${r.id} (còn nợ ${fmtM(bal)})`}</button>
+                      <button key={r.id} onClick={() => void transferExcessTo(r, bal)} disabled={creditBusy || !perm.can("folio.move")} title={permTitle(perm.can("folio.move"), "chuyển tiền giữa các Folio/đơn")} className="cb-btn-primary px-3 py-1.5 text-xs disabled:opacity-50">{creditBusy ? "Đang chuyển..." : `Chuyển ${fmtM(Math.min(payBreakdown.excess, bal))} sang đơn ${r.id} (còn nợ ${fmtM(bal)})`}</button>
                     ))}
                     {payBreakdown.channelExcess > 0 && (
-                      <button onClick={() => void returnChannelExcess()} disabled={creditBusy || role !== "admin"} title={role !== "admin" ? "Chỉ admin mới ghi trả lại tiền thừa cho kênh" : undefined} className="cb-btn-ghost px-3 py-1.5 text-xs disabled:opacity-50">Admin ghi trả lại {fmtM(payBreakdown.channelExcess)} cho kênh</button>
+                      <button onClick={() => void returnChannelExcess()} disabled={creditBusy || !canAr} title={permTitle(canAr, "ghi trả lại tiền thừa cho kênh")} className="cb-btn-ghost px-3 py-1.5 text-xs disabled:opacity-50">Ghi trả lại {fmtM(payBreakdown.channelExcess)} cho kênh</button>
                     )}
                   </div>
                 </div>
               )}
               {detail.status === "checked_out" && payBreakdown && payBreakdown.deskCollectible > 0 && (
                 <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
-                  <button onClick={() => void transferGuestDebtToAr()} disabled={arTransferBusy || role !== "admin"} title={role !== "admin" ? "Chỉ admin mới được chuyển nợ khách sang phải thu" : undefined} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">{arTransferBusy ? "Đang chuyển..." : `Chuyển nợ khách sang phải thu (${fmtM(payBreakdown.deskCollectible)})`}</button>
-                  <span className="text-xs text-muted">Phát sinh sau trả phòng khách chưa trả — thu thêm tại quầy nếu khách trả ngay, hoặc admin chuyển sang Sổ phải thu để theo dõi đòi sau.</span>
+                  <button onClick={() => void transferGuestDebtToAr()} disabled={arTransferBusy || !canAr} title={permTitle(canAr, "chuyển nợ khách sang sổ phải thu")} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">{arTransferBusy ? "Đang chuyển..." : `Chuyển nợ khách sang phải thu (${fmtM(payBreakdown.deskCollectible)})`}</button>
+                  <span className="text-xs text-muted">Phát sinh sau trả phòng khách chưa trả — thu thêm tại quầy nếu khách trả ngay, hoặc FO Supervisor/Quản lý/Admin chuyển sang Sổ phải thu để theo dõi đòi sau.</span>
                 </div>
               )}
               {detail.paymentCollector === "channel_collect" && (<p className="mt-2 text-xs text-muted">Đơn này do kênh thu hộ tiền phòng — không thu lại tiền phòng tại quầy; quầy chỉ thu dịch vụ/phát sinh khách dùng thêm. Kênh trả bằng thẻ ảo (khách sạn tự trừ trên extranet của kênh) hoặc chuyển khoản; khi tiền đã về thì ghi nhận ở nút ADD/REFUND PAYMENT.</p>)}
@@ -4457,12 +4526,12 @@ export default function ReservationDetailPage() {
                       <span className={`rounded-full bg-[var(--nui-bg)] px-2 py-0.5 text-xs font-semibold ${inv.status === "paid" ? "text-success" : inv.status === "voided" ? "text-danger" : "text-warning"}`}>{invoicePaymentLabel(inv)}</span>
                       {inv.kind === "invoice" && inv.status !== "voided" && <span className="text-xs text-muted">Đã thu {fmtM(inv.paidAmount)} · còn {fmtM(Math.max(0, inv.totalAmount - inv.paidAmount))}</span>}
                       <span className="ml-auto font-semibold text-ink">{fmtM(inv.totalAmount)}</span>
-                      <button onClick={() => window.open(`/print/invoice/${inv.id}`, "_blank")} className="text-sm text-muted underline hover:text-ink">Xem/In</button>
+                      <button onClick={() => { if (!denyPerm(perm.can("folio.invoice"), "in hoá đơn")) window.open(`/print/invoice/${inv.id}`, "_blank"); }} disabled={!perm.can("folio.invoice")} title={permTitle(perm.can("folio.invoice"), "in hoá đơn")} className="text-sm text-muted underline hover:text-ink disabled:cursor-not-allowed disabled:opacity-50">Xem/In</button>
                       {inv.kind === "invoice" && inv.status !== "voided" && (
-                        <button onClick={() => void toggleInvoicePaid(inv)} disabled={role !== "admin" || !!invoicePaymentStates.get(inv.id)?.autoAllocated} title={invoicePaymentStates.get(inv.id)?.autoAllocated ? "Tự đồng bộ theo tiền thu của Folio" : role !== "admin" ? "Chỉ admin mới được đổi trạng thái hoá đơn" : undefined} className="text-sm text-muted underline hover:text-ink disabled:opacity-50">{inv.status === "paid" ? "Đánh dấu chưa thanh toán" : "Đánh dấu đã thanh toán"}</button>
+                        <button onClick={() => void toggleInvoicePaid(inv)} disabled={!perm.can("folio.invoice") || !!invoicePaymentStates.get(inv.id)?.autoAllocated} title={invoicePaymentStates.get(inv.id)?.autoAllocated ? "Tự đồng bộ theo tiền thu của Folio" : permTitle(perm.can("folio.invoice"), "cập nhật hoá đơn")} className="text-sm text-muted underline hover:text-ink disabled:opacity-50">{inv.status === "paid" ? "Đánh dấu chưa thanh toán" : "Đánh dấu đã thanh toán"}</button>
                       )}
                       {inv.kind === "invoice" && inv.status !== "voided" && (
-                        <button onClick={() => void voidInvoice(inv)} disabled={role !== "admin"} title={role !== "admin" ? "Chỉ admin mới huỷ được hoá đơn" : undefined} className="text-sm text-danger underline hover:text-danger disabled:opacity-50">Huỷ</button>
+                        <button onClick={() => void voidInvoice(inv)} disabled={!perm.isAdmin} title={perm.isAdmin ? undefined : "Chỉ admin mới huỷ được hoá đơn"} className="text-sm text-danger underline hover:text-danger disabled:opacity-50">Huỷ</button>
                       )}
                     </div>
                   ))}
@@ -4476,7 +4545,7 @@ export default function ReservationDetailPage() {
 
       {/* AUDIT1254: Add Payment offline dung chung */}
       {drawer === "pay" && detail && (
-        <AddPaymentDrawer
+        <AddPaymentDrawer canRecord={perm.can("folio.payment")}
           guestName={detail.guestName} reservationId={detail.id}
           rooms={detail.roomNumbers.length > 0 ? detail.roomNumbers.map((n) => ({ value: n, label: `${detail.guestName} - ${detail.id} · Phòng ${n}` })) : [{ value: "", label: `${detail.guestName} - ${detail.id} · Chưa gán phòng` }]}
           roomValue={payRoom}
@@ -4655,7 +4724,7 @@ export default function ReservationDetailPage() {
                   <p className="text-xs text-muted">Mỗi đêm trong khoảng này đăng 1 dòng Folio riêng theo ngày{servicePostingDates.length > 0 ? `: ${servicePostingDates.map((d) => fmtDate(d)).join(", ")}` : ""}.</p>
                   <label className="block"><span className="font-medium text-ink">Số lượng mỗi ngày *</span><input onKeyDown={drawerMinus.keyDown} onPaste={drawerMinus.paste} onBeforeInput={drawerMinus.beforeInput} onDrop={drawerMinus.drop} onInput={drawerMinus.input} type="text" inputMode="numeric" value={dServiceQtyText} aria-invalid={isNegativeMoneyText(dServiceQtyText)} onChange={(e) => { const t = unsignedIntegerText(e.target.value); setDServiceQtyText(t); setDServiceQty(Math.min(20, parseUnsignedMoney(t))); }} className={`mt-1 w-full rounded-lg border px-3 py-2 text-sm outline-none ${isNegativeMoneyText(dServiceQtyText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />{isNegativeMoneyText(dServiceQtyText) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</label>
                   {isTrueChannelBooking(detail) && <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Đơn kênh: phí sản phẩm/dịch vụ thu tại quầy, chỉ ghi trong PMS, không đồng bộ OTA và không đổi tiền kênh.</p>}
-                  {detail.status === "checked_out" && (<div className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Khách đã trả phòng — chỉ admin ghi phát sinh, bắt buộc ghi lý do/căn cứ ở ô Ghi chú, ngày đăng phí mặc định ngày làm việc hôm nay, không ở tương lai. Ghi xong đơn còn nợ tại quầy: thu thêm hoặc chuyển nợ khách sang Sổ phải thu.</div>)}
+                  {detail.status === "checked_out" && (<div className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Khách đã trả phòng — chỉ FO Supervisor/Quản lý/Admin ghi phát sinh, bắt buộc ghi lý do/căn cứ ở ô Ghi chú, ngày đăng phí mặc định ngày làm việc hôm nay, không ở tương lai. Ghi xong đơn còn nợ tại quầy: thu thêm hoặc chuyển nợ khách sang Sổ phải thu.</div>)}
                   {dService === "manual_service|Bồi thường / hỏng đồ" && (<div className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning"><p>Bắt buộc ghi rõ đồ bị hỏng/mất ở ô Ghi chú bên dưới.{detail.status === "checked_out" ? " Khách đã đi: ghi căn cứ kiểm phòng/ảnh chụp thay cho chữ ký khách." : " In Folio để khách ký xác nhận cùng lễ tân."}</p>{detail.status !== "checked_out" && (<label className="mt-2 flex items-center gap-2 font-medium text-ink"><input type="checkbox" checked={dDamageConfirmed} onChange={(e) => setDDamageConfirmed(e.target.checked)} /> Khách đã xác nhận khoản bồi thường này *</label>)}</div>)}
                   <div className="rounded-lg bg-[var(--nui-bg)] px-3 py-3 text-sm">
                     <div className="flex justify-between"><span>{serviceNights > 0 ? `${serviceNights} đêm × ${dServiceQty || 0} × ${fmtM(dAmount)}` : "Chưa đủ ngày/giá"}</span><span>{fmtM(serviceSubtotal)}</span></div>
@@ -4707,15 +4776,15 @@ export default function ReservationDetailPage() {
                   <div className="px-4 py-2 text-sm text-muted">Chỉ có 1 folio.</div>
                 ) : (
                   folioList.filter((f) => f.id !== folioId).map((f) => (
-                    <button key={f.id} onClick={() => { const id = rowMenu.row.itemId; setRowMenu(null); if (id) void moveFolioItems([id], f.id); }} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)]">{f.name}</button>
+                    <button key={f.id} onClick={() => { const id = rowMenu.row.itemId; setRowMenu(null); if (id) void moveFolioItems([id], f.id); }} disabled={!perm.can("folio.move")} title={permTitle(perm.can("folio.move"), "chuyển giao dịch giữa các Folio")} className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)] disabled:cursor-not-allowed disabled:opacity-50">{f.name}</button>
                   ))
                 )}
                 <div className="mx-4 my-1 border-t border-line" />
                 <button
                   onClick={() => { setEditDateVal(rowMenu.row.serviceDate); setRowMenuDate(true); }}
-                  disabled={!!rowMenu.row.invoiceId || rowMenu.row.voided || !["service", "room_revenue", "adjustment"].includes(rowMenu.row.kind) || !!rowMenu.row.postedAt || rowMenu.row.serviceDate <= (businessDate ?? (todayStr || localToday()))}
+                  disabled={!perm.can("folio.charge") || !!rowMenu.row.invoiceId || rowMenu.row.voided || !["service", "room_revenue", "adjustment"].includes(rowMenu.row.kind) || !!rowMenu.row.postedAt || rowMenu.row.serviceDate <= (businessDate ?? (todayStr || localToday()))}
                   className="block w-full px-4 py-2.5 text-left text-sm hover:bg-[var(--nui-bg)] disabled:opacity-50"
-                  title={rowMenu.row.invoiceId ? "Dòng đã xuất hoá đơn — huỷ hoá đơn trước đã" : rowMenu.row.voided ? "Dòng đã huỷ không sửa ngày được" : !["service", "room_revenue", "adjustment"].includes(rowMenu.row.kind) ? "Chỉ sửa ngày dòng dịch vụ/doanh thu phòng/điều chỉnh chưa ghi sổ" : rowMenu.row.postedAt || rowMenu.row.serviceDate <= (businessDate ?? (todayStr || localToday())) ? "Dòng đã ghi sổ nên ngày bị khoá" : undefined}
+                  title={!perm.can("folio.charge") ? "Vai của bạn không có quyền sửa dòng dịch vụ / phí ở tòa này" : rowMenu.row.invoiceId ? "Dòng đã xuất hoá đơn — huỷ hoá đơn trước đã" : rowMenu.row.voided ? "Dòng đã huỷ không sửa ngày được" : !["service", "room_revenue", "adjustment"].includes(rowMenu.row.kind) ? "Chỉ sửa ngày dòng dịch vụ/doanh thu phòng/điều chỉnh chưa ghi sổ" : rowMenu.row.postedAt || rowMenu.row.serviceDate <= (businessDate ?? (todayStr || localToday())) ? "Dòng đã ghi sổ nên ngày bị khoá" : undefined}
                 >Sửa ngày dịch vụ</button>
               </>
             ) : (
@@ -4734,7 +4803,7 @@ export default function ReservationDetailPage() {
       )}
 
       {/* ---------- tab Khach (GUEST2: sua khach tach rieng khoi sua don) ---------- */}
-      {tab === "guest" && (
+      {tab === "guest" && canGuests && (
         <div className="mt-4">
           {channelGuestEditWarning(detail) && <p className="mb-4 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">⚠ {channelGuestEditWarning(detail)}</p>}
         <div className="flex flex-col gap-4 lg:flex-row">
@@ -4767,7 +4836,7 @@ export default function ReservationDetailPage() {
               })}
             </div>
             {canAddGuest && (
-              <button type="button" onClick={() => { setGuestSel("new"); setGuestSub("info"); setGuestError(""); }} className="cb-btn-ghost mt-3 w-full px-3 py-2 text-sm">+ ADD GUEST</button>
+              <button type="button" onClick={() => { setGuestSel("new"); setGuestSub("info"); setGuestError(""); }} disabled={!perm.can("guests.edit")} title={permTitle(perm.can("guests.edit"), "sửa thông tin khách")} className="cb-btn-ghost mt-3 w-full px-3 py-2 text-sm disabled:opacity-50">+ ADD GUEST</button>
             )}
             <p className="mt-3 text-xs text-muted">{guestTotal} / {guestCapacity} khách trong danh sách.</p>
             {guestOverLimit && (
@@ -4782,7 +4851,7 @@ export default function ReservationDetailPage() {
               <button type="button" onClick={() => setGuestSub("info")} className={`px-4 py-2 font-medium ${guestSub === "info" ? "border-b-2 border-primary text-primary" : "text-muted hover:text-ink"}`}>Guest Info</button>
               <button type="button" onClick={() => setGuestSub("notes")} className={`px-4 py-2 font-medium ${guestSub === "notes" ? "border-b-2 border-primary text-primary" : "text-muted hover:text-ink"}`}>Guest Notes ({gfNotesCount})</button>
               {selectedGuest && (
-                <button type="button" onClick={() => void deleteAdditionalGuest(selectedGuest)} className="ml-auto px-3 py-2 text-sm text-danger hover:underline">Xoá khách này</button>
+                <button type="button" onClick={() => void deleteAdditionalGuest(selectedGuest)} disabled={!perm.can("guests.edit")} title={permTitle(perm.can("guests.edit"), "sửa thông tin khách")} className="ml-auto px-3 py-2 text-sm text-danger hover:underline disabled:cursor-not-allowed disabled:opacity-50">Xoá khách này</button>
               )}
             </div>
             {guestSub === "info" ? (
@@ -4899,7 +4968,7 @@ export default function ReservationDetailPage() {
                 </div>
                 {guestError && <p className="mt-4 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">{guestError}</p>}
                 <div className="mt-4 flex items-center justify-between border-t border-line pt-4">
-                  <button type="button" onClick={() => void saveGuestForm()} disabled={guestSaving} className="cb-btn-primary px-6 py-2 text-sm">{guestSaving ? "Đang lưu..." : "SAVE"}</button>
+                  <button type="button" onClick={() => void saveGuestForm()} disabled={guestSaving || !perm.can("guests.edit")} title={permTitle(perm.can("guests.edit"), "sửa thông tin khách")} className="cb-btn-primary px-6 py-2 text-sm">{guestSaving ? "Đang lưu..." : "SAVE"}</button>
                   <button type="button" onClick={cancelGuestForm} className="cb-btn-ghost px-4 py-2 text-sm">CANCEL</button>
                 </div>
               </div>
@@ -4917,7 +4986,7 @@ export default function ReservationDetailPage() {
                       <div key={n.id} className="rounded-xl border border-line px-4 py-3">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
                           <span>{n.createdAt ? fmtDate(localDateOf(n.createdAt)) : ""}</span>
-                          <button onClick={() => void archiveGuestNote(n.id, true)} className="text-muted underline hover:text-ink">Lưu trữ</button>
+                          <button onClick={() => void archiveGuestNote(n.id, true)} disabled={!perm.can("guests.edit")} title={permTitle(perm.can("guests.edit"), "sửa thông tin khách")} className="text-muted underline hover:text-ink disabled:cursor-not-allowed disabled:opacity-50">Lưu trữ</button>
                         </div>
                         <p className="mt-1 whitespace-pre-wrap text-ink">{n.body}</p>
                       </div>
@@ -4935,7 +5004,7 @@ export default function ReservationDetailPage() {
                           <div key={n.id} className="rounded-xl border border-line px-4 py-3 opacity-70">
                             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
                               <span>{n.createdAt ? fmtDate(localDateOf(n.createdAt)) : ""}</span>
-                              <button onClick={() => void archiveGuestNote(n.id, false)} className="text-muted underline hover:text-ink">Khôi phục</button>
+                              <button onClick={() => void archiveGuestNote(n.id, false)} disabled={!perm.can("guests.edit")} title={permTitle(perm.can("guests.edit"), "sửa thông tin khách")} className="text-muted underline hover:text-ink disabled:cursor-not-allowed disabled:opacity-50">Khôi phục</button>
                             </div>
                             <p className="mt-1 whitespace-pre-wrap text-ink">{n.body}</p>
                           </div>
@@ -4946,7 +5015,7 @@ export default function ReservationDetailPage() {
                 )}
                 <div className="mt-4">
                   <textarea value={guestDraft} onChange={(e) => setGuestDraft(e.target.value)} placeholder="Ghi chú về khách này: thích phòng yên tĩnh, dị ứng..." rows={3} className="w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary" />
-                  <button onClick={() => void sendGuestNote()} disabled={guestSending} className="cb-btn-primary mt-2 px-4 py-2 text-sm">+ Thêm ghi chú khách</button>
+                  <button onClick={() => void sendGuestNote()} disabled={guestSending || !perm.can("guests.edit")} title={permTitle(perm.can("guests.edit"), "sửa thông tin khách")} className="cb-btn-primary mt-2 px-4 py-2 text-sm">+ Thêm ghi chú khách</button>
                 </div>
               </div>
             ) : selectedGuest ? (
@@ -4961,7 +5030,7 @@ export default function ReservationDetailPage() {
                       <div key={n.id} className="rounded-xl border border-line px-4 py-3">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
                           <span>{n.createdAt ? fmtDate(localDateOf(n.createdAt)) : ""}</span>
-                          <button onClick={() => void archiveAdditionalGuestNote(selectedGuest, n.id, true)} className="text-muted underline hover:text-ink">Lưu trữ</button>
+                          <button onClick={() => void archiveAdditionalGuestNote(selectedGuest, n.id, true)} disabled={!perm.can("guests.edit")} title={permTitle(perm.can("guests.edit"), "sửa thông tin khách")} className="text-muted underline hover:text-ink disabled:cursor-not-allowed disabled:opacity-50">Lưu trữ</button>
                         </div>
                         <p className="mt-1 whitespace-pre-wrap text-ink">{n.body}</p>
                       </div>
@@ -4979,7 +5048,7 @@ export default function ReservationDetailPage() {
                           <div key={n.id} className="rounded-xl border border-line px-4 py-3 opacity-70">
                             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
                               <span>{n.createdAt ? fmtDate(localDateOf(n.createdAt)) : ""}</span>
-                              <button onClick={() => void archiveAdditionalGuestNote(selectedGuest, n.id, false)} className="text-muted underline hover:text-ink">Khôi phục</button>
+                              <button onClick={() => void archiveAdditionalGuestNote(selectedGuest, n.id, false)} disabled={!perm.can("guests.edit")} title={permTitle(perm.can("guests.edit"), "sửa thông tin khách")} className="text-muted underline hover:text-ink disabled:cursor-not-allowed disabled:opacity-50">Khôi phục</button>
                             </div>
                             <p className="mt-1 whitespace-pre-wrap text-ink">{n.body}</p>
                           </div>
@@ -4990,7 +5059,7 @@ export default function ReservationDetailPage() {
                 )}
                 <div className="mt-4">
                   <textarea value={guestNoteDrafts[selectedGuest.id] ?? ""} onChange={(e) => setGuestNoteDrafts((prev) => ({ ...prev, [selectedGuest.id]: e.target.value }))} placeholder="Ghi chú về khách này..." rows={3} className="w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary" />
-                  <button onClick={() => void addAdditionalGuestNote(selectedGuest)} className="cb-btn-primary mt-2 px-4 py-2 text-sm">+ Thêm ghi chú khách</button>
+                  <button onClick={() => void addAdditionalGuestNote(selectedGuest)} disabled={!perm.can("guests.edit")} title={permTitle(perm.can("guests.edit"), "sửa thông tin khách")} className="cb-btn-primary mt-2 px-4 py-2 text-sm disabled:opacity-50">+ Thêm ghi chú khách</button>
                 </div>
               </div>
             ) : (
@@ -5029,13 +5098,13 @@ export default function ReservationDetailPage() {
               rows={3}
               className="w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary"
             />
-            <button onClick={addNote} className="cb-btn-primary mt-2 px-4 py-2 text-sm">+ Thêm ghi chú</button>
+            <button onClick={addNote} disabled={!canEditRes} title={permTitle(canEditRes, "sửa đơn / thêm ghi chú")} className="cb-btn-primary mt-2 px-4 py-2 text-sm disabled:opacity-50">+ Thêm ghi chú</button>
           </div>
         </div>
       )}
 
       {/* ---------- tab Hoat dong ---------- */}
-      {tab === "activity" && (
+      {tab === "activity" && perm.can("audit.view") && (
         <div className="cb-card mt-4 p-5 text-sm">
           <div className="text-base font-bold text-ink">Hoạt động của đơn</div>
           {activityLogs.length === 0 ? (
@@ -5074,8 +5143,8 @@ export default function ReservationDetailPage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-base font-bold text-ink">Documents</div>
             <div className="flex flex-wrap gap-2">
-              <button onClick={() => window.open(printFolioUrl(), "_blank")} className="cb-btn-ghost px-3 py-1.5 text-xs">Print Folio</button>
-              <button onClick={printConfirmation} className="cb-btn-ghost px-3 py-1.5 text-xs">Print Confirmation</button>
+              <button onClick={() => { if (!denyPerm(perm.can("folio.invoice"), "in Folio")) window.open(printFolioUrl(), "_blank"); }} disabled={!perm.can("folio.invoice")} title={permTitle(perm.can("folio.invoice"), "in Folio")} className="cb-btn-ghost px-3 py-1.5 text-xs disabled:opacity-50">Print Folio</button>
+              <button onClick={printConfirmation} disabled={!canGuests} title={permTitle(canGuests, "in xác nhận đặt phòng")} className="cb-btn-ghost px-3 py-1.5 text-xs disabled:opacity-50">Print Confirmation</button>
             </div>
           </div>
           {invoices.length === 0 ? <p className="mt-3 rounded-lg bg-[var(--nui-bg)] px-3 py-3 text-muted">Chưa có hoá đơn nào cho đơn này.</p> : (
@@ -5084,18 +5153,18 @@ export default function ReservationDetailPage() {
                 <span className="font-semibold text-ink">{inv.number}</span>
                 <span className="text-xs text-muted">{inv.kind === "credit_note" ? "Phiếu điều chỉnh" : "Hoá đơn"} · {invoiceFolioLabel(inv)} · {inv.createdAt ? fmtDate(localDateOf(inv.createdAt)) : ""}</span>
                 <span className="ml-auto font-semibold text-ink">{fmtM(inv.totalAmount)}</span>
-                <button onClick={() => window.open(`/print/invoice/${inv.id}`, "_blank")} className="text-sm text-primary underline transition hover:brightness-90 active:scale-95">Xem/In</button>
-                {inv.kind === "invoice" && inv.status !== "voided" && <button onClick={() => { setEmailInvoice({ id: inv.id, number: inv.number }); setEmailCompose("invoice"); }} className="text-sm text-primary underline transition hover:brightness-90 active:scale-95">Email Invoice</button>}
+                <button onClick={() => { if (!denyPerm(perm.can("folio.invoice"), "in hoá đơn")) window.open(`/print/invoice/${inv.id}`, "_blank"); }} disabled={!perm.can("folio.invoice")} title={permTitle(perm.can("folio.invoice"), "in hoá đơn")} className="text-sm text-primary underline transition hover:brightness-90 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50">Xem/In</button>
+                {inv.kind === "invoice" && inv.status !== "voided" && <button onClick={() => { setEmailInvoice({ id: inv.id, number: inv.number }); setEmailCompose("invoice"); }} disabled={!perm.can("email.send")} title={permTitle(perm.can("email.send"), "gửi email cho khách")} className="text-sm text-primary underline transition hover:brightness-90 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50">Email Invoice</button>}
               </div>
             ))}</div>
           )}
         </div>
       )}
-      {tab === "email" && (
-        <EmailMessagesTab hotelId={HOTEL_ID} reservationId={detail.id} guestName={detail.guestName} guestEmail={detail.guestEmail} latestInvoiceId={latestInvoice?.id} latestInvoiceNumber={latestInvoice?.number} refreshKey={emailRefresh} onCompose={(mode) => { setEmailInvoice(null); setEmailCompose(mode); }} />
+      {tab === "email" && canGuests && (
+        <EmailMessagesTab hotelId={HOTEL_ID} reservationId={detail.id} guestName={detail.guestName} guestEmail={detail.guestEmail} latestInvoiceId={latestInvoice?.id} latestInvoiceNumber={latestInvoice?.number} refreshKey={emailRefresh} onCompose={(mode) => { if (!perm.can("email.send")) { showToast("Vai của bạn không có quyền gửi email cho khách ở tòa này.", "error"); return; } setEmailInvoice(null); setEmailCompose(mode); }} />
       )}
       <EmailComposeModal
-        mode={emailCompose}
+        mode={perm.can("email.send") ? emailCompose : null}
         onClose={() => setEmailCompose(null)}
         onSent={() => setEmailRefresh((v) => v + 1)}
         folioSummary={`Folio: ${folioName(folioId)}\nNhận phòng: ${fmtDate(detail.checkIn)}\nTrả phòng: ${fmtDate(detail.checkOut)} (${detailNights} đêm)\nLoại phòng: ${roomTypeName(detail.roomTypeId)}${detail.roomNumbers.length ? ` · Phòng ${detail.roomNumbers.join(", ")}` : ""}\nTổng ${folioName(folioId)}: ${fmtM(selectedFolioTotalDue)}\nĐã thanh toán: ${fmtM(selectedFolioPaid)}\nCòn nợ: ${fmtM(Math.max(0, selectedFolioBalance))}`}
@@ -5107,7 +5176,7 @@ export default function ReservationDetailPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <div className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-line bg-surface p-5 shadow-2xl">
             <h2 className="text-lg font-bold text-ink">Khách bỏ đi còn nợ — biên bản ca trực</h2>
-            <p className="mt-2 text-sm text-muted">Cảnh báo checkout còn nợ: chỉ admin/người được uỷ quyền mới phê duyệt. Nợ tại quầy <b className="text-danger">{fmtM(walkOut.amount)}</b> chuyển sang Sổ phải thu của khách, đơn trả phòng và phòng chuyển Chưa dọn.{nextSeg ? " Đoạn sau của kỳ tách sẽ huỷ, tiền/phí đoạn sau chuyển về đoạn đang ở trước khi ghi nợ." : ""} Nhân viên không tự động bị trừ lương/bù tiền; quản lí quyết định riêng sau khi rà soát.</p>
+            <p className="mt-2 text-sm text-muted">Cảnh báo checkout còn nợ: chỉ FO Supervisor/Quản lý/Admin mới phê duyệt. Nợ tại quầy <b className="text-danger">{fmtM(walkOut.amount)}</b> chuyển sang Sổ phải thu của khách, đơn trả phòng và phòng chuyển Chưa dọn.{nextSeg ? " Đoạn sau của kỳ tách sẽ huỷ, tiền/phí đoạn sau chuyển về đoạn đang ở trước khi ghi nợ." : ""} Nhân viên không tự động bị trừ lương/bù tiền; quản lí quyết định riêng sau khi rà soát.</p>
             <div className="mt-4 grid gap-3 sm:grid-cols-2">
               <label className="block text-sm font-medium text-ink">Thời điểm khách bỏ đi *
                 <input type="datetime-local" value={walkOut.leftAt} onChange={(e) => setWalkOut({ ...walkOut, leftAt: e.target.value })} className="mt-1 w-full rounded-lg border border-line px-3 py-2 outline-none focus:border-primary" />
@@ -5146,11 +5215,11 @@ export default function ReservationDetailPage() {
             </label>
             <label className="mt-3 flex items-start gap-2 text-sm text-ink">
               <input type="checkbox" checked={walkOut.acknowledged} onChange={(e) => setWalkOut({ ...walkOut, acknowledged: e.target.checked })} className="mt-1" />
-              <span>Tôi là admin/người được uỷ quyền, đã kiểm tra khách rời đi thật và phê duyệt checkout còn nợ; thông tin ca trực/bàn giao ở trên là đầy đủ.</span>
+              <span>Tôi là FO Supervisor/Quản lý/Admin, đã kiểm tra khách rời đi thật và phê duyệt checkout còn nợ; thông tin ca trực/bàn giao ở trên là đầy đủ.</span>
             </label>
             <div className="mt-5 flex justify-end gap-2">
               <button onClick={() => setWalkOut(null)} disabled={walkOut.busy} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Huỷ</button>
-              <button onClick={() => void submitWalkOut()} disabled={walkOut.busy || !walkOut.acknowledged || !walkOut.reason.trim() || !walkOut.leftAt || !walkOut.shiftName.trim() || !walkOut.responsibleStaff.trim() || !walkOut.handoverTo.trim() || !walkOut.evidenceNote.trim() || !walkOut.collectionOwner.trim() || !walkOut.collectionDeadline} className="rounded-lg bg-danger px-4 py-2 text-sm font-semibold text-white transition hover:brightness-95 active:scale-95 disabled:opacity-50">{walkOut.busy ? "Đang xử lý..." : "Admin phê duyệt và chuyển phải thu"}</button>
+              <button onClick={() => void submitWalkOut()} disabled={!canAr || walkOut.busy || !walkOut.acknowledged || !walkOut.reason.trim() || !walkOut.leftAt || !walkOut.shiftName.trim() || !walkOut.responsibleStaff.trim() || !walkOut.handoverTo.trim() || !walkOut.evidenceNote.trim() || !walkOut.collectionOwner.trim() || !walkOut.collectionDeadline} className="rounded-lg bg-danger px-4 py-2 text-sm font-semibold text-white transition hover:brightness-95 active:scale-95 disabled:opacity-50">{walkOut.busy ? "Đang xử lý..." : "Phê duyệt và chuyển phải thu"}</button>
             </div>
           </div>
         </div>

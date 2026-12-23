@@ -1,3 +1,4 @@
+// AUDIT1256-20261223 — keo don can quyen channels.sync.
 // AUDIT1221-20261221 — kiem quyen toa loi thi chan (fail-closed).
 // PROPPERM1-20261221 — chi keo don toa duoc gan quyen.
 // MVP1A-20261218 — app/api/channex/pull/route.ts
@@ -50,6 +51,9 @@ export async function POST(req: Request) {
   const { data: canAccess, error: accessErr } = await userClient.rpc("auth_can_access_hotel", { p_hotel_id: hotelId });
   if (accessErr || canAccess !== true)
     return NextResponse.json({ ok: false, error: "Bạn chưa được phân quyền vào khách sạn này." }, { status: 403 });
+  const { data: allowed, error: permErr } = await userClient.rpc("auth_has_permission", { p_hotel_id: hotelId, p_permission: "channels.sync" });
+  if (permErr || allowed !== true)
+    return NextResponse.json({ ok: false, error: "Vai trò của bạn ở khách sạn này không có quyền kéo đơn kênh." }, { status: 403 });
 
   try {
     const result = await pollFeed(svc, { force: true, hotelId });

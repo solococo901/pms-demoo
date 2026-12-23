@@ -1,3 +1,5 @@
+// AUDIT1257-20261223 — test/SMTP/danh tinh gui chi Admin (email.smtp); mau cua toa email.settings; status khong lo SMTP cho vai thuong.
+// AUDIT1256-20261223 — email theo quyen email.send/email.settings o toa.
 // FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // FOLIOFIX4-20261216 — gui tay luon ban moi + ghi loi truoc SMTP/PDF; Folio dung pham vi da chon.
 // EMAIL5-20261216 — API email + xac nhan CityHouse Booking PDF/HTML.
@@ -326,8 +328,17 @@ export async function POST(req: Request) {
   const svc = caller.client;
   const hotel = await hotelFor(svc, hotelId, caller.accountId);
   if (!hotel) return bad("Không tìm thấy khách sạn trong tài khoản của bạn.", 404);
+  const emailPermission = action === "test" ? "email.smtp" : action === "save_settings" ? "email.settings" : "email.send"; // AUDIT1257
+  const { data: emailAllowed, error: emailPermErr } = await caller.client.rpc("auth_has_permission", { p_hotel_id: hotelId, p_permission: emailPermission });
+  if (emailPermErr || emailAllowed !== true)
+    return bad("Vai trò của bạn ở khách sạn này không có quyền email này. Kiểm tra đã chạy SQL 68 chưa.", 403);
   const settings = await loadEmailSettings(svc, hotelId);
   const cfg = smtpConfig();
+  // AUDIT1257: quyen SMTP toan he (chi Admin hieu luc duoc qua SQL 69).
+  const hasEmailPerm = async (p: string) => {
+    const { data } = await caller.client.rpc("auth_has_permission", { p_hotel_id: hotelId, p_permission: p });
+    return data === true;
+  };
 
   if (action === "status" || action === "logs") {
     let q = svc.from("email_messages").select("*").eq("hotel_id", hotelId).order("created_at", { ascending: false }).limit(50);
@@ -335,8 +346,9 @@ export async function POST(req: Request) {
     const { data, error } = await q;
     if (error) return bad("Chưa đọc được nhật ký email: " + error.message + ". Kiểm tra đã chạy SQL EMAIL3 chưa.", 500);
     const profile = (hotel.profile && typeof hotel.profile === "object" ? hotel.profile : {}) as Row;
+    const canEmailSettings = await hasEmailPerm("email.settings"); // AUDIT1257
     return json({
-      ok: true, settings,
+      ok: true, settings: canEmailSettings ? settings : { ...settings, testRecipient: "" },
       hotel: {
         name: String(hotel.name ?? ""), logoUrl: String(profile.logoUrl ?? ""),
         address: String(hotel.address ?? profile.address ?? ""), phone: String(hotel.phone ?? profile.phone ?? ""),
@@ -345,13 +357,17 @@ export async function POST(req: Request) {
         checkInTime: String(hotel.check_in_time ?? "14:00").slice(0, 5),
         checkOutTime: String(hotel.check_out_time ?? "12:00").slice(0, 5),
       },
-      smtp: { configured: cfg.configured, host: cfg.host, port: cfg.port, from: cfg.fromAddress, missing: cfg.missing },
+      // AUDIT1257: chi Admin (email.smtp) moi nhan host/port/from/bien thieu;
+      // vai gui email thuong chi nhan mau + nhat ky don cua minh.
+      smtp: (await hasEmailPerm("email.smtp"))
+        ? { configured: cfg.configured, host: cfg.host, port: cfg.port, from: cfg.fromAddress, missing: cfg.missing }
+        : undefined,
       messages: ((data ?? []) as Row[]).map(messageFromRow),
     });
   }
 
   if (action === "save_settings") {
-    if (caller.role !== "admin") return bad("Chỉ admin mới sửa cài đặt email.", 403);
+    
     const rawNext = body.settings as EmailSettings;
     if (!rawNext) return bad("Thiếu cài đặt email.");
     if (rawNext.replyTo && !isEmail(rawNext.replyTo)) return bad("Email trả lời chưa đúng định dạng.");
@@ -367,6 +383,10 @@ export async function POST(req: Request) {
     const cleaned = cleanEmailSettings(rawNext);
     if (cleaned.error) return bad(cleaned.error);
     const next = cleaned.settings;
+    // AUDIT1257: Quan ly toa luu mau nhung khong doi danh tinh gui/test toan he.
+    if (!(await hasEmailPerm("email.smtp"))) {
+      next.fromName = settings.fromName; next.replyTo = settings.replyTo; next.testRecipient = settings.testRecipient;
+    }
     const { data, error } = await svc.from("email_settings").upsert({
       hotel_id: hotelId, account_id: caller.accountId,
       from_name: next.fromName.trim() || "CityHouse", reply_to: next.replyTo.trim() || null,
@@ -384,7 +404,7 @@ export async function POST(req: Request) {
   }
 
   if (action === "test") {
-    if (caller.role !== "admin") return bad("Chỉ admin mới gửi email test.", 403);
+    
     const draft = body.settings ? cleanEmailSettings(body.settings as EmailSettings) : null;
     if (draft?.error) return bad(draft.error);
     const useSettings = draft?.settings ?? settings;
@@ -432,7 +452,7 @@ export async function POST(req: Request) {
     if (!old) return bad("Không tìm thấy email cần gửi lại.", 404);
     if (old.status !== "failed") return bad(old.status === "sent" ? "Email này đã gửi thành công, không gửi lại bằng nút thử lại." : "Email này đang chờ/đang gửi — tải lại nhật ký sau vài giây, không bấm gửi lại trùng."); // FOLIOFIX4-20261216
     if (old.kind === "test") {
-      if (caller.role !== "admin") return bad("Chỉ admin mới gửi lại email test.", 403);
+      if (!(await hasEmailPerm("email.smtp"))) return bad("Gửi lại email test chỉ Admin hệ thống làm được.", 403); // AUDIT1257
       const result = await sendLoggedEmail({
         svc, hotelId, accountId: caller.accountId, kind: "test", recipient: String(old.recipient),
         subject: String(old.subject), body: `Đây là email test gửi lại từ cityhousePMS qua Google Workspace SMTP relay.\nKhách sạn: ${hotel.name}`,

@@ -1,3 +1,4 @@
+// AUDIT1256-20261223 — kiem dem tay theo night_audit.run; tu dong can dashboard.view.
 // AUDIT1221-20261221 — kiem quyen toa loi thi chan (fail-closed).
 // NIGHTAUDIT2-20261221 — admin/quan ly toa chay tay.
 // PROPPERM1-20261221 — kiem dem chi toa duoc gan quyen.
@@ -117,11 +118,11 @@ export async function POST(req: Request) {
   const { data: canAccess, error: accessErr } = await userClient.rpc("auth_can_access_hotel", { p_hotel_id: hotelId });
   if (accessErr || canAccess !== true)
     return NextResponse.json({ ok: false, error: "Bạn chưa được phân quyền vào khách sạn này." }, { status: 403 });
-  if (!auto && caller.role !== "admin") {
-    const { data: hotelRole } = await userClient.rpc("auth_hotel_role", { p_hotel_id: hotelId });
-    if (hotelRole !== "manager")
-      return NextResponse.json({ ok: false, error: "Chỉ admin hoặc quản lý tòa mới chạy được kiểm đêm." }, { status: 403 });
-  }
+  const { data: allowed, error: permErr } = await userClient.rpc("auth_has_permission", {
+    p_hotel_id: hotelId, p_permission: auto ? "dashboard.view" : "night_audit.run",
+  });
+  if (permErr || allowed !== true)
+    return NextResponse.json({ ok: false, error: auto ? "Vai trò của bạn không kích được kiểm đêm tự động." : "Vai trò của bạn ở khách sạn này không có quyền chạy kiểm đêm." }, { status: 403 });
 
   const { svc, needsSql } = await getService(userClient);
   if (!svc) {

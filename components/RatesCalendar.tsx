@@ -1,4 +1,7 @@
 "use client";
+// AUDIT1257-20261223 — vai chi xem gia (Ke toan/FO): o gia/o ton khong con cursor-pointer+hover nhu bam duoc roi im lang; banner chi-xem + bam vao toast giai thich quyen can co.
+// AUDIT1257-20261223 — FO Supervisor: han che tren o da co gia giu nguyen gia thi duoc; doi/xoa gia can rates.edit.
+// AUDIT1256-20261223 — Lich gia: sua gia rates.edit, %/tao goi rates.plans, dong ban/han che availability.stop_sell, day Channex channels.sync.
 // AUDIT1222-20261221 — xoa gia 1 o giu han che (price=NULL), khong xoa ca dong rate_prices.
 // STOPSYN1-20261219 — dong theo goi (rate_prices.stop_sell) va dong theo kenh (inventory_blocks) hien/mo dong bo: tab theo kenh + Cap nhat nhanh + popover deu tinh ca 2, mo ban go ca 2 (dong ca loai phong thi tach giu cac kenh con lai).
 // CHANPART2-20261219 — max-stay 0/trong = bo gioi han, delta dung goi da sua.
@@ -14,6 +17,7 @@
 // RATEDEL37 — nut "Xoa gia rieng" dong bo storedPrices ngay (het hien gia cu den khi tai lai trang) + giu han che khi xoa gia (ngay co han che thi ghi price = NULL thay vi xoa dong); ap dung ca cho nut xoa gia o tab Gia (de trong o gia roi luu).
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import Link from "next/link";
 import { useToast } from "@/components/Toast";
 import {
@@ -78,6 +82,12 @@ export default function RatesCalendar() {
   // Khach san lay tu URL; neu khong thi dung khach san da luu theo tab.
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canRatesEdit = perms.can("rates.edit");
+  const canPlans = perms.can("rates.plans");
+  const canStopSell = perms.can("availability.stop_sell");
+  const canSync = perms.can("channels.sync");
+  const canBlock = perms.can("availability.block");
 
   const [mainTab, setMainTab] = useState<MainTab>("byType");
   const [typeFilter, setTypeFilter] = useState<string | null>(null); // null = tat ca loai phong
@@ -150,6 +160,12 @@ export default function RatesCalendar() {
 
   // Phan hoi sau khi luu: thong bao dung chung (co nut Hoan tac) + o vua sua sang xanh + nhat ky thay doi.
   const { showToast } = useToast();
+  // AUDIT1257-20261223: chi xem gia = khong sua gia VA khong dong ban/han che.
+  const pricingReadOnly = !perms.loading && !canRatesEdit && !canStopSell;
+  const explainPricingReadOnly = () =>
+    showToast("Vai của bạn chỉ xem giá ở tòa này. Sửa giá cần Quản lý tòa/Admin (rates.edit); đóng bán/hạn chế cần FO Supervisor trở lên — nhờ người có quyền sửa giúp.", "error");
+  const explainPlansReadOnly = () =>
+    showToast("Vai của bạn chỉ xem giá ở tòa này. Tạo gói/đổi % kênh cần Quản lý tòa/Admin (rates.plans).", "error");
   const [justSaved, setJustSaved] = useState<Set<string>>(new Set());
   const [changeLog, setChangeLog] = useState<{ time: string; text: string }[]>([]);
   const [showLog, setShowLog] = useState(false);
@@ -400,6 +416,10 @@ export default function RatesCalendar() {
 
   // ---------- Supabase: save one cell (price + restrictions) ----------
   async function persistCell(planId: string, date: string, price: number | null, restr?: Restriction): Promise<boolean> {
+    // AUDIT1257: chi chan khi GIA THAY DOI; sua han che giu nguyen gia da
+    // luu thi FO Supervisor (stop_sell) lam duoc, khong im lang that bai.
+    if (!canRatesEdit && price !== (storedPrices[keyOf(planId, date)] ?? null)) return false;
+    if (restr && Object.keys(restr).length > 0 && !canStopSell) return false;
     const r = restr ?? restrictions[keyOf(planId, date)] ?? {};
     // NOMINUS2-20261217: chan cuoi truoc khi ghi DB + day Channex.
     if ((price !== null && price < 0) || (r.minStay !== undefined && r.minStay < 1) || (r.maxStay !== undefined && r.maxStay < 1) || (r.minStay !== undefined && r.maxStay !== undefined && r.maxStay < r.minStay)) {
@@ -426,6 +446,7 @@ export default function RatesCalendar() {
   }
 
   async function setPrice(planId: string, date: string, price: number): Promise<boolean> { // CURR2-20261218
+    if (!canRatesEdit) return false;
     if (price < 0) { setDbError(NEGATIVE_MONEY_ERROR); return false; } // NOMINUS2-20261217
     const plan = plans.find((p) => p.id === planId);
     if (!plan) return false;
@@ -451,6 +472,7 @@ export default function RatesCalendar() {
   }
 
   function clearPrice(planId: string, date: string) {
+    if (!canRatesEdit) return;
     const plan = plans.find((p) => p.id === planId);
     if (!plan) return;
     const oldPrice = priceForCell(plan, date);
@@ -512,6 +534,7 @@ export default function RatesCalendar() {
   }
 
   function setRestriction(planId: string, date: string, patch: Restriction) {
+    if (!canStopSell) return;
     // NOMINUS2-20261217: so dem am/0 hoac toi da < toi thieu thi khong luu.
     if ((patch.minStay !== undefined && patch.minStay < 1) || (patch.maxStay !== undefined && patch.maxStay < 1)) return;
     const merged = { ...restrictions[keyOf(planId, date)], ...patch };
@@ -530,6 +553,7 @@ export default function RatesCalendar() {
   }
 
   function pushToChannex(code: string) {
+    if (!canSync) return;
     // Day thay doi vao hang doi Channex ngay de gui di trong vai giay.
     queueChannexDates(days, HOTEL_ID, { ratePlanIds: plans.filter((p) => p.channelCode === code).map((p) => p.id) });
     setDirtyChannels((prev) => {
@@ -540,6 +564,7 @@ export default function RatesCalendar() {
   }
 
   function pushAllToChannex() {
+    if (!canSync) return;
     queueChannexDates(days, HOTEL_ID);
     setDirtyChannels(new Set());
     showToast("Đã đẩy thay đổi lên Channex — đang đồng bộ.");
@@ -562,6 +587,7 @@ export default function RatesCalendar() {
   // Block "ca loai phong" (moi kenh): phan ngay duoc mo chi mo cho kenh nay,
   // cac kenh con lai van dong bang block theo kenh rieng — khong mo nham kenh khac.
   async function clearInvBlocksFor(channelCode: string, roomTypeId: string, dates: string[]): Promise<boolean> {
+    if (!canStopSell) return false;
     const dateSet = new Set(dates);
     const affected = invBlocks.filter(
       (b) => b.roomTypeId === roomTypeId && dates.some((d) => b.from <= d && d <= b.to) && (b.scope === "room_type" || b.channelCode === channelCode),
@@ -612,6 +638,7 @@ export default function RatesCalendar() {
   }
 
   async function addInvBlock() {
+    if (!canStopSell) return;
     if (!ibFrom || !ibTo || ibTo < ibFrom) return;
     const nb: InventoryBlock = {
       id: `ib-${Date.now()}`,
@@ -637,6 +664,7 @@ export default function RatesCalendar() {
   }
 
   async function removeInvBlock(id: string) {
+    if (!canStopSell) return;
     const blk = invBlocks.find((b) => b.id === id);
     const { error } = await supabase.from("inventory_blocks").delete().eq("id", id);
     if (error) { setDbError("Xoá đóng bán không thành công: " + error.message); return; }
@@ -664,6 +692,7 @@ export default function RatesCalendar() {
   async function ensureStandardPlan(channelCode: string, roomTypeId: string, formulaIdOverride?: string | null): Promise<RatePlan | undefined> {
     const existing = standardPlanFor(channelCode, roomTypeId);
     if (existing) return existing;
+    if (!canRatesEdit && !canPlans && !canStopSell) return undefined; // AUDIT1256: FO chi xem khong tao goi ngam
     const key = `${channelCode}|${roomTypeId}`;
     if (ensuringRef.current.has(key)) return undefined;
     ensuringRef.current.add(key);
@@ -708,6 +737,7 @@ export default function RatesCalendar() {
 
   // ---------- sua gia truc tiep trong o ----------
   async function startEdit(channelCode: string, roomTypeId: string, date: string) {
+    if (!canRatesEdit) return;
     const plan = await ensureStandardPlan(channelCode, roomTypeId);
     if (!plan) return;
     const cur = priceForCell(plan, date);
@@ -719,6 +749,7 @@ export default function RatesCalendar() {
 
   // Luu o dang sua: bao ro gia cu -> gia moi + nut Hoan tac (tranh bam nham luu sai gia).
   async function commitEdit(moveNext: boolean) { // CURR2-20261218
+    if (!canRatesEdit) { setEditing(null); return; }
     if (!editing) return;
     if (cellMinus.minusAttempt) { setEditError(NEGATIVE_MONEY_ERROR); return; } // NOMINUS2-20261217: khong luu so duong sau dau tru
     const plan = plans.find((p) => p.id === editing.planId);
@@ -792,6 +823,7 @@ export default function RatesCalendar() {
 
   // ---------- popup Cap nhat nhanh ----------
   async function openQuickUpdate(channelCode: string, roomTypeId: string, date: string) {
+    if (!canRatesEdit && !canStopSell) { explainPricingReadOnly(); return; } // AUDIT1257
     const plan = await ensureStandardPlan(channelCode, roomTypeId);
     if (!plan) return;
     const cur = priceForCell(plan, date);
@@ -815,6 +847,7 @@ export default function RatesCalendar() {
   // Xoá giá riêng trong khoảng ngày đã chọn — về lại giá tự tính (RATES14, theo layout mới).
   // Giong thao tac "xoá trắng ô giá" nhung la nut rieng 1 bam, khong can nhap lai gia.
   async function resetOverrideToDerived() {
+    if (!canRatesEdit) return;
     if (!quick || quSaving || quickMinus.minusAttempt) return; // NOMINUS2-20261217
     const plan = plans.find((p) => p.id === quick.planId);
     if (!plan) return;
@@ -887,6 +920,7 @@ export default function RatesCalendar() {
   }
 
   function openMarkup(channelCode: string, currentPct: number) {
+    if (!canPlans) { explainPlansReadOnly(); return; } // AUDIT1257
     setMarkup({ channelCode, currentPct });
     setMarkupDraft(String(currentPct));
     setMarkupError("");
@@ -905,6 +939,7 @@ export default function RatesCalendar() {
   }
 
   function openCreator(channelCode: string, roomTypeId: string, date: string) {
+    if (!canPlans) { explainPlansReadOnly(); return; } // AUDIT1257
     setCreator({ channelCode, roomTypeId, date });
     setCreatorPct(String(channelCurrentPct(channelCode)));
     setCreatorError("");
@@ -917,6 +952,7 @@ export default function RatesCalendar() {
 
   // Tao gia cho kenh: neu % doi so voi % kenh hien tai thi doi % ca kenh truoc, roi tao goi voi % do.
   async function applyCreateRate() {
+    if (!canPlans) return;
     if (!creator || creatorSaving) return;
     const pct = Number(creatorPct);
     const pctError = markupErrorText(pct);
@@ -944,6 +980,7 @@ export default function RatesCalendar() {
   }
 
   async function applyMarkup() {
+    if (!canPlans) return;
     if (!markup || markupSaving) return;
     const v = Number(markupDraft);
     const pctError = markupErrorText(v);
@@ -957,6 +994,7 @@ export default function RatesCalendar() {
   }
 
   async function applyQuickUpdate() {
+    if (quKind === "price" ? !canRatesEdit : !canStopSell) { setQuError(quKind === "price" ? "Sửa giá cần Quản lý tòa/Admin (rates.edit)." : "Đóng bán/hạn chế cần FO Supervisor trở lên."); return; }
     if (!quick || quSaving) return;
     if (quickMinus.minusAttempt) { setQuError(NEGATIVE_MONEY_ERROR); return; } // NOMINUS2-20261217
     const plan = plans.find((p) => p.id === quick.planId);
@@ -1123,6 +1161,7 @@ export default function RatesCalendar() {
   }
 
   async function toggleStopSell(channelCode: string, roomTypeId: string, date: string) {
+    if (!canStopSell) return;
     const plan = await ensureStandardPlan(channelCode, roomTypeId);
     if (!plan) return;
     const c = closedOn(channelCode, roomTypeId, date); // STOPSYN1-20261219
@@ -1143,6 +1182,7 @@ export default function RatesCalendar() {
   const rowChannel = (typeId: string) => channelByType[typeId] ?? (selectedChannel === "all" ? "website" : selectedChannel);
   // Bấm 1 ô tồn phòng: mở cửa sổ Đóng bán, điền sẵn kênh + loại phòng + ngày đó.
   function openInvForCell(channelCode: string, typeId: string, date: string) {
+    if (!canStopSell) { explainPricingReadOnly(); return; } // AUDIT1257
     setIbScope("channel");
     setIbChannel(channelCode);
     setIbType(typeId);
@@ -1273,17 +1313,15 @@ export default function RatesCalendar() {
             {dirtyCount > 0 ? (
               <>
                 <span className="text-sm text-warning">● {dirtyCount} kênh có thay đổi chưa đẩy lên Channex</span>
-                <button onClick={pushAllToChannex} className="cb-btn-primary px-3 py-2 text-sm">Đẩy lên Channex ngay</button>
+                <button disabled={!canSync} onClick={pushAllToChannex} title={canSync ? "Đẩy thay đổi giá/tồn lên Channex" : "Đẩy Channex cần quyền channels.sync (FO Supervisor trở lên)"} className="cb-btn-primary px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-50">Đẩy lên Channex ngay</button>
               </>
             ) : (
               <span className="text-sm text-success">● Đã đồng bộ Channex</span>
             )}
-            <Link href={`/${HOTEL_ID}/rates/bulk?tab=restrictions&mode=stop_sell&channel=${selectedChannel === "all" ? "website" : selectedChannel}&from=${startDate}&to=${addDays(startDate, WINDOW - 1)}`} className="cb-btn-ghost px-3 py-2 text-sm">
-              Đóng bán
-            </Link>
-            <Link href={`/${HOTEL_ID}/rates/bulk?channel=${selectedChannel === "all" ? "website" : selectedChannel}&from=${startDate}&to=${addDays(startDate, WINDOW - 1)}`} className="cb-btn-primary inline-flex items-center gap-1.5 px-3 py-2 text-sm">
+            {canStopSell && <Link href={`/${HOTEL_ID}/rates/bulk?tab=restrictions&mode=stop_sell&channel=${selectedChannel === "all" ? "website" : selectedChannel}&from=${startDate}&to=${addDays(startDate, WINDOW - 1)}`} className="cb-btn-ghost px-3 py-2 text-sm">Đóng bán</Link>}
+            {(canRatesEdit || canStopSell || canBlock) && <Link href={`/${HOTEL_ID}/rates/bulk?channel=${selectedChannel === "all" ? "website" : selectedChannel}&from=${startDate}&to=${addDays(startDate, WINDOW - 1)}`} className="cb-btn-primary inline-flex items-center gap-1.5 px-3 py-2 text-sm">
               <IconZap className="h-4 w-4" /> Cập nhật hàng loạt
-            </Link>
+            </Link>}
           </span>
         </div>
         {/* Hang loc: loai phong | chinh sach gia | kenh ban | hien thi them */}
@@ -1457,7 +1495,7 @@ export default function RatesCalendar() {
                     <td className="py-2 pr-3">{b.from} → {b.to}</td>
                     <td className="py-2 pr-3">{b.reason ?? "—"}</td>
                     <td className="py-2 text-right">
-                      <button onClick={() => removeInvBlock(b.id)} className="font-semibold text-danger">Xoá</button>
+                      <button disabled={!canStopSell} onClick={() => removeInvBlock(b.id)} className="font-semibold text-danger">Xoá</button>
                     </td>
                   </tr>
                 ))}
@@ -1465,25 +1503,25 @@ export default function RatesCalendar() {
             </table>
           )}
           <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--nui-bg)] pt-4 text-sm text-ink">
-            <select value={ibScope} onChange={(e) => setIbScope(e.target.value as typeof ibScope)} className={inputCls}>
+            <select disabled={!canStopSell} value={ibScope} onChange={(e) => setIbScope(e.target.value as typeof ibScope)} className={inputCls}>
               <option value="channel">Đóng theo kênh</option>
               <option value="room_type">Đóng cả loại phòng</option>
             </select>
             {ibScope === "channel" && (
-              <select value={ibChannel} onChange={(e) => setIbChannel(e.target.value)} className={inputCls}>
+              <select disabled={!canStopSell} value={ibChannel} onChange={(e) => setIbChannel(e.target.value)} className={inputCls}>
                 {CHANNELS.map((c) => (
                   <option key={c.code} value={c.code}>{c.name}</option>
                 ))}
               </select>
             )}
-            <select value={ibType} onChange={(e) => setIbType(e.target.value)} className={inputCls}>
+            <select disabled={!canStopSell} value={ibType} onChange={(e) => setIbType(e.target.value)} className={inputCls}>
               {roomTypesDb.map((t) => (
                 <option key={t.id} value={t.id}>{t.name}</option>
               ))}
             </select>
             <DateRangePicker from={ibFrom} to={ibTo} onChange={(f, t) => { setIbFrom(f); setIbTo(t); }} />
-            <input value={ibReason} onChange={(e) => setIbReason(e.target.value)} className={`${inputCls} w-52`} placeholder="Lý do (không bắt buộc)" />
-            <button onClick={addInvBlock} className="cb-btn-primary px-4 py-2 text-sm">Thêm đóng bán</button>
+            <input disabled={!canStopSell} value={ibReason} onChange={(e) => setIbReason(e.target.value)} className={`${inputCls} w-52`} placeholder="Lý do (không bắt buộc)" />
+            <button disabled={!canStopSell} onClick={addInvBlock} className="cb-btn-primary px-4 py-2 text-sm">Thêm đóng bán</button>
           </div>
         </div>
       </div>
@@ -1510,9 +1548,10 @@ export default function RatesCalendar() {
             </div>
             <button onClick={() => setPopCell(null)} className="rounded-lg px-2 py-1 text-base font-bold text-muted hover:bg-primary-soft">✕</button>
           </div>
+          {!canStopSell && <p className="mt-2 rounded-lg bg-warning-soft px-2 py-1.5 text-xs text-ink">Chỉ xem hạn chế — sửa cần FO Supervisor trở lên (availability.stop_sell).</p>}
           <div className="mt-3 space-y-3 text-sm text-ink">
             {(() => { const c = closedOn(plan.channelCode, plan.roomTypeId, popCell.date); const closed = !!c.ib || c.plan; const src = c.ib && c.plan ? "đóng theo gói + theo kênh" : c.ib ? "đóng theo kênh" : "đóng theo gói"; return (
-            <button
+            <button disabled={!canStopSell}
               onClick={async () => { // STOPSYN1-20261219: mo la go ca 2 cap, dong la dong theo goi
                 if (closed) { setRestriction(plan.id, popCell.date, { stopSell: false }); await clearInvBlocksFor(plan.channelCode, plan.roomTypeId, [popCell.date]); }
                 else setRestriction(plan.id, popCell.date, { stopSell: true });
@@ -1527,7 +1566,7 @@ export default function RatesCalendar() {
             ]).map(({ field, label, cur }) => (
               <label key={field} className="flex items-center gap-2">
                 {label}
-                <input onPaste={popMinus.paste} onBeforeInput={popMinus.beforeInput} onDrop={popMinus.drop} onInput={popMinus.input}
+                <input disabled={!canStopSell} onPaste={popMinus.paste} onBeforeInput={popMinus.beforeInput} onDrop={popMinus.drop} onInput={popMinus.input}
                   type="text" inputMode="numeric" placeholder={field === "maxStay" ? "0 = bỏ giới hạn" : "—"} defaultValue={cur ?? ""}
                   aria-invalid={popMinus.minusAttempt || popInvalidField === field}
                   onBlur={(e) => {
@@ -1553,11 +1592,11 @@ export default function RatesCalendar() {
             ))}
             {popRestrError && <p className="text-xs font-medium text-danger">{popRestrError}</p>}
             <label className="flex items-center gap-2">
-              <input type="checkbox" checked={!!r.cta} onChange={(e) => setRestriction(plan.id, popCell.date, { cta: e.target.checked })} />
+              <input disabled={!canStopSell} type="checkbox" checked={!!r.cta} onChange={(e) => setRestriction(plan.id, popCell.date, { cta: e.target.checked })} />
               Không nhận khách đến ngày này (CTA)
             </label>
             <label className="flex items-center gap-2">
-              <input type="checkbox" checked={!!r.ctd} onChange={(e) => setRestriction(plan.id, popCell.date, { ctd: e.target.checked })} />
+              <input disabled={!canStopSell} type="checkbox" checked={!!r.ctd} onChange={(e) => setRestriction(plan.id, popCell.date, { ctd: e.target.checked })} />
               Không cho trả phòng ngày này (CTD)
             </label>
           </div>
@@ -1597,7 +1636,7 @@ export default function RatesCalendar() {
     }
     // NOMINUS2-20261217: gia am / so dem am-0 hien loi ngay + khoa nut Cap nhat.
     const quInvalid = (quKind === "price" ? isNegativeMoneyText(quPrice) : quKind === "min_stay" ? !(/^\d+$/.test(quMinStay.trim()) && Number(quMinStay) >= 1) : false) || quickMinus.minusAttempt; // NOMINUS2-20261217
-    const quDisabled = quSaving || quToEff < quFromEff || !hasChange || quInvalid;
+    const quDisabled = (quKind === "price" ? !canRatesEdit : !canStopSell) || quSaving || quToEff < quFromEff || !hasChange || quInvalid;
     // So ngay dang ngung ban trong khoang — de hien goi y o tab Ngung ban.
     const stoppedCount = quDates.filter((d) => { const c = closedOn(plan.channelCode, plan.roomTypeId, d); return !!c.ib || c.plan; }).length; // STOPSYN1-20261219
     const stoppedPlanCount = quDates.filter((d) => restrictions[keyOf(plan.id, d)]?.stopSell).length;
@@ -1634,7 +1673,8 @@ export default function RatesCalendar() {
             </div>
             <div className="flex rounded-lg bg-[var(--nui-bg)] p-1" role="tablist" aria-label="Loại cập nhật">
               {(["price", "stop_sell", "min_stay"] as const).map((tab) => (
-                <button
+                <button disabled={tab === "price" ? !canRatesEdit : !canStopSell}
+                  title={tab === "price" ? (canRatesEdit ? "Sửa giá bán" : "Sửa giá cần Quản lý tòa/Admin (rates.edit)") : (canStopSell ? undefined : "Đóng bán/hạn chế cần FO Supervisor trở lên")}
                   key={tab}
                   type="button"
                   role="tab"
@@ -1656,7 +1696,7 @@ export default function RatesCalendar() {
               <div className="flex items-center justify-between gap-3">
                 <span className="text-muted">Giá</span>
                 <div className="flex items-center gap-2">
-                  <input onKeyDown={quickMinus.keyDown} onPaste={quickMinus.paste} onBeforeInput={quickMinus.beforeInput} onDrop={quickMinus.drop} onInput={quickMinus.input}
+                  <input disabled={!canRatesEdit} onKeyDown={quickMinus.keyDown} onPaste={quickMinus.paste} onBeforeInput={quickMinus.beforeInput} onDrop={quickMinus.drop} onInput={quickMinus.input}
                     type="text"
                     inputMode="decimal"
                     autoFocus
@@ -1678,7 +1718,7 @@ export default function RatesCalendar() {
                   <span className="text-muted">Ngừng bán</span>
                   <div className="flex gap-1 rounded-lg bg-[var(--nui-bg)] p-1" role="radiogroup" aria-label="Ngừng bán">
                     {(["on", "off", "keep"] as const).map((v) => (
-                      <button
+                      <button disabled={!canStopSell}
                         key={v}
                         type="button"
                         role="radio"
@@ -1704,7 +1744,7 @@ export default function RatesCalendar() {
             {quKind === "min_stay" && (
               <div className="flex items-center justify-between gap-3">
                 <span className="text-muted">Số đêm tối thiểu</span>
-                <input onKeyDown={quickMinus.keyDown} onPaste={quickMinus.paste} onBeforeInput={quickMinus.beforeInput} onDrop={quickMinus.drop} onInput={quickMinus.input}
+                <input disabled={!canStopSell} onKeyDown={quickMinus.keyDown} onPaste={quickMinus.paste} onBeforeInput={quickMinus.beforeInput} onDrop={quickMinus.drop} onInput={quickMinus.input}
                   type="text"
                   inputMode="numeric"
                   value={quMinStay}
@@ -1732,7 +1772,7 @@ export default function RatesCalendar() {
               <p className="text-right text-xs text-muted">Áp dụng cho {rangeDates(quFrom, quTo).length} ngày</p>
             )}
             {quKind === "price" && (hasOverrideInRange || hasBaseOverrideInRange) && (
-              <button onClick={() => void resetOverrideToDerived()} disabled={quSaving || quickMinus.minusAttempt} className="cb-btn-ghost w-full px-4 py-2 text-sm font-semibold text-danger">
+              <button onClick={() => void resetOverrideToDerived()} disabled={!canRatesEdit || (quSaving || quickMinus.minusAttempt)} className="cb-btn-ghost w-full px-4 py-2 text-sm font-semibold text-danger">
                 ↩ Xoá giá riêng — {isDerivedPlan ? "về giá tự tính" : "về giá gốc"} ({quDates.length} ngày)
               </button>
             )}
@@ -1792,7 +1832,7 @@ export default function RatesCalendar() {
             <div className="flex items-center justify-between gap-3">
               <span className="text-muted">% mới</span>
               <div className="flex items-center gap-2">
-                <input
+                <input disabled={!canPlans}
                   type="text"
                   inputMode="decimal"
                   autoFocus
@@ -1817,7 +1857,7 @@ export default function RatesCalendar() {
           </div>
           <div className="mt-5 flex gap-3">
             <button onClick={closeMarkup} className="cb-btn-ghost flex-1 px-4 py-2 text-sm">Huỷ bỏ</button>
-            <button onClick={() => void applyMarkup()} disabled={mkDisabled} className="cb-btn-primary flex-1 px-4 py-2 text-sm disabled:opacity-50">{markupSaving ? "Đang lưu..." : "Xác nhận"}</button>
+            <button onClick={() => void applyMarkup()} disabled={!canPlans || (mkDisabled)} className="cb-btn-primary flex-1 px-4 py-2 text-sm disabled:opacity-50">{markupSaving ? "Đang lưu..." : "Xác nhận"}</button>
           </div>
         </div>
       </div>
@@ -1876,7 +1916,7 @@ export default function RatesCalendar() {
               <div className="flex items-center justify-between gap-3">
                 <span className="text-muted">% cộng thêm</span>
                 <div className="flex items-center gap-2">
-                  <input
+                  <input disabled={!canPlans}
                     type="text"
                     inputMode="decimal"
                     autoFocus
@@ -1905,7 +1945,7 @@ export default function RatesCalendar() {
           </div>
           <div className="mt-5 flex gap-3">
             <button onClick={closeCreator} className="cb-btn-ghost flex-1 px-4 py-2 text-sm">Huỷ bỏ</button>
-            <button onClick={() => void applyCreateRate()} disabled={!canCreate} className="cb-btn-primary flex-1 px-4 py-2 text-sm disabled:opacity-50">{creatorSaving ? "Đang tạo..." : "Tạo giá cho kênh"}</button>
+            <button onClick={() => void applyCreateRate()} disabled={!canPlans || (!canCreate)} className="cb-btn-primary flex-1 px-4 py-2 text-sm disabled:opacity-50">{creatorSaving ? "Đang tạo..." : "Tạo giá cho kênh"}</button>
           </div>
         </div>
       </div>
@@ -1920,10 +1960,11 @@ export default function RatesCalendar() {
         <div
           key={date}
           onClick={() => void openCreator(channelCode, typeId, date)}
-          className={`cursor-pointer border-b border-l border-[var(--nui-bg)] px-2 py-2 text-center hover:bg-primary-soft/70 ${date === todayStr ? "bg-primary-soft/50" : ""}`}
-          title="Chưa có giá cho kênh này — bấm để tạo giá"
+          aria-disabled={!canPlans}
+          className={`${canPlans ? "cursor-pointer hover:bg-primary-soft/70" : "cursor-not-allowed"} border-b border-l border-[var(--nui-bg)] px-2 py-2 text-center ${date === todayStr ? "bg-primary-soft/50" : ""}`}
+          title={canPlans ? "Chưa có giá cho kênh này — bấm để tạo giá" : "Chưa có giá cho kênh này — vai của bạn chỉ xem, tạo giá cần Quản lý tòa/Admin (rates.plans)"}
         >
-          <span className="inline-block rounded-md border border-dashed border-line px-2 py-0.5 text-[11px] font-semibold text-primary">— Đặt giá —</span>
+          <span className={`inline-block rounded-md border border-dashed border-line px-2 py-0.5 text-[11px] font-semibold ${canPlans ? "text-primary" : "text-muted"}`}>{canPlans ? "— Đặt giá —" : "— Chưa có giá —"}</span>
         </div>
       );
     }
@@ -1954,7 +1995,7 @@ export default function RatesCalendar() {
       const hasValue = plan.derivedFromId ? isOverride : plan.prices[date] !== undefined;
       return (
         <div key={date} className="border-b border-l border-[var(--nui-bg)] bg-surface px-1 py-1 text-center outline outline-2 -outline-offset-2 outline-primary">
-          <input onPaste={cellMinus.paste} onBeforeInput={cellMinus.beforeInput} onDrop={cellMinus.drop} onInput={cellMinus.input}
+          <input disabled={!canRatesEdit} onPaste={cellMinus.paste} onBeforeInput={cellMinus.beforeInput} onDrop={cellMinus.drop} onInput={cellMinus.input}
             autoFocus
             type="text"
             inputMode="numeric"
@@ -1973,7 +2014,7 @@ export default function RatesCalendar() {
           {price !== undefined && <div className="mt-0.5 text-[10px] text-muted">Giá cũ: {fmt(price)}</div>}
           {(editError || cellMinus.minusAttempt || isNegativeMoneyText(editValue)) && <div className="mt-0.5 text-[10px] font-medium text-danger">{editError || NEGATIVE_MONEY_ERROR}</div>}
           {hasValue && (
-            <button
+            <button disabled={!canRatesEdit}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => { clearPrice(plan.id, date); cancelEdit(); }}
               className="mt-0.5 text-[10px] font-semibold text-primary hover:underline"
@@ -1990,9 +2031,12 @@ export default function RatesCalendar() {
       <div
         key={date}
         onClick={() => void openQuickUpdate(channelCode, typeId, date)}
-        className={`relative cursor-pointer border-b border-l border-[var(--nui-bg)] px-2 py-3 text-center hover:bg-primary-soft/70 ${r?.stopSell || ib ? "bg-danger-soft" : saved ? "bg-success-soft" : date === todayStr ? "bg-primary-soft/50" : ""}`}
+        aria-disabled={pricingReadOnly}
+        className={`relative ${pricingReadOnly ? "cursor-not-allowed" : "cursor-pointer hover:bg-primary-soft/70"} border-b border-l border-[var(--nui-bg)] px-2 py-3 text-center ${r?.stopSell || ib ? "bg-danger-soft" : saved ? "bg-success-soft" : date === todayStr ? "bg-primary-soft/50" : ""}`}
         title={
-          isOverride
+          pricingReadOnly
+            ? "Chỉ xem giá — sửa giá cần Quản lý tòa/Admin (rates.edit), đóng bán/hạn chế cần FO Supervisor trở lên"
+            : isOverride
             ? plan?.derivedFromId
               ? "Giá sửa tay — bấm để xem, sửa hoặc xoá về giá tự tính."
               : "Giá sửa tay — bấm để xem, sửa hoặc xoá về giá gốc."
@@ -2024,7 +2068,7 @@ export default function RatesCalendar() {
                   if (plan) { popMinus.reset(); setPopRestrError(""); setPopInvalidField(null); setPopCell({ planId: plan.id, date, x: rect.left, y: rect.bottom + 6 }); }
                 }}
                 className="mt-0.5 rounded bg-warning-soft px-1 text-[10px] font-bold text-warning"
-                title="Có hạn chế ngày này — bấm để xem và sửa"
+                title={canStopSell ? "Có hạn chế ngày này — bấm để xem và sửa" : "Có hạn chế ngày này — bấm để xem (vai của bạn không sửa được hạn chế)"}
               >
                 {badges.join(" · ")}
               </button>
@@ -2038,6 +2082,7 @@ export default function RatesCalendar() {
   // Doi % cong them cua 1 kenh (RATES11) — % chi dat o Lich gia, khong dat o trang Kenh ban nua.
   // Cap nhat formula cua goi chuan suy ra cua kenh (moi loai phong 1 goi); gia kenh tinh lai tu dong theo cong thuc moi roi gui len Channex.
   async function setChannelMarkup(channelCode: string, pct: number): Promise<boolean> {
+    if (!canPlans) return false;
     if (markupErrorText(pct)) return false; // REG40FIX-20261216
     const formulaId = pct > 0 ? `f-plus${pct}` : pct < 0 ? `f-minus${-pct}` : undefined;
     const targets = roomTypesDb
@@ -2084,10 +2129,10 @@ export default function RatesCalendar() {
             {isBase ? "★ " : <span className="pl-4" />}
             {ch?.name ?? channelCode}
             {!isBase && (
-              <button
+              <button disabled={!canPlans}
                 onClick={() => openMarkup(channelCode, formulaPct ?? 0)}
-                className="rounded bg-primary-soft px-1.5 py-0.5 text-[11px] font-bold text-primary hover:bg-primary hover:text-white"
-                title="Bấm để đổi % cộng thêm của kênh này"
+                className="rounded bg-primary-soft px-1.5 py-0.5 text-[11px] font-bold text-primary hover:bg-primary hover:text-white disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-primary-soft disabled:hover:text-primary"
+                title={canPlans ? "Bấm để đổi % cộng thêm của kênh này" : "Chỉ xem % kênh — đổi % cần Quản lý tòa/Admin (rates.plans)"}
               >
                 {formulaPct !== undefined ? signedPct(formulaPct) : "±0%"}
               </button>
@@ -2176,11 +2221,12 @@ export default function RatesCalendar() {
             ) : singlePlan ? (
               "Chưa có giá trong khoảng này"
             ) : priceChannels.length === 1 ? (
-              <button
+              <button disabled={!canPlans}
                 onClick={() => void openCreator(selectedChannel, t.id, days[0])}
-                className="rounded-md border border-dashed border-line px-2 py-0.5 text-xs font-semibold text-primary hover:bg-primary-soft"
+                className="rounded-md border border-dashed border-line px-2 py-0.5 text-xs font-semibold text-primary hover:bg-primary-soft disabled:cursor-not-allowed disabled:text-muted disabled:hover:bg-transparent"
+                title={canPlans ? "Bấm để tạo giá cho kênh này" : "Chưa có giá — vai của bạn chỉ xem, tạo giá cần Quản lý tòa/Admin (rates.plans)"}
               >
-                — Đặt giá —
+                {canPlans ? "— Đặt giá —" : "— Chưa có giá —"}
               </button>
             ) : (
               "Chưa có giá trong khoảng này"
@@ -2230,9 +2276,10 @@ export default function RatesCalendar() {
                   {ch.name}
                   {plan && (
                     <button
+                      disabled={pricingReadOnly}
                       onClick={() => void openQuickUpdate(ch.code, t.id, days[0])}
-                      className="rounded p-0.5 text-muted hover:bg-primary-soft hover:text-primary"
-                      title="Sửa nhanh cả hàng giá này"
+                      className="rounded p-0.5 text-muted hover:bg-primary-soft hover:text-primary disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted"
+                      title={pricingReadOnly ? "Chỉ xem giá — sửa giá cần Quản lý tòa/Admin, đóng bán/hạn chế cần FO Supervisor trở lên" : "Sửa nhanh cả hàng giá này"}
                     >
                       <IconEdit className="h-3.5 w-3.5" />
                     </button>
@@ -2291,8 +2338,9 @@ export default function RatesCalendar() {
                     <div
                       key={date}
                       onClick={() => openInvForCell(chCode, t.id, date)}
-                      className={`cursor-pointer border-b border-l border-[var(--nui-bg)] px-2 py-2 text-center text-[12px] font-semibold tabular-nums hover:bg-primary-soft/70 ${closed ? "bg-danger-soft text-danger" : n <= 0 ? "bg-warning-soft text-danger" : "text-ink"}`}
-                      title={closed ? `Kênh này đang đóng bán ngày này ${src} — bấm để xem/xoá đóng bán` : n < 0 ? availabilityTitle(availabilityByType[t.id]?.[i]) : n === 0 ? "Hết phòng — bấm để đóng/mở bán kênh này ngày này" : `Còn ${n} phòng — bấm để đóng bán kênh này ngày này`}
+                      aria-disabled={!canStopSell}
+                      className={`${canStopSell ? "cursor-pointer hover:bg-primary-soft/70" : "cursor-not-allowed"} border-b border-l border-[var(--nui-bg)] px-2 py-2 text-center text-[12px] font-semibold tabular-nums ${closed ? "bg-danger-soft text-danger" : n <= 0 ? "bg-warning-soft text-danger" : "text-ink"}`}
+                      title={!canStopSell ? "Chỉ xem tồn/đóng bán — đóng/mở bán cần FO Supervisor trở lên (availability.stop_sell)" : closed ? `Kênh này đang đóng bán ngày này ${src} — bấm để xem/xoá đóng bán` : n < 0 ? availabilityTitle(availabilityByType[t.id]?.[i]) : n === 0 ? "Hết phòng — bấm để đóng/mở bán kênh này ngày này" : `Còn ${n} phòng — bấm để đóng bán kênh này ngày này`}
                     >
                       {closed ? <span className="text-[11px]">ĐÓNG BÁN<div className="text-[10px] font-medium">{src}</div></span> : n < 0 ? `Thừa ${-n}` : n}
                     </div>
@@ -2315,10 +2363,10 @@ export default function RatesCalendar() {
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <span className="text-[15px] font-bold text-ink">{isBase ? "★ " : ""}{ch?.name ?? channelCode}</span>
           {!isBase && (
-            <button
+            <button disabled={!canPlans}
               onClick={() => openMarkup(channelCode, pct ?? 0)}
-              className="rounded bg-primary-soft px-1.5 py-0.5 text-[11px] font-bold text-primary hover:bg-primary hover:text-white"
-              title="Bấm để đổi % cộng thêm của kênh này"
+              className="rounded bg-primary-soft px-1.5 py-0.5 text-[11px] font-bold text-primary hover:bg-primary hover:text-white disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-primary-soft disabled:hover:text-primary"
+              title={canPlans ? "Bấm để đổi % cộng thêm của kênh này" : "Chỉ xem % kênh — đổi % cần Quản lý tòa/Admin (rates.plans)"}
             >
               {pct !== undefined ? signedPct(pct) : "±0%"}
             </button>
@@ -2326,7 +2374,7 @@ export default function RatesCalendar() {
           {dirtyChannels.has(channelCode) && <span className="text-warning" title="Có thay đổi chưa đẩy lên Channex">●</span>}
           {!isBase && (
             <span className="text-xs text-muted">
-              Giá tự tính từ giá gốc {pct !== undefined ? signedPct(pct) : "±0%"} — bấm ô để đặt giá riêng.
+              Giá tự tính từ giá gốc {pct !== undefined ? signedPct(pct) : "±0%"}{pricingReadOnly ? " — vai của bạn chỉ xem." : " — bấm ô để đặt giá riêng."}
             </span>
           )}
         </div>
@@ -2384,6 +2432,12 @@ export default function RatesCalendar() {
   return (
     <div>
       {dbError && <p className="mb-3 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">Lỗi cơ sở dữ liệu: {dbError}</p>}
+      {pricingReadOnly && (
+        <p className="mb-3 rounded-lg bg-warning-soft px-3 py-2 text-sm text-ink">
+          <b>Chỉ xem giá:</b> vai của bạn ({perms.roleName || "hiện tại"}) không sửa được ô giá, % kênh hay đóng bán ở tòa này.
+          Sửa giá cần Quản lý tòa/Admin; đóng bán/hạn chế cần FO Supervisor trở lên.
+        </p>
+      )}
       {(openFilter || showLegend || showLog) && (
         <div
           className="fixed inset-0 z-20"
@@ -2401,7 +2455,7 @@ export default function RatesCalendar() {
           </div>
           {showHint && (
             <p className="mt-2 text-xs text-muted">
-              Dòng “Giá bán” hiện giá {selectedChannel === "all" ? "của tất cả các kênh (mỗi kênh 1 dòng)" : `của kênh ${CHANNELS.find((c) => c.code === selectedChannel)?.name ?? selectedChannel}`} (đổi ở dropdown Kênh bán). Giá kênh tự tính từ giá gốc (hàng Website, có ★) theo % cộng thêm ở đầu bảng kênh. Kênh chưa có giá thì bấm “— Đặt giá —” để tạo giá. Bấm ô giá để đặt giá riêng cho kênh đó — thành giá sửa tay (tam giác đen ở góc ô), chỉ kênh đó đổi, các kênh khác không đổi; bấm nút “Xoá giá riêng” trong popup để về lại giá tự tính.
+              Dòng “Giá bán” hiện giá {selectedChannel === "all" ? "của tất cả các kênh (mỗi kênh 1 dòng)" : `của kênh ${CHANNELS.find((c) => c.code === selectedChannel)?.name ?? selectedChannel}`} (đổi ở dropdown Kênh bán). Giá kênh tự tính từ giá gốc (hàng Website, có ★) theo % cộng thêm ở đầu bảng kênh. {pricingReadOnly ? "Vai của bạn chỉ xem các ô giá này, không bấm sửa được." : "Kênh chưa có giá thì bấm “— Đặt giá —” để tạo giá. Bấm ô giá để đặt giá riêng cho kênh đó — thành giá sửa tay (tam giác đen ở góc ô), chỉ kênh đó đổi, các kênh khác không đổi; bấm nút “Xoá giá riêng” trong popup để về lại giá tự tính."}
             </p>
           )}
         </>
@@ -2412,7 +2466,7 @@ export default function RatesCalendar() {
           <div className="mt-4">{renderChannelInventory()}</div>
           {showHint && (
             <p className="mt-2 text-xs text-muted">
-              Mỗi loại phòng chọn 1 kênh ở dropdown “Chọn kênh” để xem số phòng còn trống của kênh đó. Ô = 0 tô vàng (hết phòng); ô “ĐÓNG BÁN” là kênh đang đóng bán ngày đó. Bấm 1 ô để mở cửa sổ Đóng bán cho kênh + loại phòng + ngày đó. Giá bán xem ở tab “Bán phòng theo loại phòng”.
+              Mỗi loại phòng chọn 1 kênh ở dropdown “Chọn kênh” để xem số phòng còn trống của kênh đó. Ô = 0 tô vàng (hết phòng); ô “ĐÓNG BÁN” là kênh đang đóng bán ngày đó. {canStopSell ? "Bấm 1 ô để mở cửa sổ Đóng bán cho kênh + loại phòng + ngày đó." : "Vai của bạn chỉ xem tồn/đóng bán, không bấm sửa được."} Giá bán xem ở tab “Bán phòng theo loại phòng”.
             </p>
           )}
         </>

@@ -1,3 +1,5 @@
+// AUDIT1256-20261223 — Lich phong theo quyen toa: view/create/assign/move/block/hold/checkin/out/cancel/override.
+// AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 // AUDIT1253-20261222 — dong bo tien moi man hinh lien doi (quy tac Vos 2026-12-22).
 // AUDIT1252-20261222 — Courtesy Hold/Blocked Dates/Out of Service: form popup + popup thanh kieu Cloudbeds.
 // AUDIT1251-20261222 — Blocked Dates (xam) + Out of Service (do) deu tru ton + day Channex nhu Cloudbeds.
@@ -97,6 +99,7 @@ import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 import { fetchAllPages } from "@/lib/paged-query";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
+import { useHotelPermissions } from "@/lib/current-role"; // AUDIT1256-20261223
 import { markRoomsDirtyAfterCheckout } from "@/lib/checkout-housekeeping";
 import { DEFAULT_LATE_CHECKOUT_POLICY, lateCheckoutPolicyFromHotel, lateCheckoutWarnings, type LateCheckoutPolicy } from "@/lib/late-checkout"; // CASE23FIX-20261213
 import { writeAuditLog } from "@/lib/audit-log";
@@ -166,6 +169,14 @@ export default function StaffCalendar() {
   const router = useRouter();
   const { showToast } = useToast();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perm = useHotelPermissions(HOTEL_ID); // AUDIT1256-20261223
+  const canCreate = perm.can("reservations.create");
+  const canAssign = perm.can("reservations.assign_room");
+  const canMove = perm.can("reservations.move_room");
+  const canBlock = perm.can("availability.block");
+  const canHold = perm.can("availability.hold");
+  const permTitle = (ok: boolean, label: string) => (ok ? undefined : `Vai của bạn không có quyền ${label} ở tòa này`);
+  const denyPerm = (ok: boolean, label: string) => { if (!ok) showToast(`Vai của bạn không có quyền ${label} ở tòa này.`, "error"); return !ok; };
   const [rooms, setRooms] = useState<Room[]>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [folioItems, setFolioItems] = useState<FolioItem[]>([]);
@@ -203,8 +214,8 @@ export default function StaffCalendar() {
   // Override = giu gia cu, + tien = ap gia moi. Tra ve null khi huy.
   const [priceChoiceReq, setPriceChoiceReq] = useState<{ detail: DragConfirmDetail; oldTotal: number; newTotal: number; canOverride: boolean; resolve: (v: "override" | "charge" | null) => void } | null>(null);
   function askPriceChoice(detail: DragConfirmDetail, oldTotal: number, newTotal: number, booking?: Reservation) {
-    // FREEZE2: Override chi admin + don truc tiep, nhu Edit Reservation.
-    const canOverride = myRole === "admin" && (!booking || !isTrueChannelBooking(booking));
+    // AUDIT1256-20261223: Override theo quyen override_rate + don truc tiep.
+    const canOverride = perm.can("reservations.override_rate") && (!booking || !isTrueChannelBooking(booking));
     return new Promise<"override" | "charge" | null>((resolve) => setPriceChoiceReq({ detail, oldTotal, newTotal, canOverride, resolve }));
   }
   // AUDIT1245: keo-tha khong doi tien cung dung bang Cloudbeds nay.
@@ -221,6 +232,10 @@ export default function StaffCalendar() {
   const [priceOverrides, setPriceOverrides] = useState<Record<string, number>>({});
   const [basePeriods, setBasePeriods] = useState<BaseRatePeriod[]>([]);
   const [restrictions, setRestrictions] = useState<StayRestrictions>({});
+  // AUDIT1256: vuot han che chi bo min/max + CTA/CTD; stop-sell van chan keo/gan.
+  const effectiveRestrictions: StayRestrictions = perm.can("reservations.override_restrictions")
+    ? Object.fromEntries(Object.entries(restrictions).map(([k, v]) => [k, { stopSell: v.stopSell }]))
+    : restrictions;
   const [checkInTime, setCheckInTime] = useState("14:00"); // CASE14FIX-20261213
   const [latePolicy, setLatePolicy] = useState<LateCheckoutPolicy>(DEFAULT_LATE_CHECKOUT_POLICY); // CASE23FIX-20261213
 
@@ -283,13 +298,6 @@ export default function StaffCalendar() {
   const [quickEditId, setQuickEditId] = useState<string | null>(null); // QUICKEDIT1-20261217
   const [quickEditReadOnlyReason, setQuickEditReadOnlyReason] = useState<string | undefined>(undefined);
   const [quickEditInitialSplit, setQuickEditInitialSplit] = useState<{ roomTypeId: string; roomNumber?: string; fromDate: string; dragAudit?: DragAuditContext } | undefined>(undefined); // FREEZE2 + AUDIT1243
-  const [myRole, setMyRole] = useState<string>("staff"); // FREEZE2: Override chi admin
-  useEffect(() => { (async () => {
-    const { data } = await supabase.auth.getUser();
-    if (!data.user) return;
-    const { data: prof } = await supabase.from("user_profiles").select("role").eq("user_id", data.user.id).maybeSingle();
-    if (prof?.role) setMyRole(prof.role);
-  })(); }, []);
   const [showBlockForm, setShowBlockForm] = useState(false);
   const [startDate, setStartDate] = useState(addDays(TODAY, -2));
   useEffect(() => { cellPressRef.current = null; setCellSel(null); }, [startDate]);
@@ -604,7 +612,14 @@ export default function StaffCalendar() {
         }
         setRestrictions(restr);
         const rackMap: Record<string, Record<string, number>> = {};
-        const allDates = [...new Set(priceRows.map((r) => r.date))];
+        // AUDIT1255: tinh gia Website cho moi ngay trong giai doan gia goc,
+        // ke ca ngay chua co dong rate_prices (truoc day roi ve gia goc).
+        const dateSet = new Set(priceRows.map((r) => r.date));
+        for (const bp of baseList) {
+          let d = bp.from;
+          for (let i = 0; i < 800 && d <= bp.to; i++) { dateSet.add(d); d = addDays(d, 1); }
+        }
+        const allDates = [...dateSet];
         for (const [tid, pl] of chosen) {
           const m: Record<string, number> = {};
           for (const d of allDates) {
@@ -623,6 +638,7 @@ export default function StaffCalendar() {
   // AUDIT1252: form popup kieu Cloudbeds. bfTo/hfTo van la dem cuoi (bao gom)
   // de khong doi logic ton/Channex; o To tren form hien ngay tra (dem cuoi + 1).
   function openNewBlock(kind: RoomBlock["kind"] = "out_of_order") {
+    if (denyPerm(canBlock, "chặn phòng")) return; // AUDIT1256
     setEditingBlock(null);
     setBfRoom(rooms[0]?.number ?? "");
     setBfFrom(todayStr);
@@ -634,6 +650,7 @@ export default function StaffCalendar() {
   }
 
   function openNewHold() {
+    if (denyPerm(canHold, "giữ phòng")) return; // AUDIT1256
     setEditingHold(null);
     setHfRoom(rooms[0]?.number ?? "");
     setHfFrom(todayStr);
@@ -645,6 +662,7 @@ export default function StaffCalendar() {
   }
 
   function openEditHold(h: RoomHold) {
+    if (denyPerm(canHold, "giữ phòng")) return; // AUDIT1256
     const parts = h.guestName.trim().split(/\s+/).filter(Boolean);
     setEditingHold(h);
     setHfRoom(h.roomNumber); setHfFrom(h.from); setHfTo(h.to);
@@ -659,6 +677,7 @@ export default function StaffCalendar() {
   }
 
   async function saveHold() {
+    if (denyPerm(canHold, "giữ phòng")) return; // AUDIT1256
     if (holdSaving) return;
     if (!hfRoom) { showToast("Chưa chọn phòng — chọn Select Accommodations trước khi lưu.", "error"); return; }
     if (!hfFrom || !hfTo || hfTo < hfFrom) { showToast("Chưa chọn đúng ngày giữ phòng — To phải sau From.", "error"); return; }
@@ -708,6 +727,7 @@ export default function StaffCalendar() {
   }
 
   async function releaseHold(id: string) {
+    if (denyPerm(canHold, "giữ phòng")) return; // AUDIT1256
     const h = holds.find((x) => x.id === id);
     if (!h) return;
     if (!(await askConfirm(`Cancel Hold phòng ${h.roomNumber} cho ${h.guestName || "khách"} (${h.from} → ${addDays(h.to, 1)})? Phòng sẽ mở bán lại.`, "Cancel Hold"))) return;
@@ -726,12 +746,14 @@ export default function StaffCalendar() {
   }
 
   function convertHoldToBooking(h: RoomHold) {
+    if (denyPerm(canHold && canCreate, "chuyển giữ phòng thành đơn")) return; // AUDIT1256
     try { window.sessionStorage.setItem("pms-hold-to-booking", h.id); } catch { /* bo qua */ }
     setSelectedHoldId(null); setHoldAnchor(null);
     router.push(`/${HOTEL_ID}/reservations/new`);
   }
 
   function openEditBlock(b: RoomBlock) {
+    if (denyPerm(canBlock, "chặn phòng")) return; // AUDIT1256
     setEditingBlock(b);
     setBfRoom(b.roomNumber); setBfFrom(b.from); setBfTo(b.to);
     setBfKind(b.kind); setBfReason(b.reason);
@@ -740,6 +762,7 @@ export default function StaffCalendar() {
   }
 
   async function saveBlock() {
+    if (denyPerm(canBlock, "chặn phòng")) return; // AUDIT1256
     if (blockSaving) return;
     if (!bfRoom) { showToast("Chưa chọn phòng — chọn Select Accommodations trước khi lưu.", "error"); return; }
     if (!bfFrom || !bfTo || bfTo < bfFrom) { showToast("Chưa chọn đúng ngày — To phải sau From.", "error"); return; }
@@ -792,6 +815,7 @@ export default function StaffCalendar() {
   }
 
   async function removeBlock(id: string) {
+    if (denyPerm(canBlock, "chặn phòng")) return; // AUDIT1256
     const blk = blocks.find((b) => b.id === id);
     const { error } = await supabase.from("room_blocks").delete().eq("id", id);
     if (error) { showToast("Xoá chặn phòng không thành công: " + error.message, "error"); return; }
@@ -826,6 +850,8 @@ export default function StaffCalendar() {
     : undefined;
   // Mo popup canh thanh vua bam (lay toa do chuot tu su kien click)
   const openPopup = (id: string, e: { clientX: number; clientY: number }) => {
+    // AUDIT1256: popup don hien tien + lien he khach — thieu folio.view/guests.view thi khong mo.
+    if (!perm.can("folio.view") || !perm.can("guests.view")) { showToast("Vai của bạn không có quyền xem Folio/thông tin khách ở tòa này.", "error"); return; }
     const opening = reservations.find((r) => r.id === id);
     if (!opening?.splitStayId || opening.splitStayId !== shownSplitId) setShownSplitId(null);
     setSelectedId(id);
@@ -1036,6 +1062,7 @@ export default function StaffCalendar() {
   // kieu Cloudbeds) — mo hop Tach ky o trang chi tiet, dien san ngay +
   // loai phong dich. Tra false neu tach khong duoc (da bao ly do).
   function openSplitFromCalendar(res: Reservation, splitDate: string, splitTypeId: string, splitRoomNumber?: string, dragAudit?: DragAuditContext): boolean {
+    if (denyPerm(canMove && perm.can("reservations.edit"), "kéo đổi hạng / tách kỳ")) return false; // AUDIT1256
     if (isTrueChannelBooking(res)) {
       const typeErr = channelRoomTypeChangeError(res, splitTypeId);
       showToast(typeErr.error ?? `Đơn kênh không tách kỳ trong PMS được. Hãy sửa trên extranet OTA hoặc để khách sửa trên cổng khách của kênh, rồi kéo revision về PMS; giá lấy theo revision của kênh.`, "error");
@@ -1064,6 +1091,8 @@ export default function StaffCalendar() {
   async function assignRoom(roomNumber: string) {
     const res = assigningBooking;
     if (!res) return;
+    // AUDIT1256: cung hang = assign_room; doi hang = move_room.
+    if (denyPerm((assignTypeId ?? res.roomTypeId) !== res.roomTypeId ? canMove : canAssign, (assignTypeId ?? res.roomTypeId) !== res.roomTypeId ? "kéo đổi hạng phòng" : "gán phòng")) return;
     if (["checked_out", "cancelled", "no_show"].includes(res.status)) {
       showToast("Không gán phòng cho đơn đã trả phòng / đã huỷ / khách không đến.", "error");
       return;
@@ -1107,7 +1136,7 @@ export default function StaffCalendar() {
         return;
       }
       if (bd.grandTotal <= 0) { showToast("Tổng tiền mới bằng 0 — kiểm tra lại giá loại phòng mới.", "error"); return; }
-      const stayErrNew = stayLengthError(restrictions, newPlan.id, res.checkIn, nightsBetween(res.checkIn, res.checkOut)) ?? arrivalError(restrictions, newPlan.id, res.checkIn) ?? departureError(restrictions, newPlan.id, res.checkOut);
+      const stayErrNew = stayLengthError(effectiveRestrictions, newPlan.id, res.checkIn, nightsBetween(res.checkIn, res.checkOut)) ?? arrivalError(effectiveRestrictions, newPlan.id, res.checkIn) ?? departureError(effectiveRestrictions, newPlan.id, res.checkOut); // AUDIT1256
       if (stayErrNew) { showToast(stayErrNew, "error"); return; }
       // CASE2FIX2-20261213: don kenh doi loai cung so dem giu tong tien kenh.
       const channelPreserved = channelSameNights(res, res.checkIn, res.checkOut);
@@ -1174,6 +1203,7 @@ export default function StaffCalendar() {
   // Tu gan het: moi don chua gan nhan phong trong dau tien
   // ghep duoc (tinh tuan tu de 2 don khong gianh nhau 1 phong)
   async function autoAssignAll() {
+    if (denyPerm(canAssign, "gán phòng")) return; // AUDIT1256
     const taken = new Map<string, { checkIn: string; checkOut: string }[]>();
     for (const r of reservations) {
       // Don da tra phong thi phong duoc tinh la trong.
@@ -1230,6 +1260,7 @@ export default function StaffCalendar() {
     lockedSet.has(`${reservationId}|${roomNumber}`);
 
   async function toggleLock(reservationId: string, roomNumber: string) {
+    if (denyPerm(canAssign, "gán / khoá phòng")) return; // AUDIT1256
     const key = `${reservationId}|${roomNumber}`;
     const next = !lockedSet.has(key);
     const { error } = await supabase
@@ -1265,6 +1296,10 @@ export default function StaffCalendar() {
     // Tha dung cho cu: khong co gi doi thi thoat luon (khong ghi lai, khong day Channex).
     if (dragging.roomNumber !== null && dragging.roomNumber === roomNumber && shift === 0) return;
 
+    // AUDIT1256: doi hang/doi ngay = move_room; chi doi phong cung hang = assign_room.
+    const dropTypeId = dropRoom0?.roomTypeId ?? res.roomTypeId;
+    if (denyPerm(dropTypeId !== res.roomTypeId || shift !== 0 ? canMove : canAssign, dropTypeId !== res.roomTypeId || shift !== 0 ? "kéo đổi hạng / đổi ngày" : "gán / đổi phòng cùng hạng")) return;
+    if (shift !== 0 && newCheckIn < todayStr && !perm.can("reservations.past_dates")) { showToast("Kéo đơn về ngày quá khứ cần quyền của Quản lý tòa/Admin.", "error"); return; } // AUDIT1256
     // Phong dang khoa thi khong keo duoc (doi phong hay doi ngay cung vay).
     if (dragging.roomNumber !== null && isLocked(res.id, dragging.roomNumber)) {
       showToast(`Phòng ${dragging.roomNumber} đang khoá — mở khoá trước rồi kéo.`, "error");
@@ -1321,7 +1356,7 @@ export default function StaffCalendar() {
     if (!freshRes || freshRes.checkIn !== res.checkIn || freshRes.checkOut !== res.checkOut || freshRes.roomNumbers.join(",") !== res.roomNumbers.join(",")) {
       showToast("Đơn này vừa bị sửa/gán phòng ở tab/màn hình khác — tải lại Lịch phòng rồi kéo lại.", "error"); return;
     }
-    const check = validateDrop(fresh.data, freshRes, roomNumber, newCheckIn, newCheckOut, todayStr, restrictions, dragging.roomNumber ?? undefined); // CASE15FIX-20261213
+    const check = validateDrop(fresh.data, freshRes, roomNumber, newCheckIn, newCheckOut, perm.can("reservations.past_dates") && newCheckIn < todayStr ? newCheckIn : todayStr, effectiveRestrictions, dragging.roomNumber ?? undefined); // AUDIT1256 past/restriction
     if (!check.ok) { showToast(check.error ?? "Có lỗi xảy ra.", "error"); return; }
     // AUDIT1243: moi lan tha that deu hoi 1 lan (cung loai/cung tien van hoi);
     // canh bao + gia gop vao cung hop hoi, khong hoi 2 lan.
@@ -1357,7 +1392,7 @@ export default function StaffCalendar() {
         return;
       }
       if (bd.grandTotal <= 0) { showToast("Tổng tiền mới bằng 0 — kiểm tra lại giá loại phòng mới.", "error"); return; }
-      const stayErrNew = stayLengthError(restrictions, newPlan.id, newCheckIn, nightsBetween(newCheckIn, newCheckOut)) ?? arrivalError(restrictions, newPlan.id, newCheckIn) ?? departureError(restrictions, newPlan.id, newCheckOut);
+      const stayErrNew = stayLengthError(effectiveRestrictions, newPlan.id, newCheckIn, nightsBetween(newCheckIn, newCheckOut)) ?? arrivalError(effectiveRestrictions, newPlan.id, newCheckIn) ?? departureError(effectiveRestrictions, newPlan.id, newCheckOut); // AUDIT1256
       if (stayErrNew) { showToast(stayErrNew, "error"); return; }
       const channelPreserved = channelSameNights(res, newCheckIn, newCheckOut);
       if (channelPreserved) priceChoice = "channel_preserved";
@@ -1385,7 +1420,7 @@ export default function StaffCalendar() {
         return;
       }
       if (bd.grandTotal <= 0) { showToast("Tổng tiền mới bằng 0 — kiểm tra lại giá các đêm mới.", "error"); return; }
-      const stayErrDrag = stayLengthError(restrictions, plan.id, newCheckIn, nightsBetween(newCheckIn, newCheckOut));
+      const stayErrDrag = stayLengthError(effectiveRestrictions, plan.id, newCheckIn, nightsBetween(newCheckIn, newCheckOut)); // AUDIT1256
       if (stayErrDrag) { showToast(stayErrDrag, "error"); return; }
       if (bd.grandTotal !== res.totalAmount) {
         const choice = await askPriceChoice(dragDetail(bd.grandTotal), res.totalAmount, bd.grandTotal, res);
@@ -1487,6 +1522,12 @@ export default function StaffCalendar() {
   }
 
   async function setStatus(id: string, status: Reservation["status"], earlyChoice?: EarlyCheckoutChoice): Promise<boolean> {
+    // AUDIT1256-20261223: trang thai theo dung quyen tung hanh dong.
+    const statusPerm = status === "in_house" ? "reservations.checkin" as const
+      : status === "checked_out" ? "reservations.checkout" as const
+      : status === "cancelled" || status === "no_show" ? "reservations.cancel" as const
+      : "reservations.edit" as const;
+    if (!perm.can(statusPerm)) { showToast("Vai của bạn không có quyền làm thao tác này ở tòa này.", "error"); return false; }
     const r = reservations.find((x) => x.id === id);
     if (!r) return false;
     // Chay qua bo kiem tra dung chung truoc khi doi trang thai
@@ -1591,6 +1632,7 @@ export default function StaffCalendar() {
   // Chi truoc khi khach den va phong chua khoa. Don kenh chi go so phong
   // vat ly trong PMS; loai phong/ngay/tien tren kenh khong doi.
   async function unassignRoom(id: string) {
+    if (denyPerm(canAssign, "gỡ / gán phòng")) return; // AUDIT1256
     const r = reservations.find((x) => x.id === id);
     if (!r || r.roomNumbers.length === 0) return;
     if (r.status === "in_house") { showToast("Khách đang ở phòng này — muốn đổi phòng thì kéo sang phòng khác/Tách kỳ, không gỡ trống phòng.", "error"); return; }
@@ -1736,7 +1778,7 @@ export default function StaffCalendar() {
     return runs;
   }, [days]);
 
-  const fmtPrice = (v?: number) => (v == null ? "" : formatMoneyExact(v, currency)); // CURR3-20261218
+  const fmtPrice = (v?: number) => (v == null ? "" : perm.canAny("folio.view", "rates.view") ? formatMoneyExact(v, currency) : "—"); // AUDIT1256 an gia/tien
   // AUDIT1253: tong popup = gia ban Website tung dem, khop wizard tao don.
   const selFrom = cellSel ? days[Math.min(cellSel.fromIdx, cellSel.toIdx)] : "";
   const selToNight = cellSel ? days[Math.max(cellSel.fromIdx, cellSel.toIdx)] : "";
@@ -1750,6 +1792,10 @@ export default function StaffCalendar() {
   };
   const cellSelAction = (kind: "create" | "hold" | "blocked" | "oos") => {
     if (!cellSel) return;
+    // AUDIT1256-20261223
+    if (kind === "create" && denyPerm(canCreate, "tạo đơn")) return;
+    if (kind === "hold" && denyPerm(canHold, "giữ phòng")) return;
+    if ((kind === "blocked" || kind === "oos") && denyPerm(canBlock, "chặn phòng")) return;
     const roomNumber = cellSel.roomNumber;
     setCellSel(null);
     if (kind === "create") {
@@ -1801,6 +1847,15 @@ export default function StaffCalendar() {
   };
 
   // ---------- render ----------
+  // AUDIT1256-20261223: Buong phong/vai khong co reservations.view khong
+  // xem Lich phong (ten khach/tien/lien he nam tren thanh + popup).
+  if (perm.loading) return <p className="p-6 text-sm text-muted">Đang tải quyền của bạn ở tòa này...</p>;
+  if (!perm.can("reservations.view")) return (
+    <div className="cb-card mt-10 p-6 text-center">
+      <h1 className="text-xl font-bold text-ink">Vai của bạn không có quyền xem Lịch phòng</h1>
+      <p className="mt-2 text-sm text-muted">Lịch phòng cần quyền “Xem đơn và Lịch phòng” ở tòa này. Buồng phòng làm việc ở trang Buồng phòng.</p>
+    </div>
+  );
   return (
     <div className="relative">
       {dbError && <p className="mb-3 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">Lỗi cơ sở dữ liệu: {dbError}</p>}
@@ -1846,10 +1901,10 @@ export default function StaffCalendar() {
               <div className="mt-1 truncate text-[11px] leading-tight text-white/80" title={`Phòng ${cellSel.roomNumber} · ${typeName(cellSel.roomTypeId)} · ${diffDays(selFrom, selCheckOut)} đêm`}>Phòng {cellSel.roomNumber} · {typeName(cellSel.roomTypeId)} · {diffDays(selFrom, selCheckOut)} đêm</div>
             </div>
             <div className="p-1.5 text-sm">
-              <button onClick={() => cellSelAction("create")} className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Create New Reservation</button>
-              <button onClick={() => cellSelAction("hold")} className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Courtesy Hold</button>
-              <button onClick={() => cellSelAction("blocked")} className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Blocked Dates</button>
-              <button onClick={() => cellSelAction("oos")} className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Out of Service</button>
+              <button onClick={() => cellSelAction("create")} disabled={!canCreate} title={permTitle(canCreate, "Create New Reservation")} className="flex w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Create New Reservation</button>
+              <button onClick={() => cellSelAction("hold")} disabled={!canHold} title={permTitle(canHold, "Courtesy Hold")} className="flex w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Courtesy Hold</button>
+              <button onClick={() => cellSelAction("blocked")} disabled={!canBlock} title={permTitle(canBlock, "Blocked Dates")} className="flex w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Blocked Dates</button>
+              <button onClick={() => cellSelAction("oos")} disabled={!canBlock} title={permTitle(canBlock, "Out of Service")} className="flex w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 items-center gap-1.5 rounded-md px-2 py-[7px] text-left font-medium leading-tight text-ink transition hover:bg-primary-soft active:scale-[0.99]"><span className="text-muted">›</span>Out of Service</button>
             </div>
           </div>
         </>
@@ -1871,7 +1926,7 @@ export default function StaffCalendar() {
               <button onClick={() => { setPendingRoom(null); setSpotAnchor(null); }} className="rounded-full px-1.5 leading-none hover:bg-surface/20">✕</button>
             </div>
             <div className="p-2 text-sm">
-              <button onClick={() => assignRoom(pendingRoom)} className="block w-full rounded-lg px-3 py-2 text-left font-medium text-ink hover:bg-primary-soft">› Assign</button>
+              <button onClick={() => assignRoom(pendingRoom)} disabled={!canAssign && !canMove} title={permTitle(canAssign || canMove, "gán phòng")} className="block w-full rounded-lg px-3 py-2 text-left font-medium text-ink hover:bg-primary-soft disabled:cursor-not-allowed disabled:opacity-50">› Assign</button>
               <button onClick={() => { setSelectedId(assigningBooking.id); setPopupAnchor(spotAnchor); }} className="block w-full rounded-lg px-3 py-2 text-left font-medium text-ink hover:bg-primary-soft">› Go to Reservation</button>
             </div>
           </div>
@@ -1913,7 +1968,7 @@ export default function StaffCalendar() {
               </label>
             </div>
             <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
-              <button type="button" disabled={blockSaving} onClick={saveBlock} className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-5 py-2 text-sm font-bold uppercase text-white shadow-sm transition hover:brightness-95 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50">✓ {blockSaving ? "Saving…" : "Save"}</button>
+              <button type="button" disabled={blockSaving || !canBlock} title={permTitle(canBlock, "chặn phòng")} onClick={saveBlock} className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-5 py-2 text-sm font-bold uppercase text-white shadow-sm transition hover:brightness-95 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50">✓ {blockSaving ? "Saving…" : "Save"}</button>
               <button type="button" onClick={() => { setShowBlockForm(false); setEditingBlock(null); }} className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-muted px-5 py-2 text-sm font-bold uppercase text-ink transition hover:brightness-95 active:scale-[0.97]">× Cancel</button>
             </div>
           </div>
@@ -1980,7 +2035,7 @@ export default function StaffCalendar() {
               </div>
             </div>
             <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
-              <button type="button" disabled={holdSaving} onClick={saveHold} className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-5 py-2 text-sm font-bold uppercase text-white shadow-sm transition hover:brightness-95 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50">✓ {holdSaving ? "Saving…" : "Save"}</button>
+              <button type="button" disabled={holdSaving || !canHold} title={permTitle(canHold, "giữ phòng")} onClick={saveHold} className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-5 py-2 text-sm font-bold uppercase text-white shadow-sm transition hover:brightness-95 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50">✓ {holdSaving ? "Saving…" : "Save"}</button>
               <button type="button" onClick={() => { setShowHoldForm(false); setEditingHold(null); }} className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-muted px-5 py-2 text-sm font-bold uppercase text-ink transition hover:brightness-95 active:scale-[0.97]">× Cancel</button>
             </div>
           </div>
@@ -2053,7 +2108,7 @@ export default function StaffCalendar() {
                   {g.rows.map((r) => (
                     <div key={r.id} className={`overflow-hidden rounded-lg border bg-surface ${assigningId === r.id ? "border-primary" : "border-line"}`}>
                       <div
-                        draggable
+                        draggable={canAssign || canMove}
                         onDragStart={() => setDragging({ reservationId: r.id, roomNumber: null, grabIndex: 0 })}
                         onDragEnd={clearDrag}
                         onClick={() => {
@@ -2141,7 +2196,8 @@ export default function StaffCalendar() {
                           )}
                           <div className="mt-2 space-y-2">
                             <button
-                              disabled={!pendingRoom}
+                              disabled={!pendingRoom || (!canAssign && !canMove)}
+                              title={permTitle(canAssign || canMove, "gán phòng")}
                               onClick={() => pendingRoom && assignRoom(pendingRoom)}
                               className="w-full rounded-full bg-primary py-2 text-sm font-bold text-white disabled:opacity-40"
                             >
@@ -2197,9 +2253,9 @@ export default function StaffCalendar() {
                       <div className="fixed inset-0 z-40" onClick={() => setQuickOpen(false)} />
                       <div className="absolute left-0 top-10 z-50 w-60 overflow-hidden rounded-xl border border-line bg-surface shadow-2xl">
                         <a href={`/${HOTEL_ID}/reservations/new`} className="block px-3 py-2 text-sm font-medium text-ink hover:bg-primary-soft">＋ Tạo đặt phòng mới</a>
-                        <button onClick={() => { openNewHold(); setQuickOpen(false); }} className="block w-full cursor-pointer px-3 py-2 text-left text-sm font-medium text-ink transition hover:bg-primary-soft active:scale-[0.99]">› Courtesy Hold</button>
-                        <button onClick={() => { openNewBlock("out_of_order"); setQuickOpen(false); }} className="block w-full cursor-pointer px-3 py-2 text-left text-sm font-medium text-ink transition hover:bg-primary-soft active:scale-[0.99]">› Blocked Dates</button>
-                        <button onClick={() => { openNewBlock("out_of_service"); setQuickOpen(false); }} className="block w-full cursor-pointer px-3 py-2 text-left text-sm font-medium text-ink transition hover:bg-primary-soft active:scale-[0.99]">› Out of Service</button>
+                        <button onClick={() => { openNewHold(); setQuickOpen(false); }} disabled={!canHold} title={permTitle(canHold, "giữ phòng")} className="block w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 px-3 py-2 text-left text-sm font-medium text-ink transition hover:bg-primary-soft active:scale-[0.99]">› Courtesy Hold</button>
+                        <button onClick={() => { openNewBlock("out_of_order"); setQuickOpen(false); }} disabled={!canBlock} title={permTitle(canBlock, "chặn phòng")} className="block w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 px-3 py-2 text-left text-sm font-medium text-ink transition hover:bg-primary-soft active:scale-[0.99]">› Blocked Dates</button>
+                        <button onClick={() => { openNewBlock("out_of_service"); setQuickOpen(false); }} disabled={!canBlock} title={permTitle(canBlock, "chặn phòng")} className="block w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 px-3 py-2 text-left text-sm font-medium text-ink transition hover:bg-primary-soft active:scale-[0.99]">› Out of Service</button>
                       </div>
                     </>
                   )}
@@ -2442,7 +2498,7 @@ export default function StaffCalendar() {
                                       clipPath: `polygon(${startIdx < 0 ? "0" : "12px"} 0, 100% 0, calc(100% - ${endIdx > days.length ? "0px" : "12px"}) 100%, 0 100%)`,
                                     }}
                                   >
-                                    {h.guestName || "Courtesy Hold"}
+                                    {perm.can("guests.view") ? (h.guestName || "Courtesy Hold") : "Courtesy Hold"}
                                   </div>
                                 );
                               })}
@@ -2485,7 +2541,7 @@ export default function StaffCalendar() {
                                     locked={isLocked(r.id, room.number)}
                                     startHalf={startsMid}
                                     hasNotes={!!r.note || (notesCount[r.id] ?? 0) > 0}
-                                    draggable={!["checked_out", "no_show"].includes(r.status) && !isLocked(r.id, room.number)}
+                                    draggable={!["checked_out", "no_show"].includes(r.status) && !isLocked(r.id, room.number) && (canAssign || canMove)}
                                     onDragStart={(e) => {
                                       // Cot cam thanh: vi tri chuot so voi o ngay chua thanh
                                       // (o rong dung 1 ngay, thanh chay qua nhieu o).
@@ -2579,8 +2635,8 @@ export default function StaffCalendar() {
                 <button type="button" aria-label="Đóng" onClick={() => { setSelectedBlockId(null); setBlockAnchor(null); }} className="absolute right-2 top-2 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-sm leading-none transition hover:bg-white/20 active:scale-95">×</button>
               </div>
               <div className="px-4 py-3 text-[15px]">
-                <button type="button" onClick={() => removeBlock(selectedBlock.id)} className="flex w-full cursor-pointer items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Clear Dates</span></button>
-                <button type="button" onClick={() => openEditBlock(selectedBlock)} className="flex w-full cursor-pointer items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Edit</span></button>
+                <button type="button" onClick={() => removeBlock(selectedBlock.id)} disabled={!canBlock} title={permTitle(canBlock, "chặn phòng")} className="flex w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Clear Dates</span></button>
+                <button type="button" onClick={() => openEditBlock(selectedBlock)} disabled={!canBlock} title={permTitle(canBlock, "chặn phòng")} className="flex w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Edit</span></button>
               </div>
               <span aria-hidden className={`absolute left-1/2 h-4 w-4 -translate-x-1/2 rotate-45 bg-surface ${above ? "-bottom-2 shadow-[3px_3px_6px_rgba(15,35,60,0.12)]" : "-top-2"}`} />
             </div>
@@ -2608,9 +2664,9 @@ export default function StaffCalendar() {
                 <button type="button" aria-label="Đóng" onClick={() => { setSelectedHoldId(null); setHoldAnchor(null); }} className="absolute right-2 top-2 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-sm leading-none transition hover:bg-white/20 active:scale-95">×</button>
               </div>
               <div className="px-4 py-3 text-[15px]">
-                <button type="button" onClick={() => convertHoldToBooking(selectedHold)} className="flex w-full cursor-pointer items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Confirm Reservation</span></button>
-                <button type="button" onClick={() => releaseHold(selectedHold.id)} className="flex w-full cursor-pointer items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Cancel Hold</span></button>
-                <button type="button" onClick={() => openEditHold(selectedHold)} className="flex w-full cursor-pointer items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Edit</span></button>
+                <button type="button" onClick={() => convertHoldToBooking(selectedHold)} disabled={!(canHold && canCreate)} title={permTitle(canHold && canCreate, "chuyển giữ phòng thành đơn")} className="flex w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Confirm Reservation</span></button>
+                <button type="button" onClick={() => releaseHold(selectedHold.id)} disabled={!canHold} title={permTitle(canHold, "giữ phòng")} className="flex w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Cancel Hold</span></button>
+                <button type="button" onClick={() => openEditHold(selectedHold)} disabled={!canHold} title={permTitle(canHold, "giữ phòng")} className="flex w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 items-center gap-2 rounded px-1 py-1.5 text-left text-ink transition hover:bg-surface-muted active:scale-[0.99]"><span className="text-muted">›</span><span className="underline underline-offset-2">Edit</span></button>
               </div>
               <span aria-hidden className={`absolute left-1/2 h-4 w-4 -translate-x-1/2 rotate-45 bg-surface ${above ? "-bottom-2 shadow-[3px_3px_6px_rgba(15,35,60,0.12)]" : "-top-2"}`} />
             </div>
@@ -2660,7 +2716,7 @@ export default function StaffCalendar() {
           typeNames={typeNames} plans={planObjs} overrides={priceOverrides}
           basePeriods={basePeriods} restrictions={restrictions} availData={availData}
           currency={currency} today={todayStr} readOnlyReason={quickEditReadOnlyReason}
-          canOverride={myRole === "admin" && !isTrueChannelBooking(reservations.find((x) => x.id === quickEditId)!)}
+          canOverride={!isTrueChannelBooking(reservations.find((x) => x.id === quickEditId)!)}
           initialSplit={quickEditInitialSplit}
           onClose={() => { setQuickEditId(null); setQuickEditInitialSplit(undefined); }}
           onCombined={(segments, removedIds, combinedFolio) => {

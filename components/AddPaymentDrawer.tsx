@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Ngan thu tien: canRecord=false thi khoa o nhap + nut Save (noi goi truyen theo folio.payment/receivables.record).
 // AUDIT1254-20261222 — Add Payment offline kieu Cloudbeds, dung chung panel don + Folio chi tiet.
 // Chi ghi nhan tien da thu ngoai PMS: khong cong thanh toan, khong luu/tru the.
 import type { PaymentMethod } from "@/lib/mock-data";
@@ -45,6 +46,7 @@ export type AddPaymentDrawerProps = {
   source?: { value: "channel" | "counter"; channelLabel: string; counterLabel: string; onChange: (v: "channel" | "counter") => void } | null;
   onClose: () => void;
   onSave: () => void;
+  canRecord?: boolean; // AUDIT1256
 };
 
 const fieldCls = "mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2.5 text-sm outline-none transition focus:border-primary hover:border-primary/60";
@@ -54,7 +56,8 @@ export default function AddPaymentDrawer(p: AddPaymentDrawerProps) {
   const minus = useMinusAttempt();
   const initials = p.guestName.trim().split(/\s+/).slice(0, 2).map((w) => w[0]?.toUpperCase() ?? "").join("") || "?";
   const invalid = minus.minusAttempt || isNegativeMoneyText(p.amountText);
-  const canSave = !p.busy && !invalid && p.amount > 0 && p.amount <= p.cap + 0.005 && !!p.method && p.methods.length > 0;
+  const canRecord = p.canRecord !== false;
+  const canSave = canRecord && !p.busy && !invalid && p.amount > 0 && p.amount <= p.cap + 0.005 && !!p.method && p.methods.length > 0;
   return (
     <div className="fixed inset-0 z-[80]">
       <button className="absolute inset-0 cursor-default" onClick={p.onClose} aria-label="Đóng Add Payment" />
@@ -78,24 +81,24 @@ export default function AddPaymentDrawer(p: AddPaymentDrawerProps) {
           {p.source && (
             <div className="space-y-1.5">
               <span className={labelCls}>Tiền của ai *</span>
-              <label className="flex cursor-pointer items-center gap-2 text-sm transition hover:opacity-80"><input type="radio" checked={p.source.value === "channel"} onChange={() => p.source?.onChange("channel")} /> {p.source.channelLabel}</label>
-              <label className="flex cursor-pointer items-center gap-2 text-sm transition hover:opacity-80"><input type="radio" checked={p.source.value === "counter"} onChange={() => p.source?.onChange("counter")} /> {p.source.counterLabel}</label>
+              <label className="flex cursor-pointer items-center gap-2 text-sm transition hover:opacity-80"><input disabled={!canRecord} type="radio" checked={p.source.value === "channel"} onChange={() => p.source?.onChange("channel")} /> {p.source.channelLabel}</label>
+              <label className="flex cursor-pointer items-center gap-2 text-sm transition hover:opacity-80"><input disabled={!canRecord} type="radio" checked={p.source.value === "counter"} onChange={() => p.source?.onChange("counter")} /> {p.source.counterLabel}</label>
             </div>
           )}
 
           <div className="grid grid-cols-2 gap-3">
             <label className={labelCls}>Room # *
-              <select value={p.roomValue} onChange={(e) => p.onRoomChange(e.target.value)} className={fieldCls}>
+              <select disabled={!canRecord} value={p.roomValue} onChange={(e) => p.onRoomChange(e.target.value)} className={fieldCls}>
                 {p.rooms.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
               </select>
             </label>
             <label className={labelCls}>Folio *
-              <select value={p.folioId} onChange={(e) => p.onFolioChange(e.target.value)} className={fieldCls}>
+              <select disabled={!canRecord} value={p.folioId} onChange={(e) => p.onFolioChange(e.target.value)} className={fieldCls}>
                 {p.folios.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
               </select>
             </label>
             <label className={labelCls}>Amount *
-              <input
+              <input disabled={!canRecord}
                 onKeyDown={minus.keyDown} onPaste={minus.paste} onBeforeInput={minus.beforeInput} onDrop={minus.drop} onInput={minus.input}
                 type="text" inputMode="numeric" value={formatMoneyInput(p.amountText, p.currency)}
                 aria-invalid={invalid}
@@ -106,7 +109,7 @@ export default function AddPaymentDrawer(p: AddPaymentDrawerProps) {
               {invalid && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
             </label>
             <label className={labelCls}>Payment method *
-              <select value={p.method} onChange={(e) => p.onMethodChange(e.target.value)} className={fieldCls}>
+              <select disabled={!canRecord} value={p.method} onChange={(e) => p.onMethodChange(e.target.value)} className={fieldCls}>
                 <option value="">Select...</option>
                 {p.methods.map((m) => <option key={m.code} value={m.code}>{m.name}</option>)}
               </select>
@@ -119,16 +122,16 @@ export default function AddPaymentDrawer(p: AddPaymentDrawerProps) {
           {p.warning && <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">{p.warning}</p>}
 
           <label className={labelCls}>Payment notes
-            <textarea value={p.note} onChange={(e) => p.onNoteChange(e.target.value)} rows={3} placeholder="Add optional notes here..." className={`${fieldCls} resize-y font-normal`} />
+            <textarea disabled={!canRecord} value={p.note} onChange={(e) => p.onNoteChange(e.target.value)} rows={3} placeholder="Add optional notes here..." className={`${fieldCls} resize-y font-normal`} />
           </label>
           <label className={labelCls}>Ngày ghi
-            <div className="mt-1"><DatePicker value={p.date} onChange={p.onDateChange} min={p.businessDate ?? undefined} fullWidth /></div>
+            <div className={`mt-1 ${canRecord ? "" : "pointer-events-none opacity-50"}`}><DatePicker value={p.date} onChange={(v) => { if (canRecord) p.onDateChange(v); }} min={p.businessDate ?? undefined} fullWidth /></div>
             <span className="mt-1 block text-xs font-normal text-muted">Mặc định ngày làm việc hiện tại{p.businessDate ? ` (${p.businessDate.split("-").reverse().join("/")})` : ""}; ngày đã chốt kiểm đêm không chọn được.</span>
           </label>
         </div>
         <div className="flex justify-end gap-2 border-t border-line px-5 py-4">
           <button onClick={p.onClose} className="rounded-full border border-line px-5 py-2 text-sm font-semibold transition hover:bg-surface-muted active:scale-[0.96]">Cancel</button>
-          <button onClick={p.onSave} disabled={!canSave} className="rounded-full bg-primary px-5 py-2 text-sm font-semibold text-white transition hover:brightness-95 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-40">{p.busy ? "Đang lưu..." : "Save"}</button>
+          <button onClick={() => { if (canRecord) p.onSave(); }} disabled={!canSave} className="rounded-full bg-primary px-5 py-2 text-sm font-semibold text-white transition hover:brightness-95 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-40">{p.busy ? "Đang lưu..." : "Save"}</button>
         </div>
       </div>
     </div>

@@ -1,9 +1,11 @@
 "use client";
+// AUDIT1256-20261223 — Keo don can channels.sync; tao don test can channels.edit (Admin).
 // AUDIT1222-20261221 — gui token dang nhap + hotelId cho route test-booking.
 // MVP1A-20261218 — keo don chay phia may chu (bo xu ly chung webhook/keo bu); trinh duyet chi bam nut + hien ket qua.
 // EARLYOUT2 — revision sua/huy don dang o/da tra chi luu cho duyet, khong ghi de.
 
 import { useEffect, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { sessionAuthHeaders } from "@/lib/current-account"; // AUDIT1222-20261221
@@ -41,6 +43,9 @@ export default function ChannexBookings() {
   // Khach san lay tu URL khi co, khong thi dung khach san da luu theo tab.
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canSync = perms.can("channels.sync");
+  const canEdit = perms.can("channels.edit");
   const [propertyId, setPropertyId] = useState<string | null>(null);
   const [busy, setBusy] = useState<string>("");
   const [message, setMessage] = useState<string | null>(null);
@@ -64,6 +69,7 @@ export default function ChannexBookings() {
   }, [HOTEL_ID]);
 
   async function createTestBooking(variant: TestVariant = "offline") {
+    if (!canEdit) { setError("Tạo đơn test Channex cần quyền nối kênh (Admin)."); return; }
     if (!propertyId) return;
     setBusy("test:" + variant);
     setError(null);
@@ -139,6 +145,7 @@ export default function ChannexBookings() {
   }
 
   async function pullBookings() {
+    if (!canSync) { setError("Vai của bạn chỉ xem kênh bán — kéo đơn cần quyền FO Supervisor trở lên."); return; }
     if (!propertyId) return;
     setBusy("pull");
     setError(null);
@@ -191,7 +198,7 @@ export default function ChannexBookings() {
           <button
             className="cb-btn-primary"
             onClick={pullBookings}
-            disabled={busy !== ""}
+            disabled={!canSync || (busy !== "")}
             style={{ padding: "8px 14px", fontSize: 13 }}
           >
             {busy === "pull" ? "Đang kéo đơn..." : "Kéo đơn mới về PMS"}
@@ -199,7 +206,7 @@ export default function ChannexBookings() {
           <button
             className="cb-btn-ghost"
             onClick={() => createTestBooking()}
-            disabled={busy !== ""}
+            disabled={!canEdit || (busy !== "")}
             style={{ padding: "8px 14px", fontSize: 13 }}
           >
             {busy === "test:offline" ? "Đang tạo..." : "Tạo đơn test trên Channex"}
@@ -209,7 +216,7 @@ export default function ChannexBookings() {
               key={v}
               className="cb-btn-ghost"
               onClick={() => createTestBooking(v)}
-              disabled={busy !== ""}
+              disabled={!canEdit || (busy !== "")}
               style={{ padding: "8px 14px", fontSize: 13 }}
             >
               {busy === "test:" + v ? "Đang tạo..." : TEST_VARIANTS[v].btn}

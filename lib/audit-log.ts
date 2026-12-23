@@ -1,3 +1,5 @@
+// AUDIT1256-20261223 — them action role_created/updated/deleted.
+// AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 // AUDIT1243-20261222 — them action booking_dragged (keo-tha Lich phong).
 // PROPPERM2-20261221 — them action hotel_roles_updated (doi phan quyen tung toa).
 // CURR3-20261218 — them action currency_changed (doi tien te khach san).
@@ -50,7 +52,11 @@ export type AuditAction =
   | "room_moved" // khach chuyen phong giua ky tach (SPLIT1)
   | "email_sent" // EMAIL1-20261216
   | "hotel_roles_updated" // PROPPERM2-20261221: doi phan quyen nguoi dung theo tung toa
-  | "currency_changed"; // CURR3-20261218: doi tien te chinh cua khach san
+  | "currency_changed" // CURR3
+  | "property_updated"
+  | "role_created"
+  | "role_updated"
+  | "role_deleted"; // AUDIT1255 // CURR3-20261218: doi tien te chinh cua khach san
 
 export type AuditEntityType = "reservation" | "rate_price" | "room_block" | "room" | "inventory_block" | "ar_entry" | "room_hold" | "hotel";
 

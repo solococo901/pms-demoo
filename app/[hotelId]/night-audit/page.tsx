@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1256-20261223 — Xem kiem dem can night_audit.view; chot tay can night_audit.run (Supervisor tro len).
+// AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 
 // NIGHTAUDIT2-20261221 — xem checklist moi luc, chot tay sau 12h dem.
 // CASE37FIX-20261215 — bang can doi chi tinh tien phong da ghi so.
@@ -14,7 +16,7 @@ import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
 import { currentHotelId } from "@/lib/current-hotel";
-import { fetchHotelAccess, useCurrentRole } from "@/lib/current-role";
+import { fetchHotelAccess, useCurrentRole, useHotelPermissions } from "@/lib/current-role";
 import Link from "next/link";
 import { useToast } from "@/components/Toast";
 import ConfirmDialog from "@/components/ConfirmDialog";
@@ -55,6 +57,8 @@ export default function NightAuditPage() {
   const HOTEL_ID =
     typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
   const role = useCurrentRole();
+  const perms = useHotelPermissions(HOTEL_ID);
+  void role;
   const { showToast } = useToast();
   const [hotelName, setHotelName] = useState("");
   const [currency, setCurrency] = useState("VND"); // CURR3-20261218
@@ -257,7 +261,8 @@ export default function NightAuditPage() {
   const undeparted = activeRes.filter(
     (r) => r.status === "in_house" && r.checkOut === closingDate,
   );
-  const canManage = role === "admin" || hotelRole === "manager";
+  const canManage = perms.can("night_audit.run"); // AUDIT1256
+  void hotelRole;
   const pastMidnight = closingDate < todayTz;
   const canRun = canManage && pastMidnight && !running && !loading && bdLoaded && !alreadyClosedToday;
   const openBalances = activeRes.filter((r) => r.balance > 0);
@@ -284,6 +289,7 @@ export default function NightAuditPage() {
   const tbDue = tbRoom + tbServices - tbPayments - tbRefunds;
 
   async function runAudit() {
+    if (!perms.can("night_audit.run")) { showToast("Chạy kiểm đêm cần FO Supervisor trở lên (night_audit.run).", "error"); return; }
     if (!canRun || running) return;
     const ok = await askConfirm(
       `Chốt ngày làm việc ${fmtDate(closingDate)}: ghi tiền phòng dự kiến ${fmt(expectedRoom, currency)} cho ${inHouseTonight.length} đơn đang ở, rồi sang ngày ${fmtDate(addDays(closingDate, 1))}. Chỉ chốt 1 lần, không quay lại được.${unarrived.length > 0 || undeparted.length > 0 ? `\nCÒN VƯỚNG: ${unarrived.length} đơn chưa đến, ${undeparted.length} đơn chưa trả ngày ${fmtDate(closingDate)}. Chốt vẫn chạy nhưng các đơn này cần xử lý tay ngay sau đó.` : ""}`,
@@ -349,11 +355,12 @@ export default function NightAuditPage() {
     );
   }
 
+  if (!perms.loading && !perms.can("night_audit.view")) return (<div className="p-6"><h1 className="text-xl font-bold text-ink">Kiểm đêm</h1><p className="mt-4 rounded-lg bg-warning-soft px-4 py-3 text-sm">Vai của bạn không có quyền xem kiểm đêm.</p></div>);
   return (
     <div className="p-6">
       <h1 className="text-xl font-bold text-ink">Kiểm đêm {hotelName ? `— ${hotelName}` : ""}</h1>
       <p className="mt-1 text-sm text-muted">
-        Xem lúc nào cũng được, xem không chốt ngày. Chốt tay sau 12 giờ đêm (admin/quản lý tòa), tự động 2 giờ sáng giờ tòa khi VPS/cron đã bật. Chạy 1 lần/ngày.
+        Xem lúc nào cũng được, xem không chốt ngày. Chốt tay sau 12 giờ đêm (FO Supervisor trở lên), tự động 2 giờ sáng giờ tòa khi VPS/cron đã bật. Chạy 1 lần/ngày.
       </p>
 
       {setupWarning && (
@@ -387,18 +394,18 @@ export default function NightAuditPage() {
             className="cb-btn-primary px-5 py-2.5 text-sm disabled:opacity-50"
             title={
               !canManage
-                ? "Chỉ admin/quản lý tòa mới chạy được kiểm đêm"
+                ? "Chỉ FO Supervisor trở lên mới chạy được kiểm đêm"
                 : alreadyClosedToday
                   ? "Đã chốt ngày hôm nay rồi — chạy lại vào ngày mai"
                   : `Chốt ngày ${fmtDate(closingDate)}`
             }
           >
-            {running ? "Đang chạy…" : pastMidnight ? `Chạy kiểm đêm — chốt ${fmtDate(closingDate)}` : `Chốt sau 12h đêm ${fmtDate(closingDate)}`}
+            {running ? "Đang chạy…" : alreadyClosedToday ? "Đã chốt ngày hôm nay" : pastMidnight ? `Chạy kiểm đêm — chốt ${fmtDate(closingDate)}` : `Chốt sau 12h đêm ${fmtDate(closingDate)}`}
           </button>
           </div>
         </div>
-        {!canManage && <p className="mt-2 text-xs text-muted">Bạn xem được mọi lúc — chỉ admin/quản lý tòa mới bấm chốt.</p>}
-        {canManage && !pastMidnight && <p className="mt-2 text-xs text-muted">Chưa qua 12 giờ đêm nên nút chốt đang khóa; cứ xem checklist và xử lý đơn vướng trước.</p>}
+        {!canManage && <p className="mt-2 text-xs text-muted">Bạn xem được mọi lúc — chỉ FO Supervisor trở lên mới bấm chốt.</p>}
+        {canManage && !pastMidnight && !alreadyClosedToday && <p className="mt-2 text-xs text-muted">Chưa qua 12 giờ đêm nên nút chốt đang khóa; cứ xem checklist và xử lý đơn vướng trước.</p>}
       </div>
 
       {/* ---------- kiem tra truoc khi chay ---------- */}

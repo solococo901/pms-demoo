@@ -1,4 +1,7 @@
 "use client";
+// AUDIT1257-20261223 — vai chi xem mo thang URL hang loat (Ke toan): banner giai thich tung tab can quyen gi, o nhap da disabled khong con im lang.
+// AUDIT1257-20261223 — FO Supervisor KHONG sua gia hang loat: tab Gia khoa, moi duong ghi gia/hoan tac/tao goi deu chan theo rates.edit/rates.plans.
+// AUDIT1256-20261223 — Hang loat: Gia can rates.edit, Han che/dong ban can availability.stop_sell, Phong trong (chan phong) can availability.block.
 // AUDIT1251-20261222 — dong phong hang loat ca 2 loai deu tru ton + day Channex (ke ca hoan tac).
 // AUDIT1222-20261221 — xoa gia (hoan tac) giu han che: price=NULL thay vi xoa ca dong rate_prices.
 // CHANCERT5-20261221 — nhap bulk giu qua kenh/tab/che do/khoang ngay, 1 nut luu ca dot + 1 lan xep hang Channex.
@@ -19,6 +22,7 @@
 // Gia goc = gia Website; kenh khac suy ra theo % hoa hong, nhap tay la override (xoa de ve lai gia suy ra).
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useToast } from "@/components/Toast";
@@ -113,6 +117,12 @@ const DOW_ORDER = [1, 2, 3, 4, 5, 6, 0]; // T2..CN
 export default function BulkRatesPage() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canRatesEdit = perms.can("rates.edit");
+  const canPlans = perms.can("rates.plans"); // AUDIT1257: tao goi gia moi can rates.plans
+  const canStopSell = perms.can("availability.stop_sell");
+  const canBlock = perms.can("availability.block");
+  const canBulkTab = (tab: "price" | "restrictions" | "availability") => tab === "price" ? canRatesEdit : tab === "restrictions" ? canStopSell : canBlock;
   const [currency, setCurrency] = useState("VND"); // CURR1-20261218
   useEffect(() => { supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle().then(({data}) => { if (data?.currency) setCurrency(data.currency as string); }); }, [HOTEL_ID]);
 
@@ -407,6 +417,12 @@ export default function BulkRatesPage() {
 
   // ---------- Supabase: save one cell (price + restrictions giu nguyen) ----------
   async function persistCell(planId: string, date: string, price: number | null, restr?: Restriction): Promise<boolean> { // CURR2-20261218
+    // AUDIT1257: doi GIA (khac gia da luu) can rates.edit; giu nguyen gia
+    // de sua han che thi stop_sell duoc (FO Supervisor dong ban/min-stay).
+    if (!canRatesEdit && price !== (storedPricesRef.current[keyOf(planId, date)] ?? null)) {
+      setDbError("Vai của bạn không có quyền sửa giá hàng loạt (rates.edit) — chỉ Quản lý tòa/Admin. Hạn chế/đóng bán vẫn sửa được ở tab Hạn chế.");
+      return false;
+    }
     const r = restr ?? restrictionsRef.current[keyOf(planId, date)] ?? {}; // CHANCERT5
     const { error } = await supabase.from("rate_prices").upsert({
       rate_plan_id: planId,
@@ -434,12 +450,14 @@ export default function BulkRatesPage() {
   }
 
   function setPrice(planId: string, date: string, price: number) {
+    if (!canRatesEdit) return; // AUDIT1257: ke ca hoan tac gia
     const plan = plans.find((p) => p.id === planId);
     if (!plan) return;
     applyPrice(plan, date, price);
   }
 
   function clearPrice(planId: string, date: string) {
+    if (!canRatesEdit) return; // AUDIT1257: xoa gia/hoan tac can rates.edit
     const plan = (plansRef.current.length ? plansRef.current : plans).find((p) => p.id === planId);
     if (!plan) return;
     // Goi suy ra: xoa gia sua tay de o ve lai gia suy ra; goi goc: xoa gia luon.
@@ -515,6 +533,10 @@ export default function BulkRatesPage() {
   async function ensureStandardPlan(channelCode: string, roomTypeId: string): Promise<RatePlan | undefined> {
     const existing = standardPlanFor(channelCode, roomTypeId);
     if (existing) return existing;
+    if (!canPlans) { // AUDIT1257: FO Supervisor khong tu tao goi gia qua tab Han che
+      setDbError("Kênh này chưa có gói giá chuẩn — cần Quản lý tòa/Admin tạo gói trước (rates.plans).");
+      return undefined;
+    }
     const key = `${channelCode}|${roomTypeId}`;
     if (ensuringRef.current.has(key)) return undefined;
     ensuringRef.current.add(key);
@@ -581,6 +603,7 @@ export default function BulkRatesPage() {
   const targetsCurrent = targets; const channelCurrent = channel; const rangeCurrent = range; // CHANCERT5
   // ---------- luu hang loat (co tien trinh + Hoan tac) ----------
   async function saveAll(op?: Extract<StagedOp, { kind: "price" }>, batch = false): Promise<boolean> {
+    if (!canRatesEdit) { showToast("Cập nhật giá hàng loạt cần Quản lý tòa/Admin (rates.edit).", "error"); return false; }
     const targets = op?.targets ?? targetsCurrent; const channel = op?.channel ?? channelCurrent;
     const range = op?.range ?? rangeCurrent; const chName = CHANNELS.find((c) => c.code === channel)?.name ?? channel;
     if (!batch && bulkError) { showToast(bulkError, "error"); return false; }
@@ -648,6 +671,7 @@ export default function BulkRatesPage() {
   }
 
   function copyMonday(typeId: string) {
+    if (!canRatesEdit) return;
     const mon = (values[`${typeId}|1`] ?? "").trim();
     if (!mon) return;
     setValues((prev) => {
@@ -778,6 +802,7 @@ export default function BulkRatesPage() {
   }
   // Chep so phong Thu 2 sang cac ngay con lai (giong copyRestrMonday).
   function copyAvailMonday(typeId: string) {
+    if (!canBlock) return;
     const mon = (availValues[`${typeId}|1`] ?? "").trim();
     if (!mon) return;
     setAvailValues((prev) => {
@@ -789,9 +814,15 @@ export default function BulkRatesPage() {
 
   // Doi tab / doi che do thi xoa gia tri da nhap o tab/che do cu de khong luu nham.
   function switchBigTab(tab: "price" | "restrictions" | "availability") {
+    if (tab === "price" && !canRatesEdit) { showToast("Sửa giá hàng loạt cần Quản lý tòa/Admin (rates.edit). FO Supervisor chỉ đóng bán/hạn chế và chặn phòng.", "error"); return; } // AUDIT1257
     if (tab === bigTab || !stageCurrent()) return; // CHANCERT5: giu nhap vao dot
     setBigTab(tab);
   }
+  // AUDIT1257: khong co rates.edit thi khong dung o tab Gia (mac dinh cu).
+  useEffect(() => {
+    if (!perms.loading && !canRatesEdit && bigTab === "price") setBigTab(canStopSell ? "restrictions" : "availability");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [perms.loading, canRatesEdit, canStopSell]);
   function switchRestrMode(mode: RestrMode) {
     if (mode === restrMode || !stageCurrent()) return; // CHANCERT5
     setRestrMode(mode);
@@ -800,6 +831,7 @@ export default function BulkRatesPage() {
 
   // Chep so dem toi thieu Thu 2 sang cac ngay con lai (giong copyMonday cua tab Gia).
   function copyRestrMonday(typeId: string) {
+    if (!canStopSell) return;
     const mon = (restrValues[`${typeId}|1`] ?? "").trim();
     if (!mon) return;
     setRestrValues((prev) => {
@@ -811,6 +843,7 @@ export default function BulkRatesPage() {
 
   // Chep so dem toi da Thu 2 sang cac ngay con lai (giong copyRestrMonday).
   function copyMaxMonday(typeId: string) {
+    if (!canStopSell) return;
     const mon = (maxValues[`${typeId}|1`] ?? "").trim();
     if (!mon) return;
     setMaxValues((prev) => {
@@ -823,6 +856,7 @@ export default function BulkRatesPage() {
   // Chon nhanh cho CTA/CTD (giong setStopQuick): bat cho cac ngay
   // chon, tat cac ngay con lai (thay toan bo lua chon cu).
   function setBoolQuick(mode: "cta" | "ctd", kind: "all" | "weekday" | "weekend") {
+    if (!canStopSell) return;
     const dows = kind === "all" ? [0, 1, 2, 3, 4, 5, 6] : kind === "weekday" ? [1, 2, 3, 4, 5] : [0, 6];
     const apply = (prev: Record<string, "on" | "off">) => {
       const next = { ...prev };
@@ -837,6 +871,7 @@ export default function BulkRatesPage() {
 
   // Chon nhanh o dong ban cho tat ca loai phong dang chon (thay toan bo lua chon cu).
   function setStopQuick(kind: "all" | "weekday" | "weekend") {
+    if (!canStopSell) return;
     const dows = kind === "all" ? [0, 1, 2, 3, 4, 5, 6] : kind === "weekday" ? [1, 2, 3, 4, 5] : [0, 6];
     setStopValues((prev) => {
       const next = { ...prev };
@@ -955,6 +990,7 @@ export default function BulkRatesPage() {
   const restrTargetsCurrent = restrTargets; const restrModeCurrent = restrMode; // CHANCERT5
   // ---------- luu hang loat tab Han che (co Hoan tac) ----------
   async function saveRestrictions(op?: Extract<StagedOp, { kind: "restrictions" }>, batch = false): Promise<boolean> {
+    if (!canStopSell) { showToast("Đóng bán/hạn chế cần FO Supervisor trở lên (availability.stop_sell).", "error"); return false; }
     const restrTargets = op?.targets ?? restrTargetsCurrent; const channel = op?.channel ?? channelCurrent;
     const restrMode = op?.mode ?? restrModeCurrent; const range = op?.range ?? rangeCurrent;
     const chName = CHANNELS.find((c) => c.code === channel)?.name ?? channel;
@@ -1312,6 +1348,7 @@ export default function BulkRatesPage() {
   // Dong N phong / loai phong / thu: tao 1 dong room_blocks cho moi phong moi ngay.
   // Phong co khach hoac da bi chan thi bo qua (validateBlock) va bao lai o thong bao.
   async function saveAvailability(op?: Extract<StagedOp, { kind: "availability" }>, batch = false): Promise<boolean> {
+    if (!canBlock) { showToast("Chặn phòng hàng loạt cần quyền chặn phòng (FO trở lên).", "error"); return false; }
     const availTargets = op ? { list: op.targets, shortfalls: op.shortfalls } : availTargetsCurrent;
     const range = op?.range ?? rangeCurrent; const availKind = op?.availKind ?? availKindCurrent;
     if (!batch && bulkError) { showToast(bulkError, "error"); return false; }
@@ -1383,6 +1420,7 @@ export default function BulkRatesPage() {
   // CHANCERT5: chuyen nhap hien tai vao dot khi doi kenh/tab/che do/khoang
   // ngay/loai phong — khong xoa nhap, 1 nut Cap nhat luu ca dot 1 lan.
   function currentOp(): StagedOp | null {
+    if (!canBulkTab(bigTab)) return null;
     if (bigTab === "price" && targets.length) return { kind: "price", channel, range: { ...range }, targets: [...targets] };
     if (bigTab === "restrictions" && restrTargets.length) return { kind: "restrictions", channel, mode: restrMode, range: { ...range }, targets: [...restrTargets] };
     if (bigTab === "availability" && availTargets.list.length) return { kind: "availability", range: { ...range }, targets: [...availTargets.list], shortfalls: [...availTargets.shortfalls], availKind };
@@ -1410,6 +1448,9 @@ export default function BulkRatesPage() {
     if (bulkError) { showToast(bulkError, "error"); return; }
     const cur = currentOp(); const ops = cur ? [...stagedOps, cur] : [...stagedOps];
     if (!ops.length || saving) return;
+    // AUDIT1257: dot da xep co phan gia ma vai hien tai khong co rates.edit
+    // (doi vai giua phien) thi chan ca dot, giu nguyen de Admin xu li.
+    if (!canRatesEdit && ops.some((op) => op.kind === "price")) { showToast("Đợt này có phần sửa giá hàng loạt — cần Quản lý tòa/Admin (rates.edit).", "error"); return; }
     setSaving(true); setProgress(0);
     beginChannexQueueBatch(); // CHANCERT5: chi xep hang 1 lan sau ca dot
     let ok = true;
@@ -1442,18 +1483,27 @@ export default function BulkRatesPage() {
           </Link>
           <h1 className="mt-1 flex items-center gap-1.5 text-xl font-bold text-ink"><IconZap className="h-5 w-5" /> Cập nhật giá hàng loạt</h1>
         </div>
-        <button onClick={() => void saveBulkAll()} disabled={saving || !!bulkError || (bigTab === "price" ? priceMinus.minusAttempt : bigTab === "availability" ? availMinus.minusAttempt : restrMinus.minusAttempt) || (stagedCellCount + currentCellCount === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
+        <button onClick={() => void saveBulkAll()} disabled={saving || !!bulkError || (!canBulkTab(bigTab) && stagedOps.length === 0) || (bigTab === "price" ? priceMinus.minusAttempt : bigTab === "availability" ? availMinus.minusAttempt : restrMinus.minusAttempt) || (stagedCellCount + currentCellCount === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
           {saving ? `Đang lưu… ${progress}%` : "Cập nhật"}
         </button>
       </div>
 
+      {!perms.loading && (!canRatesEdit || !canStopSell || !canBlock) && (
+        <div className="mt-3 rounded-lg bg-warning-soft px-3 py-2 text-sm text-ink">
+          <b>{!canRatesEdit && !canStopSell && !canBlock ? "Chỉ xem:" : "Quyền của bạn ở tòa này:"}</b> vai {perms.roleName || "hiện tại"}
+          {!canRatesEdit && " không sửa được tab Giá (cần Quản lý tòa/Admin — rates.edit)"}
+          {!canStopSell && `${!canRatesEdit ? ";" : ""} không sửa được tab Hạn chế/đóng bán (cần FO Supervisor trở lên — availability.stop_sell)`}
+          {!canBlock && `${!canRatesEdit || !canStopSell ? ";" : ""} không sửa được tab Phòng trống/chặn phòng (cần quyền chặn phòng — availability.block)`}
+          . Các ô thuộc phần không có quyền đã khóa.
+        </div>
+      )}
       {dbError && <div className="mt-3 rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger">{dbError}</div>}
       {bulkError && <div className="mt-3 rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger">{bulkError}</div>} {/* NOMINUS2-20261217 */}
 
       {/* Tab lon — ca 3 tab sua ngay trong trang nay, khong con tab nao nhay sang trang khac */}
       <div className="mt-4 grid grid-cols-3 border-b border-line text-center text-sm font-semibold">
         <button onClick={() => switchBigTab("availability")} className={bigTab === "availability" ? "border-b-2 border-primary pb-2 text-primary" : "pb-2 text-muted hover:text-ink"}>Phòng trống</button>
-        <button onClick={() => switchBigTab("price")} className={bigTab === "price" ? "border-b-2 border-primary pb-2 text-primary" : "pb-2 text-muted hover:text-ink"}>Giá</button>
+        <button onClick={() => switchBigTab("price")} disabled={!canRatesEdit} title={canRatesEdit ? undefined : "Sửa giá hàng loạt cần Quản lý tòa/Admin"} className={`${bigTab === "price" ? "border-b-2 border-primary pb-2 text-primary" : "pb-2 text-muted hover:text-ink"} disabled:cursor-not-allowed disabled:opacity-50`}>Giá{canRatesEdit ? "" : " (chỉ Quản lý/Admin)"}</button> {/* AUDIT1257 */}
         <button onClick={() => switchBigTab("restrictions")} className={bigTab === "restrictions" ? "border-b-2 border-primary pb-2 text-primary" : "pb-2 text-muted hover:text-ink"}>Hạn chế</button>
       </div>
 
@@ -1564,16 +1614,16 @@ export default function BulkRatesPage() {
           </label>
           {restrMode === "stop_sell" && (
             <span className="flex items-center gap-3 text-xs">
-              <button onClick={() => setStopQuick("all")} className="font-semibold text-primary hover:underline">Tất cả các ngày</button>
-              <button onClick={() => setStopQuick("weekday")} className="font-semibold text-primary hover:underline">Chỉ ngày thường (T2–T6)</button>
-              <button onClick={() => setStopQuick("weekend")} className="font-semibold text-primary hover:underline">Chỉ cuối tuần (T7, CN)</button>
+              <button disabled={!canStopSell} onClick={() => setStopQuick("all")} className="font-semibold text-primary hover:underline">Tất cả các ngày</button>
+              <button disabled={!canStopSell} onClick={() => setStopQuick("weekday")} className="font-semibold text-primary hover:underline">Chỉ ngày thường (T2–T6)</button>
+              <button disabled={!canStopSell} onClick={() => setStopQuick("weekend")} className="font-semibold text-primary hover:underline">Chỉ cuối tuần (T7, CN)</button>
             </span>
           )}
           {(restrMode === "cta" || restrMode === "ctd") && (
             <span className="flex items-center gap-3 text-xs">
-              <button onClick={() => setBoolQuick(restrMode, "all")} className="font-semibold text-primary hover:underline">Tất cả các ngày</button>
-              <button onClick={() => setBoolQuick(restrMode, "weekday")} className="font-semibold text-primary hover:underline">Chỉ ngày thường (T2–T6)</button>
-              <button onClick={() => setBoolQuick(restrMode, "weekend")} className="font-semibold text-primary hover:underline">Chỉ cuối tuần (T7, CN)</button>
+              <button disabled={!canStopSell} onClick={() => setBoolQuick(restrMode, "all")} className="font-semibold text-primary hover:underline">Tất cả các ngày</button>
+              <button disabled={!canStopSell} onClick={() => setBoolQuick(restrMode, "weekday")} className="font-semibold text-primary hover:underline">Chỉ ngày thường (T2–T6)</button>
+              <button disabled={!canStopSell} onClick={() => setBoolQuick(restrMode, "weekend")} className="font-semibold text-primary hover:underline">Chỉ cuối tuần (T7, CN)</button>
             </span>
           )}
         </div>
@@ -1588,7 +1638,7 @@ export default function BulkRatesPage() {
         <div className="mt-4 flex flex-wrap items-center gap-5 text-sm">
           <label className="flex items-center gap-2">
             <span className="font-bold text-ink">Đóng phòng dạng</span>
-            <select value={availKind} onChange={(e) => setAvailKind(e.target.value as "out_of_order" | "out_of_service")} className={`${inputCls} text-sm`} disabled={saving}>
+            <select value={availKind} onChange={(e) => setAvailKind(e.target.value as "out_of_order" | "out_of_service")} className={`${inputCls} text-sm`} disabled={!canBlock || (saving)}>
               <option value="out_of_order">Blocked Dates · Phòng hỏng (trừ tồn, đẩy lên kênh)</option>
               <option value="out_of_service">Out of Service · Tạm đóng (trừ tồn, đẩy lên kênh)</option>
             </select>
@@ -1629,7 +1679,7 @@ export default function BulkRatesPage() {
               <div className="flex items-start gap-2">
                 <button
                   onClick={() => copyMonday(type.id)}
-                  disabled={saving || !(values[`${type.id}|1`] ?? "").trim()}
+                  disabled={!canRatesEdit || (saving || !(values[`${type.id}|1`] ?? "").trim())}
                   className="mt-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded bg-primary text-white disabled:opacity-40"
                   title="Chép giá Thứ 2 sang các ngày còn lại trong hàng này"
                 >
@@ -1651,7 +1701,7 @@ export default function BulkRatesPage() {
                           const v = moneyInputText(e.target.value, currency);
                           setValues((prev) => ({ ...prev, [`${type.id}|${dow}`]: v }));
                         }}
-                        disabled={saving}
+                        disabled={!canRatesEdit || (saving)}
                         placeholder="—"
                         aria-invalid={cellBad}
                         className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums ${cellBad ? "border-danger focus:border-danger" : ""}`}
@@ -1685,7 +1735,7 @@ export default function BulkRatesPage() {
                   <div className="flex items-start gap-2">
                     <button
                       onClick={() => copyRestrMonday(type.id)}
-                      disabled={saving || !(restrValues[`${type.id}|1`] ?? "").trim()}
+                      disabled={!canStopSell || (saving || !(restrValues[`${type.id}|1`] ?? "").trim())}
                       className="mt-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded bg-primary text-white disabled:opacity-40"
                       title="Chép số đêm Thứ 2 sang các ngày còn lại trong hàng này"
                     >
@@ -1708,7 +1758,7 @@ export default function BulkRatesPage() {
                               const v = unsignedIntegerText(e.target.value);
                               setRestrValues((prev) => ({ ...prev, [`${type.id}|${dow}`]: v }));
                             }}
-                            disabled={saving}
+                            disabled={!canStopSell || (saving)}
                             placeholder="—"
                             aria-invalid={cellBad}
                             className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums ${cellBad ? "border-danger focus:border-danger" : ""}`}
@@ -1729,7 +1779,7 @@ export default function BulkRatesPage() {
                   <div className="flex items-start gap-2">
                     <button
                       onClick={() => copyMaxMonday(type.id)}
-                      disabled={saving || !(maxValues[`${type.id}|1`] ?? "").trim()}
+                      disabled={!canStopSell || (saving || !(maxValues[`${type.id}|1`] ?? "").trim())}
                       className="mt-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded bg-primary text-white disabled:opacity-40"
                       title="Chép số đêm Thứ 2 sang các ngày còn lại trong hàng này"
                     >
@@ -1752,7 +1802,7 @@ export default function BulkRatesPage() {
                               const v = unsignedIntegerText(e.target.value);
                               setMaxValues((prev) => ({ ...prev, [`${type.id}|${dow}`]: v }));
                             }}
-                            disabled={saving}
+                            disabled={!canStopSell || (saving)}
                             placeholder="—"
                             aria-invalid={cellBad}
                             className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums ${cellBad ? "border-danger focus:border-danger" : ""}`}
@@ -1785,7 +1835,7 @@ export default function BulkRatesPage() {
                               return next;
                             });
                           }}
-                          disabled={saving}
+                          disabled={!canStopSell || (saving)}
                           className="w-full rounded-lg border border-line bg-surface px-1 py-1.5 text-xs font-semibold text-ink"
                         >
                           <option value="keep">Giữ nguyên</option>
@@ -1821,7 +1871,7 @@ export default function BulkRatesPage() {
                               return next;
                             });
                           }}
-                          disabled={saving}
+                          disabled={!canStopSell || (saving)}
                           className="w-full rounded-lg border border-line bg-surface px-1 py-1.5 text-xs font-semibold text-ink"
                         >
                           <option value="keep">Giữ nguyên</option>
@@ -1859,7 +1909,7 @@ export default function BulkRatesPage() {
               <div className="flex items-start gap-2">
                 <button
                   onClick={() => copyAvailMonday(type.id)}
-                  disabled={saving || !(availValues[`${type.id}|1`] ?? "").trim()}
+                  disabled={!canBlock || (saving || !(availValues[`${type.id}|1`] ?? "").trim())}
                   className="mt-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded bg-primary text-white disabled:opacity-40"
                   title="Chép số phòng Thứ 2 sang các ngày còn lại trong hàng này"
                 >
@@ -1883,7 +1933,7 @@ export default function BulkRatesPage() {
                           const n = v === "" || isNegativeMoneyText(v) ? v : String(Math.min(Number(v), total));
                           setAvailValues((prev) => ({ ...prev, [`${type.id}|${dow}`]: n }));
                         }}
-                        disabled={saving || total === 0}
+                        disabled={!canBlock || (saving || total === 0)}
                         placeholder="—"
                         aria-invalid={cellBad}
                         className={`${inputCls} w-full text-right text-sm font-semibold tabular-nums ${cellBad ? "border-danger focus:border-danger" : ""}`}
@@ -1926,7 +1976,7 @@ export default function BulkRatesPage() {
             </span>
           )
         )}
-        <button onClick={() => void saveBulkAll()} disabled={saving || !!bulkError || (bigTab === "price" ? priceMinus.minusAttempt : bigTab === "availability" ? availMinus.minusAttempt : restrMinus.minusAttempt) || (stagedCellCount + currentCellCount === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
+        <button onClick={() => void saveBulkAll()} disabled={saving || !!bulkError || (!canBulkTab(bigTab) && stagedOps.length === 0) || (bigTab === "price" ? priceMinus.minusAttempt : bigTab === "availability" ? availMinus.minusAttempt : restrMinus.minusAttempt) || (stagedCellCount + currentCellCount === 0)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
           {saving ? `Đang lưu… ${progress}%` : "Cập nhật"}
         </button>
       </div>

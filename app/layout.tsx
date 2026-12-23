@@ -1,3 +1,7 @@
+// AUDIT1261-20261224 — dang tai quyen khong hien tieu de cam; loi doc quyen co nut thu lai, khong ket luan khong quyen.
+// AUDIT1258-20261224 — /chain la trang chuoi rieng (khong phai ma toa): loai khoi urlHotel, dung doc lap nhu /hotels, menu Bao cao chuoi hien khi Admin hoac co reports.chain o bat ki toa nao.
+// AUDIT1257-20261223 — doi khach san + trang du phong khi bi chan deu theo landingRouteForPermissions; toast quyen chi 1 lan cho 1 duong dan; Cài đặt: Admin (toan he) hoac email.settings cua toa, khong con settings.edit.
+// AUDIT1256-20261223 — menu + duong dan theo quyen cua vai o tung toa.
 // AUDIT1222-20261221 — staff go thang trang admin (audit/property/settings...) thi toast + chuyen ve Lich phong, khong ve trang do ke ca luc dang kiem quyen; /print khong phai ma toa nen staff in folio khong bi day ve danh sach.
 // EMAIL2-20261216 — bo tra phong nhanh khoi khung app.
 "use client";
@@ -79,7 +83,9 @@ import { supabase } from "@/lib/supabase";
 import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId, DEFAULT_HOTEL_ID, HOTEL_STORAGE_KEY, rememberHotel } from "@/lib/current-hotel";
-import { useCurrentRole, useHotelRole } from "@/lib/current-role"; // PROPPERM1-20261221
+import { fetchHotelAccess, hasChainAccess, permissionsForHotel, useCurrentRole, useHotelRole, useHotelPermissions } from "@/lib/current-role"; // AUDIT1258-20261224
+import { landingRouteForPermissions } from "@/lib/permissions";
+import type { PermissionKey } from "@/lib/permissions";
 
 // Left menu items. To add/remove a menu item, edit only this list.
 // adminOnly = chi quan tri vien thay (nhan vien bi an + chan duong dan).
@@ -87,27 +93,28 @@ import { useCurrentRole, useHotelRole } from "@/lib/current-role"; // PROPPERM1-
 // Nhom "Van hanh" len dau (viec hang ngay cua le tan), roi moi den
 // "Thiet lap khach san" (chi admin) va "Quan li". Tao khach san thi
 // lam o trang Danh sach (nut "+ Them khach san"), khong nam trong menu nay.
-const MENU = [
-  { label: "Tổng quan", href: "/dashboard", icon: "dashboard", group: "Vận hành" },
-  { label: "Lịch phòng", href: "/calendar", icon: "calendar", group: "Vận hành" },
-  { label: "Đặt phòng", href: "/reservations", icon: "reservations", group: "Vận hành" },
-  { label: "Buồng phòng", href: "/housekeeping", icon: "housekeeping", group: "Vận hành" },
-  { label: "Khách hàng", href: "/guests", icon: "user", group: "Vận hành" },
-  { label: "Sổ phải thu", href: "/receivables", icon: "wallet", group: "Vận hành" },
-  { label: "Kiểm đêm", href: "/night-audit", icon: "moon", group: "Vận hành" },
-  { label: "Thông tin khách sạn", href: "/property", icon: "hotel", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Accommodations", href: "/room-types", icon: "bed", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Lịch giá", href: "/rates", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Giá gốc (Base Rate)", href: "/rates/base", icon: "rates", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Giá kênh bán", href: "/rates/ota", icon: "channels", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Kênh bán", href: "/channels", icon: "channels", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Chặn phòng & Đóng bán", href: "/inventory", icon: "archive", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Cấu hình vận hành", href: "/hotel-config", icon: "tune", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Finance", href: "/finance", icon: "wallet", group: "Thiết lập khách sạn", adminOnly: true },
-  { label: "Báo cáo", href: "/reports", icon: "reports", group: "Quản lí", adminOnly: true },
-  { label: "Nhật ký thao tác", href: "/audit", icon: "reservations", group: "Quản lí", adminOnly: true },
-  { label: "Người dùng", href: "/settings/users", icon: "user", group: "Quản lí", adminOnly: true },
-  { label: "Cài đặt", href: "/settings", icon: "settings", group: "Quản lí", adminOnly: true },
+const MENU: { label: string; href: string; permission: PermissionKey; icon: string; group: string; absolute?: boolean }[] = [ // AUDIT1258: absolute = duong dan rieng, khong ghep ma toa
+  { label: "Tổng quan", href: "/dashboard", permission: "dashboard.view", icon: "dashboard", group: "Vận hành" },
+  { label: "Lịch phòng", href: "/calendar", permission: "reservations.view", icon: "calendar", group: "Vận hành" },
+  { label: "Đặt phòng", href: "/reservations", permission: "reservations.view", icon: "reservations", group: "Vận hành" },
+  { label: "Buồng phòng", href: "/housekeeping", permission: "housekeeping.view", icon: "housekeeping", group: "Vận hành" },
+  { label: "Khách hàng", href: "/guests", permission: "guests.view", icon: "user", group: "Vận hành" },
+  { label: "Sổ phải thu", href: "/receivables", permission: "receivables.view", icon: "wallet", group: "Vận hành" },
+  { label: "Kiểm đêm", href: "/night-audit", permission: "night_audit.view", icon: "moon", group: "Vận hành" },
+  { label: "Thông tin khách sạn", href: "/property", permission: "property.view", icon: "hotel", group: "Thiết lập khách sạn" },
+  { label: "Accommodations", href: "/room-types", permission: "property.view", icon: "bed", group: "Thiết lập khách sạn" },
+  { label: "Lịch giá", href: "/rates", permission: "rates.view", icon: "rates", group: "Thiết lập khách sạn" },
+  { label: "Giá gốc (Base Rate)", href: "/rates/base", permission: "rates.view", icon: "rates", group: "Thiết lập khách sạn" },
+  { label: "Giá kênh bán", href: "/rates/ota", permission: "rates.view", icon: "channels", group: "Thiết lập khách sạn" },
+  { label: "Kênh bán", href: "/channels", permission: "channels.view", icon: "channels", group: "Thiết lập khách sạn" },
+  { label: "Chặn phòng & Đóng bán", href: "/inventory", permission: "availability.block", icon: "archive", group: "Thiết lập khách sạn" },
+  { label: "Cấu hình vận hành", href: "/hotel-config", permission: "settings.edit", icon: "tune", group: "Thiết lập khách sạn" },
+  { label: "Finance", href: "/finance", permission: "settings.edit", icon: "wallet", group: "Thiết lập khách sạn" },
+  { label: "Báo cáo", href: "/reports", permission: "reports.view", icon: "reports", group: "Quản lí" },
+  { label: "Báo cáo chuỗi", href: "/chain", permission: "reports.chain", icon: "reports", group: "Quản lí", absolute: true }, // AUDIT1258-20261224
+  { label: "Nhật ký thao tác", href: "/audit", permission: "audit.view", icon: "reservations", group: "Quản lí" },
+  { label: "Người dùng", href: "/settings/users", permission: "users.manage", icon: "user", group: "Quản lí" },
+  { label: "Cài đặt", href: "/settings", permission: "email.settings", icon: "settings", group: "Quản lí" }, // AUDIT1257: PM vao sua mau email toa minh; phan toan he chi Admin trong trang
 ];
 const MENU_GROUPS = ["Vận hành", "Thiết lập khách sạn", "Quản lí"];
 
@@ -144,9 +151,15 @@ function MenuIcon({ name }: { name: string }) {
 // Cac duong dan chi admin duoc vao (staff go thang cung bi chan).
 // "/hotels/" (co dau / cuoi) chi chan trang con /hotels/[id] — trang
 // danh sach /hotels mo cho ca nhan vien de chon khach san lam viec.
-const ADMIN_ROUTES = ["/hotels/", "/rates", "/channels", "/reports", "/settings", "/audit", "/property", "/finance", "/inventory", "/hotel-config", "/room-types", "/hotel-info", "/hotel-photos"]; // AUDIT1222-20261221
-// Muc thu 2 cua duong dan khu lam viec /<toa>/<muc> chi admin duoc vao (AUDIT1222-20261221: bo sung audit + hotel-info/hotel-photos con thieu).
-const ADMIN_WS_SUBS = ["rates", "channels", "reports", "settings", "audit", "property", "hotel-config", "hotel-info", "hotel-photos", "room-types", "rate-plans", "inventory", "finance"];
+const ROUTE_PERMISSIONS: Record<string, PermissionKey | PermissionKey[]> = { // AUDIT1257: mang = chi can 1 quyen
+  dashboard: "dashboard.view", calendar: "reservations.view", reservations: "reservations.view",
+  housekeeping: "housekeeping.view", guests: "guests.view", receivables: "receivables.view",
+  "night-audit": "night_audit.view", property: "property.view", "room-types": "property.view",
+  "rate-plans": "rates.plans", rates: "rates.view", channels: "channels.view",
+  inventory: "availability.block", "hotel-config": "settings.edit", finance: "settings.edit",
+  reports: "reports.view", audit: "audit.view", settings: ["settings.global", "email.settings"], // AUDIT1257
+  "hotel-info": "property.view", "hotel-photos": "property.view",
+};
 
 // Bell helpers: ngày "hôm nay" theo giờ máy lễ tân. Chỉ tính sau khi
 // mount (xem Shell) để server/client không lệch nhau vì múi giờ.
@@ -160,44 +173,55 @@ const bellFmtMoney = (n: number, currency = "VND") => formatMoneyExact(n, curren
 
 function HotelSwitcher() {
   const [hotels, setHotels] = useState<{ id: string; name: string }[]>([]);
+  const [access, setAccess] = useState<Awaited<ReturnType<typeof fetchHotelAccess>> | null>(null);
   const pathname = usePathname();
   // Ten khach san doc thang tu URL (doan dau tien), tru cac duong dan he
   // thong — de nut chon luon hien dung khach san cua URL hien tai.
   // Trang cu /hotels/[id]... thi ma la doan thu hai.
   const seg = (pathname ?? "").split("/");
-  const urlHotel = seg[1] && !["hotels", "login", "booking", "print"].includes(seg[1]) ? seg[1] : undefined; // AUDIT1222-20261221
+  const urlHotel = seg[1] && !["hotels", "login", "booking", "print", "chain"].includes(seg[1]) ? seg[1] : undefined; // AUDIT1222-20261221
   const detailHotel = seg[1] === "hotels" && seg[2] ? seg[2] : undefined;
   const pageHotel = urlHotel ?? detailHotel;
   // Khoi tao bang gia tri mac dinh (giong phia server), roi moi doc
   // khach san da luu sau khi mount — tranh hydration mismatch.
   const [current, setCurrent] = useState(DEFAULT_HOTEL_ID);
+  const { showToast } = useToast(); // AUDIT1257-20261223
   useEffect(() => {
     setCurrent(currentHotelId());
   }, []);
   useEffect(() => {
-    supabase
-      .from("hotels")
-      .select("id, name")
-      .order("name")
-      .then(({ data }) => {
-        if (data && data.length > 0) setHotels(data);
-      });
+    Promise.all([
+      supabase.from("hotels").select("id, name").order("name"),
+      fetchHotelAccess(),
+    ]).then(([{ data }, hotelAccess]) => {
+      setAccess(hotelAccess);
+      const rows = data ?? [];
+      setHotels(hotelAccess.globalRole === "admin" || !hotelAccess.migrated
+        ? rows : rows.filter((h) => !!hotelAccess.grants[h.id]));
+    });
   }, []);
   return (
     <select
       value={pageHotel ?? current}
       onChange={(e) => {
         const next = e.target.value;
-        rememberHotel(next);
-        setCurrent(next);
         // Doi khach san thi luon ve trang Tong quan cua khach san moi
         // truoc (nap lai toan bo de moi module doc lai khach san).
         // (Truoc day giu nguyen trang dang mo — vd dang o Lich phong
         // thi sang Lich phong cua khach san moi — anh muon ve Tong
         // quan truoc.)
         if (urlHotel || detailHotel) {
-          window.location.href = `/${next}/dashboard`;
+          const dest = access ? landingRouteForPermissions(permissionsForHotel(access, next)) : null;
+          if (!dest) {
+            showToast("Vai trò của bạn ở khách sạn này chưa có trang nào được phép mở. Nhờ Admin sửa vai trò ở trang Người dùng.", "error");
+            return;
+          }
+          rememberHotel(next);
+          setCurrent(next);
+          window.location.href = `/${next}/${dest}`;
         } else {
+          rememberHotel(next);
+          setCurrent(next);
           window.location.reload();
         }
       }}
@@ -249,7 +273,7 @@ function Shell({ children }: { children: ReactNode }) {
   // /hotels/[id] thi ma la doan thu hai; o noi khac thi dung gia tri
   // da luu theo tab.
   const seg = (pathname ?? "").split("/");
-  const urlHotel = seg[1] && !["hotels", "login", "booking", "print"].includes(seg[1]) ? seg[1] : undefined; // AUDIT1222-20261221: /print/folio/... khong phai toa "print"
+  const urlHotel = seg[1] && !["hotels", "login", "booking", "print", "chain"].includes(seg[1]) ? seg[1] : undefined; // AUDIT1222-20261221: /print/folio/... khong phai toa "print"
   const detailHotel = seg[1] === "hotels" && seg[2] ? seg[2] : undefined;
   const pageHotel = urlHotel ?? detailHotel;
   const [storedHotel, setStoredHotel] = useState(DEFAULT_HOTEL_ID);
@@ -266,14 +290,23 @@ function Shell({ children }: { children: ReactNode }) {
   const menuHotel = urlHotel ?? detailHotel ?? storedHotel;
   // PROPPERM1-20261221: vai tro theo toa dang mo; "none" = chua duoc gan toa nay.
   const hotelRole = useHotelRole(pageHotel);
+  const hotelPerms = useHotelPermissions(pageHotel ?? menuHotel);
+  const permissionKey = hotelPerms.permissions.join("|");
   const { showToast } = useToast();
+  const noGrantToastRef = useRef("");
   useEffect(() => {
     if (pageHotel && hotelRole === "none") {
-      showToast("Bạn chưa được phân quyền vào khách sạn này. Nhờ quản trị viên gán quyền ở trang Người dùng.", "error");
+      // Chi toast 1 lan cho 1 duong dan — effect chay lai khong xep chong toast.
+      if (noGrantToastRef.current !== pathname) {
+        noGrantToastRef.current = pathname ?? "";
+        showToast("Bạn chưa được phân quyền vào khách sạn này. Nhờ quản trị viên gán quyền ở trang Người dùng.", "error");
+      }
       router.replace("/hotels");
+    } else {
+      noGrantToastRef.current = "";
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pageHotel, hotelRole]);
+  }, [pageHotel, hotelRole, pathname]);
 
   // So phong chua don xong (Chua don + Dang don) de hien huy hieu tren
   // nut Buong phong o thanh tren (HKBOARD1) + so viec trong chuong.
@@ -295,7 +328,7 @@ function Shell({ children }: { children: ReactNode }) {
     window.addEventListener("focus", loadDirtyCount);
     return () => window.removeEventListener("focus", loadDirtyCount);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [menuHotel, pathname]);
+  }, [menuHotel, pathname, permissionKey]);
 
   // ----- BELL1: thong bao that cho chuong tren thanh tren -----
   // "Hôm nay" chỉ tính sau khi mount — render ở server mà gọi
@@ -335,7 +368,7 @@ function Shell({ children }: { children: ReactNode }) {
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const runSearch = (q: string) => {
     const query = q.trim();
-    if (query.length < 2 || !menuHotel) { setSearchBookings([]); setSearchGuests([]); setSearching(false); return; }
+    if (query.length < 2 || !menuHotel || !hotelPerms.can("reservations.view")) { setSearchBookings([]); setSearchGuests([]); setSearching(false); return; }
     const safe = ["%", "(", ")", ",", '"', "\\"].reduce((acc, ch) => acc.split(ch).join(""), query);
     const digits = query.replace(/\D/g, "");
     const resOr = [`guest_name.ilike.%${safe}%`, `guest_phone.ilike.%${safe}%`, `id.ilike.%${safe}%`];
@@ -358,7 +391,7 @@ function Shell({ children }: { children: ReactNode }) {
     searchTimer.current = setTimeout(() => runSearch(searchQuery), 300);
     return () => { if (searchTimer.current) clearTimeout(searchTimer.current); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchQuery]);
+  }, [searchQuery, permissionKey, menuHotel]);
   const openSearchBooking = (id: string) => {
     setSearchOpen(false); setSearchQuery("");
     router.push(`/${menuHotel}/reservations/${id}`);
@@ -371,7 +404,7 @@ function Shell({ children }: { children: ReactNode }) {
   const [bellCurrency, setBellCurrency] = useState("VND"); // CURR3-20261218
   const [bellError, setBellError] = useState(false);
   const loadBellItems = () => {
-    if (!menuHotel) return;
+    if (!menuHotel || !hotelPerms.can("reservations.view")) { setBellItems([]); return; }
     setBellLoading(true);
     setBellError(false);
     (async () => {
@@ -414,7 +447,7 @@ function Shell({ children }: { children: ReactNode }) {
     window.addEventListener("focus", loadBellItems);
     return () => window.removeEventListener("focus", loadBellItems);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [menuHotel]);
+  }, [menuHotel, permissionKey]);
   // BELL1: việc chưa làm hôm nay = khách đến chưa nhận phòng + khách đi
   // chưa trả phòng + đơn chờ duyệt (mọi ngày đến) + phòng chưa dọn.
   // Ky tach doan: khach den chi doan dau, khach di chi doan cuoi (doan sau
@@ -476,6 +509,7 @@ function Shell({ children }: { children: ReactNode }) {
     if (
       pathname !== "/" &&
       pathname !== "/hotels" &&
+      pathname !== "/chain" && // AUDIT1258-20261224: bao cao chuoi khong can chon toa truoc
       pathname !== "/login" &&
       !(pathname ?? "").startsWith("/print") &&
       !window.sessionStorage.getItem(HOTEL_STORAGE_KEY)
@@ -495,21 +529,35 @@ function Shell({ children }: { children: ReactNode }) {
   // vao dau duong dan.
   const menuItems = MENU.map((i) => ({
     ...i,
-    href: i.href === "/" ? "/" : `/${menuHotel}${i.href}`,
+    href: i.absolute || i.href === "/" ? i.href : `/${menuHotel}${i.href}`, // AUDIT1258-20261224
   }));
-  const visibleMenu = menuItems.filter((i) => !("adminOnly" in i && i.adminOnly) || (pageHotel ? hotelRole === "admin" : role === "admin")); // PROPPERM1-20261221
+  // AUDIT1258-20261224: Bao cao chuoi hien khi Admin hoac duoc cap
+  // reports.chain o BAT KI toa nao (khong chi toa dang mo).
+  const [chainAccess, setChainAccess] = useState(false);
+  useEffect(() => {
+    let on = true;
+    fetchHotelAccess().then((a) => { if (on) setChainAccess(hasChainAccess(a)); }).catch(() => undefined);
+    return () => { on = false; };
+  }, [role]);
+  const visibleMenu = menuItems.filter((i) => i.href === "/chain"
+    ? chainAccess || hotelPerms.can("reports.chain")
+    : i.href.endsWith("/settings")
+    ? hotelPerms.canAny("settings.global", "email.settings") // AUDIT1257
+    : hotelPerms.can(i.permission as PermissionKey));
   // Chan staff o ca 2 dang duong dan: khu lam viec /<ten-khach-san>/<muc>
   // (xet muc thu 2 cua duong dan) va dang cu /hotels/[id] (xet tien to).
   const wsSub = urlHotel ? (pathname ?? "").split("/")[2] : undefined;
   // AUDIT1222-20261221: trang admin + staff go thang URL -> toast + chuyen
   // ve Lich phong cua toa do; luc chua biet vai tro thi chua ve trang con
   // (tranh trang audit/property/settings kip tai du lieu roi moi bi chan).
-  const effectiveRole = pageHotel ? hotelRole : role;
-  const isAdminRoute = wsSub
-    ? ADMIN_WS_SUBS.includes(wsSub)
-    : ADMIN_ROUTES.some((r) => (pathname ?? "").startsWith(r));
-  const blockedForStaff = effectiveRole === "staff" && isAdminRoute;
-  const adminRoutePending = isAdminRoute && effectiveRole === null;
+  const routePermission = wsSub ? ROUTE_PERMISSIONS[wsSub] : detailHotel ? "property.view" as PermissionKey : undefined;
+  const isUsersRoute = (pathname ?? "").includes("/settings/users");
+  const permissionError = !!pageHotel && !hotelPerms.loading && !!hotelPerms.error && (!!routePermission || isUsersRoute);
+  const blockedForStaff = !!pageHotel && !hotelPerms.loading && !hotelPerms.error && hotelRole !== "none" && hotelRole !== null &&
+    ((isUsersRoute && role !== null && role !== "admin") || (!!routePermission && !(Array.isArray(routePermission) ? hotelPerms.canAny(...routePermission) : hotelPerms.can(routePermission)))); // AUDIT1261
+  const adminRoutePending = !!pageHotel && hotelPerms.loading && (!!routePermission || isUsersRoute);
+  const landingRoute = landingRouteForPermissions(hotelPerms.permissions);
+  const fallbackPath = pageHotel && landingRoute ? `/${pageHotel}/${landingRoute}` : "/hotels";
   const staffRedirectRef = useRef("");
   useEffect(() => {
     if (!blockedForStaff || !pathname) {
@@ -518,9 +566,9 @@ function Shell({ children }: { children: ReactNode }) {
     }
     if (staffRedirectRef.current === pathname) return;
     staffRedirectRef.current = pathname;
-    showToast("Trang này dành cho quản trị viên. Bạn đã được chuyển về Lịch phòng.", "error");
-    router.replace(pageHotel ? `/${pageHotel}/calendar` : "/hotels");
-  }, [blockedForStaff, pathname, pageHotel, router, showToast]);
+    showToast("Vai trò của bạn ở khách sạn này không có quyền vào trang đó.", "error");
+    if (fallbackPath !== pathname) router.replace(fallbackPath);
+  }, [blockedForStaff, pathname, pageHotel, fallbackPath, router, showToast]);
 
   // Dropdown menu: moi nhom tu dong/mo doc lap — an tieu de thi mo,
   // an them lan nua thi dong, khong tu dong dong nhom khac, khong
@@ -562,7 +610,7 @@ function Shell({ children }: { children: ReactNode }) {
   // app (thanh tren, menu day) — nhung van qua cong kiem tra dang
   // nhap. Khong kem ChannexOutbox: chip trang thai dong bo la phan
   // cua khung app, khong thuoc trang nay.
-  if (pathname === "/" || pathname === "/hotels") {
+  if (pathname === "/" || pathname === "/hotels" || pathname === "/chain") { // AUDIT1258-20261224
     return (
       <AuthGate>
         <main className="mx-auto min-h-screen w-[90%] bg-[var(--nui-bg)] px-6 pb-2.5 pt-6"><PageTransition>{children}</PageTransition></main>
@@ -687,8 +735,8 @@ function Shell({ children }: { children: ReactNode }) {
             <HotelSwitcher />
 
             {/* Pill search — SEARCH8: go ten khach / sdt / ma don, hien toi da 8 goi y */}
-            {searchOpen && <div className="fixed inset-0 z-40" onClick={() => setSearchOpen(false)} />}
-            <div className="relative z-50 hidden flex-1 justify-center md:flex">
+            {hotelPerms.can("reservations.view") && searchOpen && <div className="fixed inset-0 z-40" onClick={() => setSearchOpen(false)} />}
+            {hotelPerms.can("reservations.view") && <div className="relative z-50 hidden flex-1 justify-center md:flex">
               <div className="relative w-full max-w-xl">
                 <input
                   value={searchQuery}
@@ -742,35 +790,35 @@ function Shell({ children }: { children: ReactNode }) {
                   </div>
                 )}
               </div>
-            </div>
+            </div>}
 
             {/* Round "+" create button — opens the staff New Reservation wizard (Cloudbeds style) */}
-            <Link
+            {hotelPerms.can("reservations.create") && <Link
               href={menuHotel ? `/${menuHotel}/reservations/new` : "/"}
               className="cb-btn-primary flex h-9 w-9 shrink-0 items-center justify-center"
               title="Tạo đặt phòng mới"
             >
               <IconPlus className="h-5 w-5" />
-            </Link>
+            </Link>}
 
             {/* Calendar + Reservations shortcuts on the top bar (Cloudbeds style) */}
-            <Link
+            {hotelPerms.can("reservations.view") && <Link
               href={menuHotel ? `/${menuHotel}/calendar` : "/"}
               title="Lịch phòng"
               className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${pathname?.endsWith("/calendar") ? "bg-primary-soft text-primary" : "text-ink hover:bg-[var(--nui-bg)]"}`}
             >
               <IconCalendar className="h-5 w-5" />
-            </Link>
-            <Link
+            </Link>}
+            {hotelPerms.can("reservations.view") && <Link
               href={menuHotel ? `/${menuHotel}/reservations` : "/"}
               title="Đặt phòng"
               className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${pathname?.endsWith("/reservations") ? "bg-primary-soft text-primary" : "text-ink hover:bg-[var(--nui-bg)]"}`}
             >
               <IconBed className="h-5 w-5" />
-            </Link>
+            </Link>}
 
             {/* Housekeeping shortcut with dirty-rooms badge (HKBOARD1) */}
-            <Link
+            {hotelPerms.can("housekeeping.view") && <Link
               href={menuHotel ? `/${menuHotel}/housekeeping` : "/"}
               title={dirtyCount > 0 ? `Buồng phòng — ${dirtyCount} phòng chưa dọn xong` : "Buồng phòng"}
               className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${pathname?.endsWith("/housekeeping") ? "bg-primary-soft text-primary" : "text-ink hover:bg-[var(--nui-bg)]"}`}
@@ -781,7 +829,7 @@ function Shell({ children }: { children: ReactNode }) {
                   {dirtyCount > 99 ? "99+" : dirtyCount}
                 </span>
               )}
-            </Link>
+            </Link>}
 
             {/* BELL1: chuông thật — chấm đỏ chỉ hiện khi còn việc chưa làm;
                 bấm chuông mở bảng việc hôm nay (không bôi đen nền). */}
@@ -812,13 +860,13 @@ function Shell({ children }: { children: ReactNode }) {
                         </div>
                         {bellTodoCount > 0 && <div className="text-[11px] text-muted">Đã đánh dấu đã xem · việc vẫn ở đây để xử lý</div>}
                       </div>
-                      <Link
+                      {hotelPerms.can("dashboard.view") && <Link
                         href={menuHotel ? `/${menuHotel}/dashboard` : "/"}
                         onClick={() => setBellOpen(false)}
                         className="text-xs font-semibold text-primary hover:underline"
                       >
                         Xem Tổng quan
-                      </Link>
+                      </Link>}
                     </div>
                     <div className="max-h-[70vh] overflow-y-auto px-2 py-2">
                       {bellLoading && bellItems.length === 0 ? (
@@ -895,17 +943,26 @@ function Shell({ children }: { children: ReactNode }) {
 
           <main className="flex-1 px-6 pb-2.5 pt-6">
             <div className="mx-auto w-[90%]">
-              {blockedForStaff || adminRoutePending ? (
+              {blockedForStaff || adminRoutePending || permissionError ? (
                 <div className="cb-card mx-auto mt-10 max-w-md p-6 text-center">
-                  <div className="text-base font-bold text-ink">Trang dành cho quản trị viên</div>
+                  <div className="text-base font-bold text-ink">
+                    {adminRoutePending ? "Đang kiểm tra quyền truy cập" : permissionError ? "Chưa đọc được quyền truy cập" : "Vai trò của bạn không có quyền vào trang này"}
+                  </div>
                   <p className="mt-2 text-sm text-muted">
-                    {blockedForStaff
-                      ? "Tài khoản nhân viên không vào được trang này — đang chuyển về Lịch phòng. Nếu bạn cần quyền quản trị, hãy nhờ quản trị viên cấp lại vai trò."
-                      : "Đang kiểm tra quyền truy cập..."}
+                    {adminRoutePending
+                      ? "Đang tải vai trò của bạn ở khách sạn này..."
+                      : permissionError
+                        ? "Mạng hoặc máy chủ đang chậm. Đây chưa phải kết luận bạn không có quyền."
+                        : "Đang chuyển về trang bạn được phép dùng. Nếu cần thêm quyền, nhờ Admin sửa vai trò của bạn ở tòa này."}
                   </p>
+                  {permissionError && (
+                    <button type="button" onClick={() => window.location.reload()} className="cb-btn-primary mt-4 inline-block px-4 py-2 text-sm">
+                      Thử lại
+                    </button>
+                  )}
                   {blockedForStaff && (
-                    <Link href={`/${menuHotel}/calendar`} className="cb-btn-primary mt-4 inline-block px-4 py-2 text-sm">
-                      Về Lịch phòng
+                    <Link href={fallbackPath} className="cb-btn-primary mt-4 inline-block px-4 py-2 text-sm">
+                      Về trang được phép dùng
                     </Link>
                   )}
                 </div>

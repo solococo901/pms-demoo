@@ -1,3 +1,4 @@
+// AUDIT1256-20261223 — Roles tuy chinh theo toa + audit; Admin toan he rieng.
 // ============================================================
 // PROPPERM2-20261221 — nhat ky phan quyen ghi theo tung toa bi doi + ten nguoi lam.
 // PROPPERM1-20261221 — gan nguoi dung vao tung toa (user_hotel_roles) + audit.
@@ -22,20 +23,41 @@
 
 import { NextResponse } from "next/server";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { ALL_PERMISSIONS, ADMIN_ONLY_PERMISSIONS } from "@/lib/permissions";
 
 const URL = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
 const ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "";
 const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY ?? "";
 
 // 4 vai tro theo checklist Module 1 cua sep (GĐ1).
-const ROLES = ["admin", "manager", "staff", "housekeeping"] as const;
-type Role = (typeof ROLES)[number];
-const ROLE_LABEL: Record<Role, string> = {
-  admin: "Admin",
-  manager: "Quản lý tòa",
-  staff: "Lễ tân",
-  housekeeping: "Buồng phòng",
+const ROLE_LABEL: Record<string, string> = {
+  admin: "Admin", property_manager: "Quản lý tòa", fo_supervisor: "FO Supervisor",
+  fo: "FO", staff: "FO", manager: "Quản lý tòa", housekeeping: "Buồng phòng",
+  accounting: "Kế toán / Chỉ xem", custom: "Vai tùy chỉnh",
 };
+type PmsRole = { id: string; system_key: string | null; name: string; description: string; permissions: string[]; is_system: boolean };
+async function loadRoles(svc: SupabaseClient, accountId: string): Promise<PmsRole[]> {
+  const { data } = await svc.from("pms_roles")
+    .select("id, system_key, name, description, permissions, is_system")
+    .eq("account_id", accountId).order("is_system", { ascending: false }).order("name");
+  return (data ?? []) as PmsRole[];
+}
+function cleanPermissions(input: unknown, isAdminRole = false): string[] {
+  const list = Array.isArray(input) ? input.map(String) : [];
+  return [...new Set(list.filter((x) => (ALL_PERMISSIONS as string[]).includes(x)
+    && (isAdminRole || !(ADMIN_ONLY_PERMISSIONS as string[]).includes(x))))];
+}
+async function auditRoleChange(svc: SupabaseClient, caller: { userId: string; accountId: string; actorName: string | null },
+  action: string, role: { id: string; name: string }, summary: string, details: Record<string, unknown>) {
+  const { data: hotels } = await svc.from("hotels").select("id").eq("account_id", caller.accountId);
+  if (!hotels?.length) return undefined;
+  const { error } = await svc.from("audit_logs").insert(hotels.map((h) => ({
+    hotel_id: h.id, account_id: caller.accountId, user_id: caller.userId,
+    actor_name: caller.actorName, action, entity_type: "hotel", entity_id: h.id,
+    summary, details: { role_id: role.id, role_name: role.name, ...details },
+  })));
+  return error ? "Đã lưu vai trò nhưng chưa ghi được nhật ký: " + error.message : undefined;
+}
 
 function makeService(key: string): SupabaseClient {
   return createClient(URL, key, {
@@ -175,8 +197,8 @@ export async function GET(req: Request) {
       userId: p.user_id,
       email: a?.email ?? "—",
       displayName: p.display_name ?? "",
-      role: p.role as Role,
-      roleLabel: ROLE_LABEL[p.role as Role] ?? p.role,
+      role: p.role,
+      roleLabel: p.role === "admin" ? "Admin" : "Nhân viên",
       banned: !!a?.banned_until,
       createdAt: a?.created_at ?? p.created_at,
       lastSignInAt: a?.last_sign_in_at ?? null,
@@ -184,22 +206,26 @@ export async function GET(req: Request) {
   });
   // Tai khoan Auth co roi nhung chua co ho so (vd tao tay o Supabase)
   // -> admin gan vai tro cho ho ngay tren trang.
+  const { data: allProfiles } = await svc.from("user_profiles").select("user_id");
+  const anyProfileIds = new Set((allProfiles ?? []).map((x) => String(x.user_id)));
   const unassigned = (authList.users ?? [])
-    .filter((u) => !profileIds.has(u.id))
+    .filter((u) => !anyProfileIds.has(u.id))
     .map((u) => ({ userId: u.id, email: u.email ?? "—", createdAt: u.created_at }));
 
   // PROPPERM1-20261221: toa cua tai khoan + quyen da gan tung nguoi.
   const { data: hotelRows } = await svc
     .from("hotels").select("id, name").eq("account_id", caller.accountId).order("name");
+  const roles = await loadRoles(svc, caller.accountId);
   const { data: grantRows, error: grantErr } = await svc
-    .from("user_hotel_roles").select("user_id, hotel_id, role").eq("account_id", caller.accountId);
+    .from("user_hotel_roles").select("user_id, hotel_id, role, role_id").eq("account_id", caller.accountId);
   const hotelRoles: Record<string, Record<string, string>> = {};
   for (const g of grantRows ?? []) {
-    (hotelRoles[String(g.user_id)] ??= {})[String(g.hotel_id)] = String(g.role);
+    (hotelRoles[String(g.user_id)] ??= {})[String(g.hotel_id)] = String(g.role_id ?? g.role);
   }
   return NextResponse.json({
     users, unassigned, setupNeeded: false, keySource,
-    hotels: hotelRows ?? [], hotelRoles, proppermReady: !grantErr,
+    hotels: hotelRows ?? [], hotelRoles, roles, rolesReady: roles.length > 0,
+    proppermReady: !grantErr,
   });
 }
 
@@ -247,18 +273,45 @@ export async function POST(req: Request) {
   const { svc } = await getService(userClient);
   if (!svc) return needService();
 
+  if (String(body.action ?? "") === "roleCreate") {
+    const name = String(body.name ?? "").trim();
+    if (!name) return NextResponse.json({ error: "Chưa nhập tên vai trò." }, { status: 400 });
+    const permissions = cleanPermissions(body.permissions);
+    const existingRoles = await loadRoles(svc, caller.accountId);
+    if (existingRoles.some((r) => r.name.trim().toLowerCase() === name.toLowerCase()))
+      return NextResponse.json({ error: "Đã có vai trò trùng tên này." }, { status: 400 });
+    const { data: created, error } = await svc.from("pms_roles").insert({
+      account_id: caller.accountId, name, description: String(body.description ?? "").trim(),
+      permissions, is_system: false,
+    }).select("id, name").single();
+    if (error || !created) return NextResponse.json({ error: "Không tạo được vai trò (đã chạy SQL 68 chưa?): " + (error?.message ?? "") }, { status: 500 });
+    const auditWarning = await auditRoleChange(svc, caller, "role_created", created,
+      `Tạo vai trò ${name} (${permissions.length} quyền)`, { permissions });
+    return NextResponse.json({ ok: true, roleId: created.id, auditWarning });
+  }
+
   const email = String(body.email ?? "").trim().toLowerCase();
   const password = String(body.password ?? "");
   const displayName = String(body.displayName ?? "").trim();
-  const role = String(body.role ?? "staff");
+  const isAdmin = body.isAdmin === true || String(body.role ?? "") === "admin";
+  const roleId = String(body.roleId ?? "");
+  const hotelIds = Array.isArray(body.hotelIds) ? body.hotelIds.map(String) : [];
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
     return NextResponse.json({ error: "Email chưa đúng định dạng." }, { status: 400 });
   if (password.length < 6)
     return NextResponse.json({ error: "Mật khẩu phải từ 6 ký tự trở lên." }, { status: 400 });
   if (!displayName)
     return NextResponse.json({ error: "Chưa nhập tên hiển thị." }, { status: 400 });
-  if (!(ROLES as readonly string[]).includes(role))
-    return NextResponse.json({ error: "Vai trò không hợp lệ." }, { status: 400 });
+  let chosenRole: PmsRole | null = null;
+  if (!isAdmin) {
+    const roles = await loadRoles(svc, caller.accountId);
+    chosenRole = roles.find((r) => r.id === roleId && r.system_key !== "admin") ?? null;
+    if (!chosenRole) return NextResponse.json({ error: "Chọn vai trò cho nhân viên (đã chạy SQL 68 chưa?)." }, { status: 400 });
+    if (!hotelIds.length) return NextResponse.json({ error: "Chọn ít nhất một khách sạn cho nhân viên." }, { status: 400 });
+    const { data: validHotels } = await svc.from("hotels").select("id").eq("account_id", caller.accountId).in("id", hotelIds);
+    if ((validHotels ?? []).length !== new Set(hotelIds).size)
+      return NextResponse.json({ error: "Khách sạn không thuộc tài khoản của bạn." }, { status: 403 });
+  }
 
   const { data, error } = await svc.auth.admin.createUser({
     email,
@@ -272,7 +325,7 @@ export async function POST(req: Request) {
   const { error: profErr } = await svc.from("user_profiles").insert({
     user_id: data.user.id,
     account_id: caller.accountId,
-    role,
+    role: isAdmin ? "admin" : "staff",
     display_name: displayName,
   });
   if (profErr) {
@@ -287,6 +340,14 @@ export async function POST(req: Request) {
       },
       { status: 500 },
     );
+  }
+  if (!isAdmin && chosenRole) {
+    const { error: grantErr } = await svc.from("user_hotel_roles").insert(
+      [...new Set(hotelIds)].map((hotelId) => ({
+        user_id: data.user.id, account_id: caller.accountId, hotel_id: hotelId,
+        role: chosenRole.system_key ?? "custom", role_id: chosenRole.id,
+      })));
+    if (grantErr) return NextResponse.json({ error: "Tài khoản đã tạo nhưng chưa gán được tòa/vai trò: " + grantErr.message }, { status: 500 });
   }
   return NextResponse.json({ ok: true, userId: data.user.id });
 }
@@ -305,6 +366,40 @@ export async function PATCH(req: Request) {
   const body = await readJson(req);
   const userId = String(body.userId ?? "");
   const action = String(body.action ?? "");
+  if (action === "roleUpdate" || action === "roleDelete") {
+    const roleId = String(body.roleId ?? "");
+    const roles = await loadRoles(svc, caller.accountId);
+    const targetRole = roles.find((r) => r.id === roleId);
+    if (!targetRole) return NextResponse.json({ error: "Không tìm thấy vai trò." }, { status: 404 });
+    if (targetRole.system_key === "admin")
+      return NextResponse.json({ error: "Vai Admin hệ thống không sửa/xóa được." }, { status: 400 });
+    if (action === "roleDelete") {
+      if (targetRole.is_system) return NextResponse.json({ error: "Vai mẫu không xóa được; hãy sửa quyền hoặc không gán vai này." }, { status: 400 });
+      const { count } = await svc.from("user_hotel_roles").select("user_id", { count: "exact", head: true }).eq("role_id", roleId);
+      if ((count ?? 0) > 0) return NextResponse.json({ error: `Vai này đang gán cho ${count} lượt tòa — đổi vai cho các người đó trước.` }, { status: 400 });
+      const { error } = await svc.from("pms_roles").delete().eq("id", roleId).eq("account_id", caller.accountId);
+      if (error) return NextResponse.json({ error: "Không xóa được vai trò: " + error.message }, { status: 500 });
+      const auditWarning = await auditRoleChange(svc, caller, "role_deleted", targetRole,
+        `Xóa vai trò ${targetRole.name}`, { permissions: targetRole.permissions });
+      return NextResponse.json({ ok: true, auditWarning });
+    }
+    const name = String(body.name ?? "").trim();
+    if (!name) return NextResponse.json({ error: "Chưa nhập tên vai trò." }, { status: 400 });
+    const permissions = cleanPermissions(body.permissions);
+    if (roles.some((r) => r.id !== roleId && r.name.trim().toLowerCase() === name.toLowerCase()))
+      return NextResponse.json({ error: "Đã có vai trò trùng tên này." }, { status: 400 });
+    const { error } = await svc.from("pms_roles").update({
+      name, description: String(body.description ?? "").trim(), permissions,
+      updated_at: new Date().toISOString(),
+    }).eq("id", roleId).eq("account_id", caller.accountId);
+    if (error) return NextResponse.json({ error: "Không sửa được vai trò: " + error.message }, { status: 500 });
+    const added = permissions.filter((x) => !targetRole.permissions.includes(x));
+    const removed = targetRole.permissions.filter((x) => !permissions.includes(x));
+    const auditWarning = await auditRoleChange(svc, caller, "role_updated", { id: roleId, name },
+      `Sửa vai trò ${targetRole.name} → ${name}: thêm ${added.length} quyền, bỏ ${removed.length} quyền`,
+      { before_permissions: targetRole.permissions, after_permissions: permissions, added, removed });
+    return NextResponse.json({ ok: true, auditWarning });
+  }
   if (!userId) return NextResponse.json({ error: "Thiếu userId." }, { status: 400 });
 
   // Muc tieu phai thuoc cung tai khoan (tru tac vu 'assign' danh cho
@@ -317,18 +412,31 @@ export async function PATCH(req: Request) {
 
   if (action === "assign") {
     if (target) return NextResponse.json({ error: "Tài khoản này đã có hồ sơ rồi." }, { status: 400 });
-    const role = String(body.role ?? "staff");
+    const isAdmin = body.isAdmin === true || String(body.role ?? "") === "admin";
     const displayName = String(body.displayName ?? "").trim();
-    if (!(ROLES as readonly string[]).includes(role))
-      return NextResponse.json({ error: "Vai trò không hợp lệ." }, { status: 400 });
     if (!displayName) return NextResponse.json({ error: "Chưa nhập tên hiển thị." }, { status: 400 });
+    const roles = await loadRoles(svc, caller.accountId);
+    const chosenRole = isAdmin ? null : roles.find((r) => r.id === String(body.roleId ?? "") && r.system_key !== "admin") ?? null;
+    const hotelIds = Array.isArray(body.hotelIds) ? [...new Set(body.hotelIds.map(String))] : [];
+    if (!isAdmin && (!chosenRole || !hotelIds.length))
+      return NextResponse.json({ error: "Chọn vai trò và ít nhất một khách sạn." }, { status: 400 });
+    if (!isAdmin) {
+      const { data: validHotels } = await svc.from("hotels").select("id").eq("account_id", caller.accountId).in("id", hotelIds);
+      if ((validHotels ?? []).length !== hotelIds.length)
+        return NextResponse.json({ error: "Khách sạn không thuộc tài khoản của bạn." }, { status: 403 });
+    }
     const { error } = await svc.from("user_profiles").insert({
-      user_id: userId,
-      account_id: caller.accountId,
-      role,
-      display_name: displayName,
+      user_id: userId, account_id: caller.accountId,
+      role: isAdmin ? "admin" : "staff", display_name: displayName,
     });
     if (error) return NextResponse.json({ error: "Không gắn được hồ sơ: " + error.message }, { status: 500 });
+    if (!isAdmin && chosenRole) {
+      const { error: grantErr } = await svc.from("user_hotel_roles").insert(hotelIds.map((hotelId) => ({
+        user_id: userId, account_id: caller.accountId, hotel_id: hotelId,
+        role: chosenRole.system_key ?? "custom", role_id: chosenRole.id,
+      })));
+      if (grantErr) return NextResponse.json({ error: "Đã gắn hồ sơ nhưng chưa gán được tòa: " + grantErr.message }, { status: 500 });
+    }
     return NextResponse.json({ ok: true });
   }
 
@@ -343,38 +451,44 @@ export async function PATCH(req: Request) {
     const { data: hotelRows } = await svc
       .from("hotels").select("id, name").eq("account_id", caller.accountId);
     const valid = new Map((hotelRows ?? []).map((h) => [String(h.id), String(h.name)]));
-    const rows: { user_id: string; account_id: string; hotel_id: string; role: string; updated_at: string }[] = [];
+    const roles = await loadRoles(svc, caller.accountId);
+    const roleById = new Map(roles.map((r) => [r.id, r]));
+    const rows: { user_id: string; account_id: string; hotel_id: string; role: string; role_id: string; updated_at: string }[] = [];
     for (const [hotelId, grantRole] of Object.entries(grants)) {
       if (!valid.has(hotelId))
         return NextResponse.json({ error: "Khách sạn không thuộc tài khoản của bạn." }, { status: 403 });
-      if (!["manager", "staff", "housekeeping"].includes(grantRole))
-        return NextResponse.json({ error: "Vai trò theo tòa không hợp lệ." }, { status: 400 });
-      rows.push({ user_id: userId, account_id: caller.accountId, hotel_id: hotelId, role: grantRole, updated_at: new Date().toISOString() });
+      const chosen = roleById.get(grantRole);
+      if (!chosen || chosen.system_key === "admin")
+        return NextResponse.json({ error: "Vai trò theo tòa không hợp lệ (đã chạy SQL 68 chưa?)." }, { status: 400 });
+      rows.push({ user_id: userId, account_id: caller.accountId, hotel_id: hotelId, role: chosen.system_key ?? "custom", role_id: chosen.id, updated_at: new Date().toISOString() });
     }
     const { data: before } = await svc
-      .from("user_hotel_roles").select("hotel_id, role").eq("user_id", userId);
-    const { error: delErr } = await svc.from("user_hotel_roles").delete().eq("user_id", userId);
-    if (delErr)
-      return NextResponse.json({ error: "Chưa lưu được phân quyền (đã chạy SQL 62 chưa?): " + delErr.message }, { status: 500 });
+      .from("user_hotel_roles").select("hotel_id, role, role_id").eq("user_id", userId);
     if (rows.length > 0) {
-      const { error: insErr } = await svc.from("user_hotel_roles").insert(rows);
+      const { error: insErr } = await svc.from("user_hotel_roles").upsert(rows, { onConflict: "user_id,hotel_id" });
       if (insErr)
-        return NextResponse.json({ error: "Không lưu được phân quyền: " + insErr.message }, { status: 500 });
+        return NextResponse.json({ error: "Không lưu được phân quyền (đã chạy SQL 68 chưa?): " + insErr.message }, { status: 500 });
+    }
+    const removedHotels = (before ?? []).map((b) => String(b.hotel_id)).filter((id) => !rows.some((r) => r.hotel_id === id));
+    if (removedHotels.length > 0) {
+      const { error: delErr } = await svc.from("user_hotel_roles").delete().eq("user_id", userId).in("hotel_id", removedHotels);
+      if (delErr)
+        return NextResponse.json({ error: "Đã cập nhật vai mới nhưng chưa thu hồi được tòa cũ: " + delErr.message }, { status: 500 });
     }
     // PROPPERM2-20261221: nhat ky ghi THEO TUNG TOA bi doi (them / thu hoi /
     // doi vai tro) vao dung nhat ky cua toa do — ban truoc chi ghi 1 dong
     // vao toa dau tien nen mo Nhat ky toa khac khong thay, lai thieu ten
     // nguoi lam va loi ghi bi nuot im lang. Khong doi gi thi khong ghi.
     // Loi ghi nhat ky khong chan luu quyen nhung bao lai cho trang hien.
-    const beforeMap = new Map((before ?? []).map((b) => [String(b.hotel_id), String(b.role)]));
-    const afterMap = new Map(rows.map((r) => [r.hotel_id, r.role]));
+    const beforeMap = new Map((before ?? []).map((b) => [String(b.hotel_id), String(b.role_id ?? b.role)]));
+    const afterMap = new Map(rows.map((r) => [r.hotel_id, r.role_id]));
     const changedHotels = Array.from(new Set([...beforeMap.keys(), ...afterMap.keys()]))
       .filter((hotelId) => beforeMap.get(hotelId) !== afterMap.get(hotelId));
     let auditWarning: string | undefined;
     if (changedHotels.length > 0) {
       const targetName = (target.display_name as string | null) || userId;
       const roleLabel = (r: string | undefined) =>
-        r ? (ROLE_LABEL[r as Role] ?? r) : "không được gán";
+        r ? (roleById.get(r)?.name ?? ROLE_LABEL[r] ?? r) : "không được gán";
       const entries = changedHotels.map((hotelId) => ({
         hotel_id: hotelId,
         account_id: caller.accountId,
@@ -399,9 +513,7 @@ export async function PATCH(req: Request) {
   }
 
   if (action === "role") {
-    const role = String(body.role ?? "");
-    if (!(ROLES as readonly string[]).includes(role))
-      return NextResponse.json({ error: "Vai trò không hợp lệ." }, { status: 400 });
+    const role = body.isAdmin === true || String(body.role ?? "") === "admin" ? "admin" : "staff";
     if (userId === caller.userId && role !== "admin")
       return NextResponse.json({ error: "Không tự hạ vai trò của chính mình — nhờ một admin khác làm." }, { status: 400 });
     if (target.role === "admin" && role !== "admin" && (await adminCount(svc, caller.accountId)) <= 1)
@@ -411,6 +523,19 @@ export async function PATCH(req: Request) {
       );
     const { error } = await svc.from("user_profiles").update({ role }).eq("user_id", userId);
     if (error) return NextResponse.json({ error: "Không đổi được vai trò: " + error.message }, { status: 500 });
+    // Ha Admin xuong nhan vien ma chua co gan toa: gan FO moi toa de
+    // khong khoa dot ngot; Admin thu hep lai o muc phan quyen tung toa.
+    if (role === "staff") {
+      const { count } = await svc.from("user_hotel_roles").select("hotel_id", { count: "exact", head: true }).eq("user_id", userId);
+      if ((count ?? 0) === 0) {
+        const roles = await loadRoles(svc, caller.accountId);
+        const fo = roles.find((r) => r.system_key === "fo");
+        const { data: hotels } = await svc.from("hotels").select("id").eq("account_id", caller.accountId);
+        if (fo && hotels?.length) await svc.from("user_hotel_roles").insert(hotels.map((h) => ({
+          user_id: userId, account_id: caller.accountId, hotel_id: h.id, role: "fo", role_id: fo.id,
+        })));
+      }
+    }
     return NextResponse.json({ ok: true });
   }
 
@@ -427,6 +552,8 @@ export async function PATCH(req: Request) {
   if (action === "lock" || action === "unlock") {
     if (userId === caller.userId)
       return NextResponse.json({ error: "Không tự khóa chính mình." }, { status: 400 });
+    if (action === "lock" && target.role === "admin" && (await adminCount(svc, caller.accountId)) <= 1)
+      return NextResponse.json({ error: "Đây là admin duy nhất của tài khoản — tạo thêm một admin khác trước rồi mới khóa người này." }, { status: 400 });
     const { error } = await svc.auth.admin.updateUserById(userId, {
       ban_duration: action === "lock" ? "87600h" : "none",
     });

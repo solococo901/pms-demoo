@@ -1,4 +1,7 @@
 "use client";
+// AUDIT1258-20261224 — nut Bao cao chuoi (/chain) khi Admin hoac duoc cap reports.chain; vai chi co reports.chain bam Truy cap thi vao /chain.
+// AUDIT1257-20261223 — Truy cap vao dung trang theo vai (landingRouteForPermissions); vai khong co trang nao thi toast giai thich, khong vao bua housekeeping.
+// AUDIT1256-20261223 — chi hien toa duoc gan, vao dung trang theo vai.
 
 // CHANNEW2 — tao khach san xong tao luon dong ket noi Channex rong de lan thiet lap dau tu gan property.
 // Bang STT / Ten / Ma / Dia chi / Trang thai / Thao tac; "Truy cap" chon khach san do roi ve dashboard cua no; them khach san moi + Quan li ho so chi hien voi admin.
@@ -8,7 +11,8 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { HOTEL_STORAGE_KEY, rememberHotel } from "@/lib/current-hotel";
-import { useCurrentRole } from "@/lib/current-role";
+import { fetchHotelAccess, hasChainAccess, permissionsForHotel, useCurrentRole, type HotelAccess } from "@/lib/current-role"; // AUDIT1258-20261224
+import { landingRouteForPermissions } from "@/lib/permissions";
 import { useToast } from "@/components/Toast";
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
@@ -31,6 +35,7 @@ export default function HotelsPage() {
   const [signingOut, setSigningOut] = useState(false);
   const [enteringId, setEnteringId] = useState<string | null>(null);
   const [form, setForm] = useState({ name: "", code: "", address: "", phone: "", email: "" });
+  const [access, setAccess] = useState<HotelAccess | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -44,8 +49,10 @@ export default function HotelsPage() {
         setLoading(false);
         return;
       }
+      const hotelAccess = await fetchHotelAccess();
+      setAccess(hotelAccess);
       setHotels(
-        (data ?? []).map((row) => ({
+        (data ?? []).filter((row) => hotelAccess.globalRole === "admin" || !hotelAccess.migrated || !!hotelAccess.grants[row.id]).map((row) => ({
           id: row.id,
           code: row.code ?? undefined,
           name: row.name,
@@ -73,9 +80,21 @@ export default function HotelsPage() {
   function enterHotel(id: string, name: string) {
     if (enteringId) return;
     setEnteringId(id);
-    showToast(`Đang mở dashboard của ${name}…`, "success");
+    const dest = access ? landingRouteForPermissions(permissionsForHotel(access, id)) : null;
+    // AUDIT1258-20261224: vai chi co reports.chain o toa nay -> vao thang /chain.
+    if (!dest && access && permissionsForHotel(access, id).includes("reports.chain")) {
+      showToast("Đang mở Báo cáo chuỗi…", "success");
+      window.location.href = "/chain";
+      return;
+    }
+    if (!dest) {
+      showToast(`Vai trò của bạn ở ${name} chưa có trang nào được phép mở. Nhờ Admin sửa vai trò ở trang Người dùng.`, "error");
+      setEnteringId(null);
+      return;
+    }
+    showToast(`Đang mở ${name}…`, "success");
     rememberHotel(id);
-    window.location.href = `/${id}/dashboard`;
+    window.location.href = `/${id}/${dest}`;
     // Neu sau 5 giay van con o day la dieu huong that bai — mo lai nut de bam lai.
     window.setTimeout(() => setEnteringId(null), 5000);
   }
@@ -156,8 +175,7 @@ export default function HotelsPage() {
         <div>
           <h1 className="text-2xl font-bold text-ink">Khách sạn</h1>
           <p className="mt-1 text-sm text-muted">
-            Danh sách khách sạn trong hệ thống. Bấm Truy cập để vào dashboard
-            của khách sạn đó.
+            Danh sách khách sạn bạn được gán. Bấm Truy cập để vào trang làm việc theo vai trò của bạn.
           </p>
         </div>
         <div className="flex items-center gap-2.5">
@@ -167,6 +185,11 @@ export default function HotelsPage() {
             placeholder="Nhập thông tin mã hoặc tên khách sạn"
             className="cb-input-pill px-4 py-2 text-sm"
           />
+          {hasChainAccess(access) && (
+            <Link href="/chain" className="cb-btn-ghost px-4 py-2 text-sm font-semibold">
+              Báo cáo chuỗi
+            </Link>
+          )}
           {role === "admin" && (
             <button
               onClick={() => setShowForm((v) => !v)}

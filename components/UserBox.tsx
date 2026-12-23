@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1258-20261224 — o /chain hien vai bao cao chuoi, khong lay vai cua toa da luu.
+// AUDIT1256-20261223 — hien vai o toa dang mo.
 
 // ============================================================
 // USER BOX — components/UserBox.tsx
@@ -13,10 +15,13 @@
 
 import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
-import { HOTEL_STORAGE_KEY } from "@/lib/current-hotel";
+import { currentHotelId, HOTEL_STORAGE_KEY } from "@/lib/current-hotel";
+import { chainHotelIds, fetchHotelAccess } from "@/lib/current-role"; // AUDIT1258-20261224
+import { usePathname } from "next/navigation";
 import { useToast } from "@/components/Toast";
 
 export default function UserBox() {
+  const pathname = usePathname();
   const { showToast } = useToast();
   const [name, setName] = useState("...");
   const [sub, setSub] = useState("");
@@ -36,13 +41,25 @@ export default function UserBox() {
         .single();
       if (profile) {
         setName(profile.display_name ?? data.user.email ?? "Người dùng");
-        setSub(profile.role === "admin" ? "Quản trị viên" : "Nhân viên");
+        if (profile.role === "admin") setSub(pathname === "/chain" ? "Quản trị viên · Báo cáo chuỗi" : "Quản trị viên");
+        else {
+          const access = await fetchHotelAccess();
+          const seg = (pathname ?? "").split("/");
+          if (seg[1] === "chain") {
+            // AUDIT1258-20261224: /chain khong phai ma toa.
+            const n = chainHotelIds(access, Object.keys(access.grants)).length;
+            setSub(n > 0 ? `Báo cáo chuỗi · ${n} khách sạn` : "Nhân viên");
+          } else {
+            const hotelId = seg[1] && !["hotels", "login", "booking", "print", "chain"].includes(seg[1]) ? seg[1] : currentHotelId();
+            setSub(access.grants[hotelId]?.roleName ?? "Nhân viên");
+          }
+        }
       } else {
         setName(data.user.email ?? "Người dùng");
         setSub("Chưa gắn hồ sơ");
       }
     })();
-  }, []);
+  }, [pathname]);
 
   // Dang xuat: bao loi ro thay vi im lang, ve trang dang nhap bang
   // cach nap lai toan bo trang (giong nut Thoat o trang Khach san).

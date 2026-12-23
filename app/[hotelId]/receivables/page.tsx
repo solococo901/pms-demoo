@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Xem so can receivables.view; ghi tien can receivables.record; quyet dinh/xoa no giu Admin.
 // AUDIT1254-20261222 — ghi tien phai thu chi offline, khong the.
 // CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // MVP1B-20261218 — phan biet no khach bo di va no phat sinh sau tra phong.
@@ -24,7 +25,7 @@ import { formatMoneyExact } from "@/lib/money"; // FOLIOFIX4-20261216
 import { callFolioRpc, folioIdempotencyKey } from "@/lib/folio-rpc"; // FOLIOFIX4-20261216
 import { validatePayment } from "@/lib/booking-rules";
 import { useToast } from "@/components/Toast";
-import { useCurrentRole } from "@/lib/current-role";
+import { useCurrentRole, useHotelPermissions } from "@/lib/current-role";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { offlinePaymentMethods } from "@/components/AddPaymentDrawer"; // AUDIT1254
 
@@ -51,6 +52,8 @@ export default function ReceivablesPage() {
   const role = useCurrentRole();
   const minus = useMinusAttempt(); // NOMINUS2-20261217
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canRecord = perms.can("receivables.record");
   const [entries, setEntries] = useState<ArEntry[]>([]);
   const [resMap, setResMap] = useState<Map<string, ResInfo>>(new Map());
   const [loading, setLoading] = useState(true);
@@ -166,6 +169,7 @@ export default function ReceivablesPage() {
   }
 
   async function recordArPayment(entry: ArEntry) {
+    if (!canRecord) { showToast("Ghi tiền phải thu cần FO Supervisor trở lên (receivables.record); kế toán chỉ xem.", "error"); return; }
     const remaining = entry.amount - entry.paidAmount;
     if (!offlinePaymentMethods(payMethods, entry.debtorType !== "guest").some((m) => m.code === payMethod)) { showToast("Chọn hình thức thu offline (tiền mặt/chuyển khoản) — không trừ thẻ.", "error"); return; } // AUDIT1254
     if (minus.minusAttempt || isNegativeMoneyText(payAmountText)) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; }
@@ -210,6 +214,7 @@ export default function ReceivablesPage() {
     showToast("Đã xoá nợ.", "success");
   }
 
+  if (!perms.loading && !perms.can("receivables.view")) return (<div className="mx-auto w-[80%] py-6 text-sm"><h1 className="text-xl font-bold text-ink">Sổ phải thu</h1><p className="mt-4 rounded-lg bg-warning-soft px-4 py-3">Vai của bạn không có quyền xem sổ phải thu.</p></div>);
   return (
     <div className="mx-auto w-[80%] py-6 text-sm">
       <h1 className="text-xl font-bold text-ink">Sổ phải thu</h1>
@@ -325,18 +330,18 @@ export default function ReceivablesPage() {
                             <div className="flex flex-wrap items-center gap-2">
                               {payingId === e.id ? (
                                 <>
-                                  <span><input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={payAmountText} aria-invalid={minus.minusAttempt || isNegativeMoneyText(payAmountText)} onChange={(ev) => { const t = moneyInputText(ev.target.value, currency); setPayAmountText(t); setPayAmount(parseMoneyInput(t, currency)); }} placeholder="Số tiền trả" className={`w-28 rounded-lg border px-2 py-2 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(payAmountText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />{(minus.minusAttempt || isNegativeMoneyText(payAmountText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</span>
-                                  <select value={payMethod} onChange={(ev) => setPayMethod(ev.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none"><option value="">Select...</option>
+                                  <span><input disabled={!canRecord} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="text" inputMode="numeric" value={payAmountText} aria-invalid={minus.minusAttempt || isNegativeMoneyText(payAmountText)} onChange={(ev) => { const t = moneyInputText(ev.target.value, currency); setPayAmountText(t); setPayAmount(parseMoneyInput(t, currency)); }} placeholder="Số tiền trả" className={`w-28 rounded-lg border px-2 py-2 text-sm outline-none ${minus.minusAttempt || isNegativeMoneyText(payAmountText) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />{(minus.minusAttempt || isNegativeMoneyText(payAmountText)) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}</span>
+                                  <select disabled={!canRecord} value={payMethod} onChange={(ev) => setPayMethod(ev.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none"><option value="">Select...</option>
                                     {offlinePaymentMethods(payMethods, e.debtorType !== "guest").map((m) => (
                                       <option key={m.code} value={m.code}>{m.name}</option>
                                     ))}
                                   </select>
-                                  <button onClick={() => recordArPayment(e)} disabled={minus.minusAttempt || isNegativeMoneyText(payAmountText) || !payMethod || payAmount <= 0} className="cb-btn-primary px-3 py-2 text-sm disabled:opacity-50">Ghi tiền</button>
+                                  <button onClick={() => recordArPayment(e)} disabled={!canRecord || (minus.minusAttempt || isNegativeMoneyText(payAmountText) || !payMethod || payAmount <= 0)} className="cb-btn-primary px-3 py-2 text-sm disabled:opacity-50">Ghi tiền</button>
                                   <button onClick={() => { minus.reset(); setPayingId(null); setPayAmountBoth(0); }} className="cb-btn-ghost px-3 py-2 text-sm">Đóng</button>
                                 </>
                               ) : (
                                 <>
-                                  <button onClick={() => { minus.reset(); intentKeys.current["pay:"+e.id] = folioIdempotencyKey(); setPayingId(e.id); setPayAmountBoth(Math.max(0, e.amount - e.paidAmount)); setPayMethod(""); }} className="cb-btn-ghost px-3 py-2 text-sm">{e.debtorType === "guest" ? "Ghi tiền khách trả nợ" : "Ghi tiền kênh trả"}</button>
+                                  <button disabled={!canRecord} onClick={() => { minus.reset(); intentKeys.current["pay:"+e.id] = folioIdempotencyKey(); setPayingId(e.id); setPayAmountBoth(Math.max(0, e.amount - e.paidAmount)); setPayMethod(""); }} className="cb-btn-ghost px-3 py-2 text-sm">{e.debtorType === "guest" ? "Ghi tiền khách trả nợ" : "Ghi tiền kênh trả"}</button>
                                   {e.debtorType === "guest" && !isPostCheckoutGuest(e) && (decisionId === e.id ? (<>
                                     <select value={decision} onChange={(ev) => setDecision(ev.target.value)} className="rounded-lg border border-line px-2 py-2 text-sm outline-none">
                                       <option value="guest_still_liable">Khách vẫn chịu trách nhiệm trả</option>

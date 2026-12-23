@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1257-20261223 — vai chi xem (Ke toan/FO): banner giai thich + nut Xac nhan disabled co ly do, khong de o % disabled im lang.
+// AUDIT1256-20261223 — Cach tinh gia kenh/% can rates.plans (Quan ly toa/Admin); FO/Supervisor chi xem.
 // REG40FIX-20261216 — go -100 khong bi bien thanh +100; % <=-100 chan luu.
 // OTA8 — app/[hotelId]/rates/ota/page.tsx (Gia kenh ban)
 // OTA9: cac loai phong hien theo tab (1 tab 1 loai phong),
@@ -13,6 +15,7 @@
 // formula_id cua goi gia (null = ke thua). Gia sua tay thang %.
 
 import { useEffect, useMemo, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { useParams } from "next/navigation";
@@ -83,6 +86,9 @@ const savedMapFor = (plans: Plan[], types: RoomType[], channelCode: string) => {
 export default function OtaPage() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canPlans = perms.can("rates.plans");
+  const plansReadOnly = !perms.loading && !canPlans; // AUDIT1257
   const [types, setTypes] = useState<RoomType[]>([]);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [periods, setPeriods] = useState<Period[]>([]);
@@ -162,6 +168,7 @@ export default function OtaPage() {
 
   // Dam bao co goi Website (goc) cho loai phong — goi OTA tro ve no.
   async function ensureWebsitePlan(typeId: string): Promise<string | undefined> {
+    if (!canPlans) return undefined;
     const ex = plans.find((p) => p.channelCode === "website" && p.roomTypeId === typeId);
     if (ex) return ex.id;
     const id = `plan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -241,6 +248,7 @@ export default function OtaPage() {
   }
 
   async function confirmSave() {
+    if (!canPlans) { setErr("Sửa cách tính giá kênh cần Quản lý tòa/Admin (rates.plans)."); return; }
     if (!dirty || saving) return;
     setSaving(true);
     setErr("");
@@ -316,8 +324,7 @@ export default function OtaPage() {
     showToast(toast);
   }
 
-  const setDraft = (typeId: string, patch: Partial<Draft>) =>
-    setDrafts((prev) => ({ ...prev, [typeId]: { ...prev[typeId], ...patch } }));
+  const setDraft = (typeId: string, patch: Partial<Draft>) => { if (canPlans) setDrafts((prev) => ({ ...prev, [typeId]: { ...prev[typeId], ...patch } })); };
 
   // Loai phong cua tab dang chon; doi tab khong lam mat thay doi
   // chua luu vi drafts/saved o cap trang, khong theo tab.
@@ -354,9 +361,9 @@ export default function OtaPage() {
         <div className="flex flex-col items-end gap-1.5">
           <button
             onClick={confirmSave}
-            disabled={!dirty || saving || !!pctInputError}
+            disabled={!canPlans || (!dirty || saving || !!pctInputError)}
             className="cb-btn-primary px-5 py-2.5 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50"
-            title={pctInputError || (dirty ? "Lưu cách tính giá đã đổi vào cơ sở dữ liệu" : "Chưa có thay đổi nào để lưu")}
+            title={plansReadOnly ? "Chỉ xem giá kênh — sửa %/cách tính cần Quản lý tòa/Admin (rates.plans)" : pctInputError || (dirty ? "Lưu cách tính giá đã đổi vào cơ sở dữ liệu" : "Chưa có thay đổi nào để lưu")}
           >
             {saving ? "Đang lưu…" : "Xác nhận"}
           </button>
@@ -364,7 +371,7 @@ export default function OtaPage() {
             <input
               type="checkbox"
               checked={clearOverrides}
-              disabled={!dirty || saving}
+              disabled={!canPlans || (!dirty || saving)}
               onChange={(e) => setClearOverrides(e.target.checked)}
               className="h-3.5 w-3.5"
             />
@@ -373,6 +380,12 @@ export default function OtaPage() {
         </div>
       </div>
 
+      {plansReadOnly && (
+        <div className="mt-4 rounded-xl bg-warning-soft px-4 py-3 text-sm text-ink">
+          <b>Chỉ xem giá kênh:</b> vai của bạn ({perms.roleName || "hiện tại"}) không sửa được %/cách tính giá kênh ở tòa này — các ô và nút sửa đã khóa.
+          Sửa giá kênh cần Quản lý tòa/Admin (rates.plans).
+        </div>
+      )}
       {err && (
         <div className="mt-4 rounded-xl border border-danger/40 bg-danger-soft px-4 py-3 text-sm font-medium text-danger">{err}</div>
       )}
@@ -449,7 +462,7 @@ export default function OtaPage() {
             <div className="px-4 py-4">
               {/* Chon cach tinh */}
               <div className="flex flex-wrap gap-2" role="group" aria-label="Cách tính giá">
-                <button
+                <button disabled={!canPlans}
                   type="button"
                   onClick={() => setDraft(activeType.id, { mode: "inherit" })}
                   className={`flex-1 min-w-44 rounded-xl border px-4 py-3 text-left transition-colors ${activeDraft.mode === "inherit" ? "border-primary bg-primary-soft shadow-card" : "border-line bg-surface hover:border-primary"}`}
@@ -457,7 +470,7 @@ export default function OtaPage() {
                   <span className="block text-sm font-bold text-ink">Kế thừa giá gốc</span>
                   <span className="mt-0.5 block text-xs text-[var(--cb-muted)]">Giá {chName} = giá gốc, không cộng thêm gì.</span>
                 </button>
-                <button
+                <button disabled={!canPlans}
                   type="button"
                   onClick={() => setDraft(activeType.id, { mode: "pct" })}
                   className={`flex-1 min-w-44 rounded-xl border px-4 py-3 text-left transition-colors ${activeDraft.mode === "pct" ? "border-primary bg-primary-soft shadow-card" : "border-line bg-surface hover:border-primary"}`}
@@ -472,7 +485,7 @@ export default function OtaPage() {
                 <div key={`pct-${activeType.id}`} className="page-enter mt-4 rounded-xl border border-line bg-surface px-4 py-3">
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="inline-flex items-center gap-1">
-                      <button
+                      <button disabled={!canPlans}
                         type="button"
                         onClick={() => setActivePct(Math.max(-99, activeDraft.pct - 1))}
                         className="flex h-8 w-8 items-center justify-center rounded-full border border-line bg-surface text-activeBase font-bold text-ink transition-colors hover:border-primary hover:text-primary"
@@ -480,7 +493,7 @@ export default function OtaPage() {
                       >
                         −
                       </button>
-                      <input
+                      <input disabled={!canPlans}
                         type="text"
                         inputMode="decimal"
                         value={pctInputText}
@@ -488,7 +501,7 @@ export default function OtaPage() {
                         className="cb-input-pill w-20 px-2 py-1.5 text-center text-activeBase font-bold tabular-nums [-moz-appearance:textfield] [appearance:textfield] [&::-webkit-outer-spin-button]:m-0 [&::-webkit-outer-spin-button]:[-webkit-appearance:none] [&::-webkit-inner-spin-button]:m-0 [&::-webkit-inner-spin-button]:[-webkit-appearance:none]"
                         aria-label="% cộng thêm"
                       />
-                      <button
+                      <button disabled={!canPlans}
                         type="button"
                         onClick={() => setActivePct(activeDraft.pct + 1)}
                         className="flex h-8 w-8 items-center justify-center rounded-full border border-line bg-surface text-activeBase font-bold text-ink transition-colors hover:border-primary hover:text-primary"
@@ -500,7 +513,7 @@ export default function OtaPage() {
                     </span>
                     <span className="flex flex-wrap gap-1.5">
                       {QUICK_PCTS.map((q) => (
-                        <button
+                        <button disabled={!canPlans}
                           key={q}
                           type="button"
                           onClick={() => setActivePct(q)}

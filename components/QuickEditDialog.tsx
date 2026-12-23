@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Quick Edit: reservations.edit + override_rate + restriction/past theo quyen.
 // AUDIT1253-20261222 — o gia da chot dung ham luc luu, dong bo tien moi man hinh.
 // AUDIT1243-20261222 — keo-tha sang loai khac: Activity ghi nguon keo + cu/moi.
 // AUDIT1239-20261222 — NEXT/PREVIOUS cong them 1 o ngay, dai thi cuon
@@ -19,6 +20,7 @@ import { stayDates } from "@/lib/channex-outbox";
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query"; // FREEZE1-20261217
 import { useToast } from "@/components/Toast";
+import { useHotelPermissions } from "@/lib/current-role"; // AUDIT1256-20261223
 
 type DraftRow = { key: string; roomTypeId: string; roomNumber: string; dates: string[]; segmentId?: string };
 type Block = DraftRow & { checkIn: string; checkOut: string };
@@ -40,7 +42,7 @@ export default function QuickEditDialog(props: {
   restrictions: StayRestrictions; availData: AvailabilityData;
   currency: string; today: string; onClose: () => void;
   readOnlyReason?: string;
-  canOverride?: boolean; // FREEZE2: chi admin, don truc tiep
+  canOverride?: boolean; // AUDIT1256: don truc tiep du dieu kien Override (quyen kiem tra trong dialog)
   initialSplit?: { roomTypeId: string; roomNumber?: string; fromDate: string;
     // AUDIT1243: chi co khi mo bang keo-tha Lich phong (da hoi xac nhan).
     dragAudit?: { oldRoomNumber: string | null; oldRoomTypeId: string; oldRoomTypeName: string;
@@ -50,7 +52,15 @@ export default function QuickEditDialog(props: {
   onQuickEditSaved?: (segments: Reservation[], removedIds: string[], folioItems: FolioItem[]) => void;
 }) {
   const { reservation: r, showToast } = { reservation: props.reservation, showToast: useToast().showToast };
-  const viewMode = !!props.readOnlyReason;
+  const perm = useHotelPermissions(props.hotelId); // AUDIT1256-20261223
+  const canEditRes = perm.can("reservations.edit");
+  const canOverrideRate = perm.can("reservations.override_rate") && !!props.canOverride;
+  const canPastDates = perm.can("reservations.past_dates");
+  // AUDIT1256: vuot han che chi bo min/max + CTA/CTD; stop-sell van chan.
+  const effectiveRestrictions: StayRestrictions = perm.can("reservations.override_restrictions")
+    ? Object.fromEntries(Object.entries(props.restrictions).map(([k, v]) => [k, { stopSell: v.stopSell }]))
+    : props.restrictions;
+  const viewMode = !!props.readOnlyReason || (!perm.loading && !canEditRes);
   const segments = useMemo(() => activeSegmentsOf(r, props.reservations), [r, props.reservations]);
   const stayCheckIn = segments[0]?.checkIn ?? r.checkIn;
   const stayCheckOut = segments[segments.length - 1]?.checkOut ?? r.checkOut;
@@ -96,7 +106,7 @@ export default function QuickEditDialog(props: {
   const stableFolioIds = useRef<Record<string, string>>({});
   const stableTransferCache = useRef(new Map<string, { transferId: string; outId: string; inId: string }>());
   const originalPlan = props.plans.find((p) => p.id === r.ratePlanId);
-  const money = (n: number) => formatMoneyExact(n, props.currency); // CURR3-20261218
+  const money = (n: number) => (perm.can("folio.view") ? formatMoneyExact(n, props.currency) : "—"); // AUDIT1256: an tien khi thieu folio.view
 
   useEffect(() => {
     setIdempotencyKey(globalThis.crypto?.randomUUID?.() ?? `qe-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -189,13 +199,15 @@ export default function QuickEditDialog(props: {
     hotelId: props.hotelId, accountId: props.accountId, segments, rows,
     removedIds: removedSegmentIds, plans: props.plans, roomTypes,
     rooms: props.rooms, typeNames: props.typeNames, overrides: props.overrides,
-    basePeriods: props.basePeriods, restrictions: props.restrictions,
+    basePeriods: props.basePeriods, restrictions: effectiveRestrictions, // AUDIT1256
     availData: props.availData, folioItems: fullFolio, invoices,
     currency: props.currency, businessDate, today: props.today,
-    priceMode: props.canOverride ? priceMode : "new",
+    priceMode: canOverrideRate ? priceMode : "new", // AUDIT1256
   });
-  const partitionError = viewMode
-    ? props.readOnlyReason ?? "Đơn này chỉ xem được các đoạn tách kỳ, không sửa được trong PMS."
+  const partitionError = perm.loading
+    ? "Đang tải quyền của bạn ở tòa này..."
+    : viewMode
+    ? props.readOnlyReason ?? (!canEditRes ? "Vai của bạn không có quyền sửa đơn ở tòa này — Quick Edit chỉ xem được." : "Đơn này chỉ xem được các đoạn tách kỳ, không sửa được trong PMS.")
     : roomTypes.length === 0 || !originalRow
       ? "Đang tải dữ liệu Quick Edit — chờ một chút."
       : preview.error ?? "";
@@ -231,7 +243,9 @@ export default function QuickEditDialog(props: {
   };
   // AUDIT1238-20261222: dem ngoai ky o cu ma het phong/dong ban/da qua
   // thi bam khong an nhu Cloudbeds (khong bao loi, khong doi tong).
-  const earliestAdded = businessDate && businessDate > props.today ? businessDate : props.today;
+  // AUDIT1256: past_dates (Quan ly/Admin) gia han vao ngay da qua duoc,
+  // nhung khong truoc ngay lam viec da chot kiem dem.
+  const earliestAdded = canPastDates ? (businessDate ?? "0000-01-01") : businessDate && businessDate > props.today ? businessDate : props.today;
   const blockedCell = (row: DraftRow, date: string) => {
     if (nights.includes(date) || ownerOf(date)) return false;
     if (date < earliestAdded) return true;
@@ -285,6 +299,8 @@ export default function QuickEditDialog(props: {
   }
 
   async function save() {
+    if (!canEditRes) { showToast("Vai của bạn không có quyền sửa đơn ở tòa này.", "error"); return; } // AUDIT1256
+    if (priceMode === "override" && !canOverrideRate) { showToast("Override giữ giá cũ cần quyền Override của FO Supervisor/Quản lý/Admin.", "error"); return; } // AUDIT1256
     if (loadError) { showToast(loadError, "error"); return; }
     if (!originalRow || roomTypes.length === 0) {
       showToast("Đang tải dữ liệu Quick Edit — chờ một chút rồi lưu lại.", "error");
@@ -311,10 +327,10 @@ export default function QuickEditDialog(props: {
         hotelId: props.hotelId, accountId: props.accountId, segments, rows,
         removedIds: removedSegmentIds, plans: props.plans, roomTypes,
         rooms: props.rooms, typeNames: props.typeNames, overrides: props.overrides,
-        basePeriods: props.basePeriods, restrictions: props.restrictions,
+        basePeriods: props.basePeriods, restrictions: effectiveRestrictions, // AUDIT1256
         availData: props.availData, folioItems: fullFolio, invoices,
         currency: props.currency, businessDate, today: props.today,
-        priceMode: props.canOverride ? priceMode : "new",
+        priceMode: canOverrideRate ? priceMode : "new", // AUDIT1256
         idempotencyKey, summary,
         auditDetails: drag ? { via: "calendar_drag_quick_edit", operation: "drag_split_room_type", confirmedBeforeOpen: drag.confirmed,
           reservationId: r.id, guestName: r.guestName, status: r.status, channelCode: r.channelCode,
@@ -439,9 +455,9 @@ export default function QuickEditDialog(props: {
                 <input type="radio" name="qe-price-mode" checked={priceMode === "new"} onChange={() => setPriceMode("new")} />
                 Áp giá loại phòng mới{priceMode === "new" && totalDelta !== 0 ? ` (${totalDelta > 0 ? "+" : "−"}${money(Math.abs(totalDelta))})` : ""}
               </label>
-              <label className={`flex items-center gap-2 ${props.canOverride ? "cursor-pointer" : "cursor-not-allowed opacity-50"}`}
-                title={props.canOverride ? "Đổi loại phòng nhưng giữ nguyên tổng tiền đã chốt" : "Chỉ admin mới Override được, và chỉ với đơn trực tiếp"}>
-                <input type="radio" name="qe-price-mode" checked={priceMode === "override"} disabled={!props.canOverride}
+              <label className={`flex items-center gap-2 ${canOverrideRate ? "cursor-pointer" : "cursor-not-allowed opacity-50"}`}
+                title={canOverrideRate ? "Đổi loại phòng nhưng giữ nguyên tổng tiền đã chốt" : "Override cần quyền của FO Supervisor/Quản lý/Admin, và chỉ với đơn trực tiếp"}>
+                <input type="radio" name="qe-price-mode" checked={priceMode === "override"} disabled={!canOverrideRate}
                   onChange={() => setPriceMode("override")} />
                 Override — giữ giá đã chốt các đêm cũ{addedCount || removedCount ? " (đêm thêm tính giá gói, đêm bỏ trừ giá đã chốt)" : `, tổng ${money(bookedTotal)}`}
               </label>
@@ -465,7 +481,7 @@ export default function QuickEditDialog(props: {
           )}
         </div>
         <div className="flex justify-end gap-2 px-6 py-5">
-          <button onClick={() => void save()} disabled={saving || viewMode}
+          <button onClick={() => void save()} disabled={saving || viewMode || !canEditRes} title={!canEditRes ? "Vai của bạn không có quyền sửa đơn ở tòa này" : undefined}
             className="rounded-full bg-primary px-6 py-2.5 text-sm font-bold text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50">
             {saving ? "ĐANG LƯU..." : "SAVE UPDATES"}
           </button>

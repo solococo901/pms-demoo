@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1257-20261223 — vai chi xem (Ke toan/FO): banner giai thich + nut Xac nhan disabled co ly do, khong de o gia disabled im lang.
+// AUDIT1256-20261223 — Gia goc/giai doan/gia san-tran can rates.plans (Quan ly toa/Admin); FO/Supervisor chi xem.
 // NOMINUS3-20261217 — thu nhap dau tru o gia goc/gia san-tran thi o do + khoa luu toi khi xoa trong o.
 // SPLITFIX1 — rate_prices ORDER BY on dinh khi phan trang.
 // BASERATE6 — app/[hotelId]/rates/base/page.tsx (Gia goc / Base Rate)
@@ -13,6 +15,7 @@
 // GENDET2: them "Khoảng giá an toàn" theo tung loai phong (min/max_price).
 
 import { useEffect, useMemo, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { useParams } from "next/navigation";
@@ -34,7 +37,7 @@ const todayStr = () => {
   const d = new Date();
   return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
 };
-const fmt = (n: number) => n.toLocaleString("vi-VN");
+const fmtPrice = (n: number, currency = "VND") => currency.toUpperCase() === "VND" ? Math.round(n).toLocaleString("vi-VN") : n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); // CURR3-20261218
 
 // CURR1-20261218: VND nguyen, USD 456.23.
 const parsePriceInput = (raw: string, currency = "VND") => moneyInputText(raw, currency);
@@ -61,9 +64,13 @@ const priceOn = (periods: Period[], roomTypeId: string, date: string) => {
 export default function BaseRatePage() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canPlans = perms.can("rates.plans");
+  const plansReadOnly = !perms.loading && !canPlans; // AUDIT1257
   const [types, setTypes] = useState<RoomType[]>([]);
   // FIN1 — tien te doc tu hotels.currency (khong gan cung "VND").
   const [currency, setCurrency] = useState("VND");
+  const fmt = (n: number) => fmtPrice(n, currency); // CURR3-20261218
   const [periods, setPeriods] = useState<Period[]>([]);
   const [saved, setSaved] = useState<Period[]>([]);
   const [deletedIds, setDeletedIds] = useState<string[]>([]);
@@ -164,6 +171,7 @@ export default function BaseRatePage() {
   }
 
   function openAdd(typeId: string) {
+    if (!canPlans) { setErr("Sửa giá gốc cần Quản lý tòa/Admin (rates.plans)."); return; }
     addMinus.reset(); // NOMINUS3-20261217: form moi, bo co cu
     setAddFor(typeId);
     setAddFrom(viewDate);
@@ -173,6 +181,7 @@ export default function BaseRatePage() {
   }
 
   function submitAdd(typeId: string) {
+    if (!canPlans) { setErr("Sửa giá gốc cần Quản lý tòa/Admin (rates.plans)."); return; }
     if (!addFrom || !addTo) { setErr("Chọn đủ ngày bắt đầu và ngày kết thúc."); return; }
     if (addTo < addFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
     const price = Number(parsePriceInput(addPrice, currency));
@@ -188,6 +197,7 @@ export default function BaseRatePage() {
   }
 
   function openEdit(p: Period) {
+    if (!canPlans) { setErr("Sửa giá gốc cần Quản lý tòa/Admin (rates.plans)."); return; }
     editMinus.reset(); addMinus.reset(); // NOMINUS3-20261217: form sua moi, form them (neu co) bi bo
     setEditId(p.id);
     setEditFrom(p.from);
@@ -198,6 +208,7 @@ export default function BaseRatePage() {
   }
 
   function submitEdit(typeId: string) {
+    if (!canPlans) { setErr("Sửa giá gốc cần Quản lý tòa/Admin (rates.plans)."); return; }
     if (!editId) return;
     if (!editFrom || !editTo) { setErr("Chọn đủ ngày bắt đầu và ngày kết thúc."); return; }
     if (editTo < editFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
@@ -217,6 +228,7 @@ export default function BaseRatePage() {
 
   // Khoang gia an toan: nhap gia dung chung cach nhap gia goc (dau "." sau 3 chu so la phan cach nghin).
   function setGuard(typeId: string, key: "min" | "max", raw: string) {
+    if (!canPlans) return;
     // NOMINUS3-20261217: dau tru khong nhap duoc (hook chan + khoa Xac nhan); raw o day chi con so duong/rong.
     setGuardTexts((prev) => ({ ...prev, [typeId]: { ...prev[typeId], [key]: raw } }));
     const v = raw === "" || raw === "-" ? undefined : Number(raw);
@@ -225,6 +237,7 @@ export default function BaseRatePage() {
   }
 
   function removePeriod(id: string) {
+    if (!canPlans) { setErr("Sửa giá gốc cần Quản lý tòa/Admin (rates.plans)."); return; }
     const p = periods.find((x) => x.id === id);
     if (!p) return;
     if (editId === id) editMinus.reset(); // NOMINUS3-20261217: xoa dung giai doan dang sua thi form sua bien mat
@@ -236,6 +249,7 @@ export default function BaseRatePage() {
   // goc moi ap dung cho ca cac ngay da sua tay. Dong khong co han che thi
   // xoa han; dong co han che thi giu han che, chi cap nhat lai gia.
   async function clearOverridesInRanges(ranges: Period[]): Promise<{ cleared: number; kept: number; error: string | null }> {
+    if (!canPlans) return { cleared: 0, kept: 0, error: "Không có quyền rates.plans." };
     let cleared = 0;
     let kept = 0;
     let clearError: string | null = null;
@@ -285,7 +299,7 @@ export default function BaseRatePage() {
           } else {
             // Cot price NOT NULL nen khong xoa duoc dong co han che — ghi de
             // gia thanh gia tu tinh moi (gia goc + %), giu nguyen han che.
-            const newPrice = resolvePlanPrice(plan, row.date, plans, undefined, periods) ?? 0;
+            const newPrice = resolvePlanPrice(plan, row.date, plans, undefined, periods, currency) ?? 0;
             toUpdate.push({ rate_plan_id: row.rate_plan_id, date: row.date, price: newPrice, min_stay: row.min_stay, max_stay: row.max_stay, stop_sell: !!row.stop_sell, cta: !!row.cta, ctd: !!row.ctd });
           }
         }
@@ -325,6 +339,7 @@ export default function BaseRatePage() {
   }
 
   async function confirmSave() {
+    if (!canPlans) { setErr("Sửa giá gốc cần Quản lý tòa/Admin (rates.plans)."); return; }
     // Cho phep chay rieng khi chi tick o "Ap dung cho ca cac ngay da sua
     // tay" ma khong sua giai doan nao (truoc day nut Xac nhan mo vi dirty
     // = false nen o tick khong bao gio chay duoc — do la goc loi BASERATE3).
@@ -448,9 +463,9 @@ export default function BaseRatePage() {
         <div className="flex flex-col items-end gap-1.5">
           <button
             onClick={confirmSave}
-            disabled={(!dirty && !clearOverrides) || saving || guardMinus.minusAttempt || addMinus.minusAttempt || editMinus.minusAttempt}
+            disabled={!canPlans || ((!dirty && !clearOverrides) || saving || guardMinus.minusAttempt || addMinus.minusAttempt || editMinus.minusAttempt)}
             className="cb-btn-primary px-5 py-2.5 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50"
-            title={dirty || clearOverrides ? "Lưu các thay đổi vào cơ sở dữ liệu" : "Chưa có thay đổi nào để lưu"}
+            title={plansReadOnly ? "Chỉ xem giá gốc — sửa cần Quản lý tòa/Admin (rates.plans)" : dirty || clearOverrides ? "Lưu các thay đổi vào cơ sở dữ liệu" : "Chưa có thay đổi nào để lưu"}
           >
             {saving ? "Đang lưu…" : "Xác nhận"}
           </button>
@@ -458,7 +473,7 @@ export default function BaseRatePage() {
             <input
               type="checkbox"
               checked={clearOverrides}
-              disabled={saving}
+              disabled={!canPlans || (saving)}
               onChange={(e) => setClearOverrides(e.target.checked)}
               className="h-3.5 w-3.5"
             />
@@ -467,6 +482,12 @@ export default function BaseRatePage() {
         </div>
       </div>
 
+      {plansReadOnly && (
+        <div className="mt-4 rounded-xl bg-warning-soft px-4 py-3 text-sm text-ink">
+          <b>Chỉ xem giá gốc:</b> vai của bạn ({perms.roleName || "hiện tại"}) không sửa được giai đoạn giá, giá sàn/trần ở tòa này — các ô và nút sửa đã khóa.
+          Sửa giá gốc cần Quản lý tòa/Admin (rates.plans).
+        </div>
+      )}
       {err && (
         <div className="mt-4 rounded-xl border border-danger/40 bg-danger-soft px-4 py-3 text-sm font-medium text-danger">{err}</div>
       )}
@@ -538,8 +559,8 @@ export default function BaseRatePage() {
                       <td className="px-4 py-2.5 text-right font-semibold tabular-nums">{fmt(p.price)}</td>
                       <td className="px-4 py-2.5 text-right">
                         <span className="inline-flex gap-1.5">
-                          <button onClick={() => openEdit(p)} className="rounded-lg border border-line px-2.5 py-1 text-xs font-semibold text-ink hover:bg-primary-soft hover:text-primary">Sửa</button>
-                          <button onClick={() => removePeriod(p.id)} className="rounded-lg border border-line px-2.5 py-1 text-xs font-semibold text-ink hover:bg-danger-soft hover:text-danger">Xoá</button>
+                          <button disabled={!canPlans} onClick={() => openEdit(p)} className="rounded-lg border border-line px-2.5 py-1 text-xs font-semibold text-ink hover:bg-primary-soft hover:text-primary">Sửa</button>
+                          <button disabled={!canPlans} onClick={() => removePeriod(p.id)} className="rounded-lg border border-line px-2.5 py-1 text-xs font-semibold text-ink hover:bg-danger-soft hover:text-danger">Xoá</button>
                         </span>
                       </td>
                     </tr>
@@ -555,7 +576,7 @@ export default function BaseRatePage() {
                 <div className="mt-2 flex flex-wrap items-center gap-3 text-sm text-ink">
                   <label className="flex items-center gap-2 font-medium">
                     Giá sàn
-                    <input onKeyDown={guardMinus.keyDown} onPaste={guardMinus.paste} onBeforeInput={guardMinus.beforeInput} onDrop={guardMinus.drop} onInput={guardMinus.input}
+                    <input disabled={!canPlans} onKeyDown={guardMinus.keyDown} onPaste={guardMinus.paste} onBeforeInput={guardMinus.beforeInput} onDrop={guardMinus.drop} onInput={guardMinus.input}
                       type="text"
                       inputMode="decimal"
                       value={guardTexts[activeType.id]?.min !== undefined ? fmtPriceText(guardTexts[activeType.id].min ?? "", currency) : guard.min === undefined ? "" : fmt(guard.min)}
@@ -568,7 +589,7 @@ export default function BaseRatePage() {
                   </label>
                   <label className="flex items-center gap-2 font-medium">
                     Giá trần
-                    <input onKeyDown={guardMinus.keyDown} onPaste={guardMinus.paste} onBeforeInput={guardMinus.beforeInput} onDrop={guardMinus.drop} onInput={guardMinus.input}
+                    <input disabled={!canPlans} onKeyDown={guardMinus.keyDown} onPaste={guardMinus.paste} onBeforeInput={guardMinus.beforeInput} onDrop={guardMinus.drop} onInput={guardMinus.input}
                       type="text"
                       inputMode="decimal"
                       value={guardTexts[activeType.id]?.max !== undefined ? fmtPriceText(guardTexts[activeType.id].max ?? "", currency) : guard.max === undefined ? "" : fmt(guard.max)}
@@ -596,7 +617,7 @@ export default function BaseRatePage() {
                   <label className="font-medium">Đến</label>
                   <DatePicker value={editTo} onChange={setEditTo} min={editFrom} rangeStart={editFrom} />
                   <label className="font-medium">Giá</label>
-                  <input onKeyDown={editMinus.keyDown} onPaste={editMinus.paste} onBeforeInput={editMinus.beforeInput} onDrop={editMinus.drop} onInput={editMinus.input}
+                  <input disabled={!canPlans} onKeyDown={editMinus.keyDown} onPaste={editMinus.paste} onBeforeInput={editMinus.beforeInput} onDrop={editMinus.drop} onInput={editMinus.input}
                     type="text"
                     inputMode="decimal"
                     value={fmtPriceText(editPrice, currency)}
@@ -606,7 +627,7 @@ export default function BaseRatePage() {
                     className={`cb-input-pill w-36 px-2 py-1.5 text-right font-semibold ${editMinus.minusAttempt || isNegativeMoneyText(editPrice) ? "border-danger focus:border-danger" : ""}`}
                   />
                   <span className="text-[var(--cb-muted)]">{currency}</span>
-                  <button onClick={() => submitEdit(activeType.id)} disabled={editMinus.minusAttempt} className="cb-btn-primary px-4 py-1.5 text-sm disabled:opacity-50">Lưu</button>
+                  <button onClick={() => submitEdit(activeType.id)} disabled={!canPlans || (editMinus.minusAttempt)} className="cb-btn-primary px-4 py-1.5 text-sm disabled:opacity-50">Lưu</button>
                   <button onClick={() => { editMinus.reset(); setEditId(null); setErr(""); }} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
                   {(editMinus.minusAttempt || isNegativeMoneyText(editPrice)) && <span className="w-full text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
                   <span className="w-full text-xs text-[var(--cb-muted)]">Lưu vào danh sách tạm — bấm Xác nhận ở trên để lưu vào cơ sở dữ liệu.</span>
@@ -618,7 +639,7 @@ export default function BaseRatePage() {
                   <label className="font-medium">Đến</label>
                   <DatePicker value={addTo} onChange={setAddTo} min={addFrom} rangeStart={addFrom} />
                   <label className="font-medium">Giá</label>
-                  <input onKeyDown={addMinus.keyDown} onPaste={addMinus.paste} onBeforeInput={addMinus.beforeInput} onDrop={addMinus.drop} onInput={addMinus.input}
+                  <input disabled={!canPlans} onKeyDown={addMinus.keyDown} onPaste={addMinus.paste} onBeforeInput={addMinus.beforeInput} onDrop={addMinus.drop} onInput={addMinus.input}
                     type="text"
                     inputMode="decimal"
                     value={fmtPriceText(addPrice, currency)}
@@ -628,13 +649,13 @@ export default function BaseRatePage() {
                     className={`cb-input-pill w-36 px-2 py-1.5 text-right font-semibold ${addMinus.minusAttempt || isNegativeMoneyText(addPrice) ? "border-danger focus:border-danger" : ""}`}
                   />
                   <span className="text-[var(--cb-muted)]">{currency}</span>
-                  <button onClick={() => submitAdd(activeType.id)} disabled={addMinus.minusAttempt} className="cb-btn-primary px-4 py-1.5 text-sm disabled:opacity-50">Thêm</button>
+                  <button onClick={() => submitAdd(activeType.id)} disabled={!canPlans || (addMinus.minusAttempt)} className="cb-btn-primary px-4 py-1.5 text-sm disabled:opacity-50">Thêm</button>
                   <button onClick={() => { addMinus.reset(); setAddFor(null); setErr(""); }} className="cb-btn-ghost px-3 py-1.5 text-sm">Huỷ</button>
                   {(addMinus.minusAttempt || isNegativeMoneyText(addPrice)) && <span className="w-full text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
                 </div>
               ) : (
                 <div className="border-t border-[var(--nui-bg)] px-4 py-3">
-                  <button onClick={() => openAdd(activeType.id)} className="cb-btn-ghost px-3 py-1.5 text-sm font-semibold">+ Thêm giai đoạn</button>
+                  <button disabled={!canPlans} onClick={() => openAdd(activeType.id)} className="cb-btn-ghost px-3 py-1.5 text-sm font-semibold">+ Thêm giai đoạn</button>
                 </div>
               )}
           </div>

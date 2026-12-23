@@ -1,3 +1,4 @@
+// AUDIT1256-20261223 — Suc khoe chi xem; link Kiem dem/Cai dat/Nhat ky theo quyen xem tuong ung.
 // WEBHOOK1-20261221 — trang thai webhook Vercel.
 // CHANCERT3-20261221 — hien 10 luot gui gan nhat kem ma task lam bang chung.
 "use client";
@@ -9,6 +10,7 @@
 // du lieu that; chua co bang chung thi vang "chua chung minh", khong bia xanh.
 
 import { useCallback, useEffect, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
@@ -89,6 +91,7 @@ function fmtDate(iso: string | null): string {
 export default function ChannexHealth() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
   const { showToast } = useToast();
   const [health, setHealth] = useState<Health | null>(null);
   const [config, setConfig] = useState<ServerConfig | "unknown">("unknown");
@@ -337,8 +340,8 @@ export default function ChannexHealth() {
                   : "Chưa có lần chốt kiểm đêm nào được ghi lại.",
                 autoMissing ? "Chưa tự chạy 2 giờ sáng vì máy chủ chưa có lịch tự động." : "Tự chạy 2 giờ sáng theo giờ tòa khi máy chủ đã cấu hình.",
               ],
-              `/${HOTEL_ID}/night-audit`,
-              "Mở Kiểm đêm"
+              perms.can("night_audit.view") ? `/${HOTEL_ID}/night-audit` : undefined,
+              perms.can("night_audit.view") ? "Mở Kiểm đêm" : undefined
             )}
             {section(
               smtpMissing || health.emailFailed7d > 0 || health.emailUnknown || smtpUnknown || emailNeverSent || emailWaitingNow ? "yellow" : "green",
@@ -349,8 +352,8 @@ export default function ChannexHealth() {
                 health.lastEmailSentAt ? `Gửi thành công gần nhất: ${relTime(health.lastEmailSentAt)}.` : "Chưa từng gửi thành công từ tòa này — chưa chứng minh email hoạt động.",
                 emailErrorIsLatest ? `Lỗi gần nhất: ${health.lastEmailError}` : "",
               ].filter(Boolean),
-              `/${HOTEL_ID}/settings`,
-              "Mở Cài đặt email"
+              perms.can("email.settings") ? `/${HOTEL_ID}/settings` : undefined,
+              perms.can("email.settings") ? "Mở Cài đặt email" : undefined
             )}
             {section("yellow", "Sao lưu dữ liệu", [
               "Chưa chứng minh: chưa có bằng chứng sao lưu/khôi phục tự động đọc được trong PMS.",
@@ -364,8 +367,8 @@ export default function ChannexHealth() {
                   ? `Hoạt động gần nhất được ghi: ${relTime(health.lastActivityAt)}.`
                   : "Chưa đọc được hoạt động gần nhất của tòa này.",
               ],
-              `/${HOTEL_ID}/audit`,
-              "Mở Nhật ký thao tác"
+              perms.can("audit.view") ? `/${HOTEL_ID}/audit` : undefined,
+              perms.can("audit.view") ? "Mở Nhật ký thao tác" : undefined
             )}
           </div>
           {health.alertLines.length > 0 && (

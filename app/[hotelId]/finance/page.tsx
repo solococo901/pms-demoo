@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Finance: xem khi settings.edit/reports.financial; sua thue/phuong thuc/hoa don/tien te can settings.edit.
 // CURR3-20261218 — tab Currencies dung o chon VND/USD dung chung (canh bao khong quy doi + Channex + nhat ky).
 // FREEZE3FIX-20261217 — khong cho nhap dau tru (NOMINUS2-20261217: thu go dau tru thi o do + khoa luu toi khi xoa trong o).
 // NEGMONEY1-20261217 — so bat dau hoa don am/0 hien loi + chan luu, khong kep ve 1.
@@ -15,7 +16,7 @@ import { useParams } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
-import { useCurrentRole } from "@/lib/current-role";
+import { useCurrentRole, fetchHotelPermissions, useHotelPermissions } from "@/lib/current-role";
 import {
   DEFAULT_INVOICE_SETTINGS,
   DEFAULT_PAYMENT_METHODS,
@@ -130,9 +131,9 @@ const subBtn = (on: boolean) =>
   `-mb-px border-b-2 pb-2 text-sm transition hover:brightness-95 active:scale-95 ${on ? "border-primary font-semibold text-primary" : "border-transparent font-medium text-muted hover:text-ink"}`;
 
 // Cong tac bat/tat kieu trang Property (nut switch, bam la luu ngay).
-function Switch({ on, onToggle, label }: { on: boolean; onToggle: () => void; label: string }) {
+function Switch({ on, onToggle, label, disabled = false }: { on: boolean; onToggle: () => void; label: string; disabled?: boolean }) {
   return (
-    <button type="button" role="switch" aria-checked={on} aria-label={label} onClick={onToggle}
+    <button type="button" role="switch" aria-checked={on} aria-label={label} disabled={disabled} onClick={() => { if (!disabled) onToggle(); }}
       className={`h-6 w-11 shrink-0 rounded-full p-0.5 transition hover:brightness-95 active:scale-95 ${on ? "bg-primary" : "bg-line"}`}>
       <span className={`block h-5 w-5 rounded-full bg-surface shadow-sm transition ${on ? "translate-x-5" : ""}`} />
     </button>
@@ -140,16 +141,16 @@ function Switch({ on, onToggle, label }: { on: boolean; onToggle: () => void; la
 }
 
 // Cum "Display in" ben phai hang phuong thuc (2 o check displayPms/displayBooking).
-function DisplayIn({ m, onChange }: { m: MethodRow; onChange: (patch: Partial<PaymentMethod>) => void }) {
+function DisplayIn({ m, onChange, disabled = false }: { m: MethodRow; onChange: (patch: Partial<PaymentMethod>) => void; disabled?: boolean }) {
   return (
     <span className="ml-auto flex flex-wrap items-center gap-3">
       <span className="text-xs text-muted">Display in</span>
       <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted">
-        <input type="checkbox" className="h-4 w-4 accent-primary" checked={m.displayPms} onChange={(e) => onChange({ displayPms: e.target.checked })} />
+        <input disabled={disabled} type="checkbox" className="h-4 w-4 accent-primary" checked={m.displayPms} onChange={(e) => onChange({ displayPms: e.target.checked })} />
         Cloudbeds PMS
       </label>
       <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted">
-        <input type="checkbox" className="h-4 w-4 accent-primary" checked={m.displayBooking} onChange={(e) => onChange({ displayBooking: e.target.checked })} />
+        <input disabled={disabled} type="checkbox" className="h-4 w-4 accent-primary" checked={m.displayBooking} onChange={(e) => onChange({ displayBooking: e.target.checked })} />
         Booking engine and links
       </label>
     </span>
@@ -212,7 +213,11 @@ export default function FinancePage() {
   const params = useParams();
   const { showToast } = useToast();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canEdit = perms.can("settings.edit");
+  const canViewFinance = perms.canAny("settings.edit", "reports.financial");
   const role = useCurrentRole();
+  void role;
   const [tab, setTab] = useState<FinTab>("methods");
   const [sub, setSub] = useState<MethodSub>("card");
   const [methods, setMethods] = useState<MethodRow[]>([]);
@@ -285,7 +290,7 @@ export default function FinancePage() {
         displayPms: !!r.display_pms, displayBooking: !!r.display_booking,
         isDefault: !!r.is_default, sortOrder: Number(r.sort_order ?? 0),
       }));
-      if (rows.length === 0) {
+      if (rows.length === 0 && (await fetchHotelPermissions(HOTEL_ID)).has("settings.edit")) { // AUDIT1256
         // Lan dau mo: seed bo mac dinh (nhu Sources seed cay nguon).
         const seed = DEFAULT_PAYMENT_METHODS.map((m) => ({
           hotel_id: HOTEL_ID, account_id: ACCOUNT_ID, code: m.code, name: m.name, kind: m.kind,
@@ -377,6 +382,7 @@ export default function FinancePage() {
 
   // ---------- Ham thue / phi (FIN2) ----------
   async function saveTaxForm() {
+    if (!canEdit) return;
     const f = taxForm;
     if (!f) return;
     const title = f.title.trim();
@@ -414,6 +420,7 @@ export default function FinancePage() {
   }
 
   async function toggleTax(t: TaxFee) {
+    if (!canEdit) return;
     setTaxes((prev) => prev.map((x) => (x.id === t.id ? { ...x, active: !x.active } : x)));
     const { error } = await supabase.from("taxes_fees").update({ active: !t.active }).eq("id", t.id);
     if (error) {
@@ -425,6 +432,7 @@ export default function FinancePage() {
   }
 
   async function deleteTax(t: TaxFee) {
+    if (!canEdit) return;
     const { error } = await supabase.from("taxes_fees").delete().eq("id", t.id);
     if (error) { showToast("Xoá không thành công: " + error.message, "error"); return; }
     // DB xoa keo cac dong gan (cascade) — dong bo state theo.
@@ -437,6 +445,7 @@ export default function FinancePage() {
   }
 
   async function toggleSourceAssign(tax: TaxFee, sourceId: string, on: boolean) {
+    if (!canEdit) return;
     if (on) {
       setSourceAssigns((prev) => [...prev, { id: `tmp-${tax.id}-${sourceId}`, sourceId, taxId: tax.id, appliesTo: "reservations" }]);
       const { data, error } = await supabase
@@ -458,6 +467,7 @@ export default function FinancePage() {
   }
 
   async function toggleProductAssign(tax: TaxFee, productCode: string, on: boolean) {
+    if (!canEdit) return;
     if (on) {
       setProductAssigns((prev) => [...prev, { id: `tmp-${tax.id}-${productCode}`, taxId: tax.id, productCode }]);
       const { data, error } = await supabase
@@ -479,6 +489,7 @@ export default function FinancePage() {
   }
 
   async function updateMethod(id: string, patch: Partial<PaymentMethod>) {
+    if (!canEdit) return;
     const method = methods.find((m) => m.id === id);
     if (method && (method.code === "direct_bill" || method.name.trim().toLowerCase() === "công nợ") && (patch.active || patch.displayPms || patch.displayBooking)) {
       showToast("“Công nợ” không phải hình thức thu tiền — không bật lại được. Nợ khách bỏ đi xử lý ở Sổ phải thu.", "error"); return;
@@ -493,6 +504,7 @@ export default function FinancePage() {
   }
 
   async function updateSettings(patch: Record<string, unknown>) {
+    if (!canEdit) return;
     // NEGMONEY1-20261217: chan cuoi truoc khi ghi DB. NOMINUS2: da thu go dau tru thi khong ghi so duong con lai.
     if (patch.invoice_start !== undefined && minusInv.minusAttempt) { showToast(NEGATIVE_MONEY_ERROR, "error"); return; }
     if (patch.invoice_start !== undefined && !(Number(patch.invoice_start) >= 1)) {
@@ -508,6 +520,7 @@ export default function FinancePage() {
   // ---------- Hoa don (FIN3): luu cai dat + logo + footer ----------
   // Luu 1 phan cai dat hoa don (merge — khong ghi de toan bo jsonb).
   async function saveInvSettings(patch: Partial<InvoiceSettings>) {
+    if (!canEdit) return;
     const merged = { ...invSet, ...patch };
     setInvSet(merged);
     if (patch.suffix !== undefined) setInvSuffix(merged.suffix);
@@ -516,6 +529,7 @@ export default function FinancePage() {
 
   // Logo nam trong profile khach san — luu kieu merge (khong xay lai profile).
   async function saveLogoUrl(url: string) {
+    if (!canEdit) return;
     const trimmed = url.trim();
     setLogoUrl(trimmed);
     const { error } = await supabase.from("hotels").update({ profile: { ...hotelProfile, logoUrl: trimmed } }).eq("id", HOTEL_ID);
@@ -541,6 +555,7 @@ export default function FinancePage() {
   }
   // Dong bo o soan thao footer vao state (ngon ngu dang chon).
   const syncFooter = () => {
+    if (!canEdit) return;
     const html = footerRef.current?.innerHTML ?? "";
     setInvSet((prev) => ({ ...prev, [footerLang === "vi" ? "footerVi" : "footerEn"]: html }));
     setFooterLen(footerTextLen(html));
@@ -562,8 +577,9 @@ export default function FinancePage() {
     const btn = (label: ReactNode, title: string, onClick: () => void) => (
       <button
         type="button"
+        disabled={!canEdit}
         onMouseDown={(e) => e.preventDefault()}
-        onClick={() => { onClick(); syncFooter(); }}
+        onClick={() => { if (!canEdit) return; onClick(); syncFooter(); }}
         title={title}
         className="flex h-8 min-w-8 cursor-pointer items-center justify-center rounded px-1.5 text-sm text-ink transition hover:bg-primary-soft active:scale-95"
       >
@@ -587,6 +603,7 @@ export default function FinancePage() {
     );
   };
   const insertFooterLink = () => {
+    if (!canEdit) return;
     const url = footerLinkUrl.trim();
     if (!url) return;
     footerRef.current?.focus();
@@ -613,6 +630,7 @@ export default function FinancePage() {
   }, [footerLang, invSetLoaded, tab, invSub]);
 
   async function addCustom() {
+    if (!canEdit) return;
     const name = newName.trim();
     if (!name) { showToast("Nhập tên phương thức trước đã.", "error"); return; }
     const code = slugFromName(name);
@@ -634,6 +652,7 @@ export default function FinancePage() {
   }
 
   async function deleteMethod(m: MethodRow) {
+    if (!canEdit) return;
     if (m.isDefault) return;
     // Chan xoa khi da co giao dich dung phuong thuc nay.
     const { count } = await supabase.from("folio_items").select("id", { count: "exact", head: true }).eq("hotel_id", HOTEL_ID).eq("method", m.code);
@@ -669,14 +688,15 @@ export default function FinancePage() {
   const allCardsPms = cards.length > 0 && cards.every((m) => m.displayPms);
   const allCardsBooking = cards.length > 0 && cards.every((m) => m.displayBooking);
   function setAllBrandsDisplay(field: "displayPms" | "displayBooking", value: boolean) {
+    if (!canEdit) return;
     cards.forEach((m) => void updateMethod(m.id, field === "displayPms" ? { displayPms: value } : { displayBooking: value }));
   }
 
-  if (role !== null && role !== "admin") {
+  if (!perms.loading && !canViewFinance) {
     return (
       <div className="mx-auto w-[80%] py-6 text-sm">
         <h1 className="text-2xl font-bold text-ink">Finance</h1>
-        <p className="mt-4 rounded-lg bg-warning-soft px-4 py-3">Chỉ admin mới xem được mục Finance.</p>
+        <p className="mt-4 rounded-lg bg-warning-soft px-4 py-3">Vai của bạn không có quyền xem Finance. Quản lý tòa/Admin sửa được; kế toán chỉ xem.</p>
       </div>
     );
   }
@@ -722,16 +742,16 @@ export default function FinancePage() {
                 <div className="mt-4 space-y-3">
                   <p className="text-sm text-muted">Cần cổng thanh toán mới trừ thẻ thật — hiện tại thẻ chỉ ghi lại như tiền mặt (lễ tân trừ qua máy POS rồi ghi nhận vào đây).</p>
                   <div className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-surface px-4 py-3">
-                    <Switch on={acceptCards} onToggle={() => { setAcceptCards(!acceptCards); void updateSettings({ accept_credit_cards: !acceptCards }); }} label="Bật/tắt nhận thẻ" />
+                    <Switch disabled={!canEdit} on={acceptCards} onToggle={() => { setAcceptCards(!acceptCards); void updateSettings({ accept_credit_cards: !acceptCards }); }} label="Bật/tắt nhận thẻ" />
                     <span className="font-semibold text-ink">Accept credit cards</span>
                     <span className="ml-auto flex flex-wrap items-center gap-3">
                       <span className="text-xs text-muted">Display in</span>
                       <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={allCardsPms} onChange={(e) => setAllBrandsDisplay("displayPms", e.target.checked)} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={allCardsPms} onChange={(e) => setAllBrandsDisplay("displayPms", e.target.checked)} />
                         Cloudbeds PMS
                       </label>
                       <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={allCardsBooking} onChange={(e) => setAllBrandsDisplay("displayBooking", e.target.checked)} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={allCardsBooking} onChange={(e) => setAllBrandsDisplay("displayBooking", e.target.checked)} />
                         Booking engine and links
                       </label>
                     </span>
@@ -739,12 +759,12 @@ export default function FinancePage() {
                   {!acceptCards && <p className="text-xs text-muted">Đang tắt — mọi phương thức thẻ sẽ ẩn khỏi ngăn ghi tiền.</p>}
                   <div className="flex flex-wrap items-center gap-4 rounded-lg bg-[#f0f3f7] px-4 py-3">
                     <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                      <input type="checkbox" className="h-4 w-4 accent-primary" checked={saveCards} onChange={(e) => { setSaveCards(e.target.checked); void updateSettings({ save_credit_cards: e.target.checked }); }} />
+                      <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={saveCards} onChange={(e) => { setSaveCards(e.target.checked); void updateSettings({ save_credit_cards: e.target.checked }); }} />
                       Save credit cards
                     </label>
                     <span className="text-muted" title="Lưu thông tin thẻ của khách để dùng cho lần sau — chỉ lưu, chưa trừ tiền khi chưa có cổng thanh toán."><InfoIcon /></span>
                     <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                      <input type="checkbox" className="h-4 w-4 accent-primary" checked={requireCvv} onChange={(e) => { setRequireCvv(e.target.checked); void updateSettings({ require_cvv: e.target.checked }); }} />
+                      <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={requireCvv} onChange={(e) => { setRequireCvv(e.target.checked); void updateSettings({ require_cvv: e.target.checked }); }} />
                       Require CVV code
                     </label>
                     <span className="text-muted" title="Bắt nhập mã CVV khi lưu thẻ — chỉ lưu, chưa trừ tiền khi chưa có cổng thanh toán."><InfoIcon /></span>
@@ -757,10 +777,10 @@ export default function FinancePage() {
                     <div className="mt-2 space-y-2">
                       {cards.map((m) => (
                         <div key={m.id} className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-surface px-4 py-3">
-                          <Switch on={m.active} onToggle={() => void updateMethod(m.id, { active: !m.active })} label={`Bật/tắt ${m.name}`} />
+                          <Switch disabled={!canEdit} on={m.active} onToggle={() => void updateMethod(m.id, { active: !m.active })} label={`Bật/tắt ${m.name}`} />
                           <BrandBadge code={m.code} />
                           <span className="font-semibold text-ink">{m.name}</span>
-                          {m.active && <DisplayIn m={m} onChange={(patch) => void updateMethod(m.id, patch)} />}
+                          {m.active && <DisplayIn disabled={!canEdit} m={m} onChange={(patch) => void updateMethod(m.id, patch)} />}
                         </div>
                       ))}
                     </div>
@@ -771,15 +791,15 @@ export default function FinancePage() {
               {sub === "bank" && bank && (
                 <div className="mt-4 space-y-3">
                   <div className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-surface px-4 py-3">
-                    <Switch on={bank.active} onToggle={() => void updateMethod(bank.id, { active: !bank.active })} label="Bật/tắt chuyển khoản ngân hàng" />
+                    <Switch disabled={!canEdit} on={bank.active} onToggle={() => void updateMethod(bank.id, { active: !bank.active })} label="Bật/tắt chuyển khoản ngân hàng" />
                     <span className="font-semibold text-ink">Chuyển khoản ngân hàng</span>
-                    {bank.active && <DisplayIn m={bank} onChange={(patch) => void updateMethod(bank.id, patch)} />}
+                    {bank.active && <DisplayIn disabled={!canEdit} m={bank} onChange={(patch) => void updateMethod(bank.id, patch)} />}
                   </div>
                   <p className="text-xs text-muted">Bật thì khách đặt online thấy thông tin tài khoản dưới đây; tắt thì ẩn khỏi ngăn ghi tiền và trang đặt online.</p>
                   <div className="rounded-lg border border-line bg-surface px-4 py-3">
                     <label className="block">
                       <span className="font-medium text-ink">Thông tin tài khoản nhận tiền (hiện cho khách khi đặt online)</span>
-                      <textarea
+                      <textarea disabled={!canEdit}
                         value={bankDetails}
                         onChange={(e) => setBankDetails(e.target.value)}
                         onBlur={() => void updateSettings({ bank_details: bankDetails.trim() || null })}
@@ -797,10 +817,10 @@ export default function FinancePage() {
                   <p className="text-sm text-muted">Cần cổng thanh toán mới trừ tiền qua ví thật — hiện tại chỉ ghi lại.</p>
                   {alternatives.map((m) => (
                     <div key={m.id} className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-surface px-4 py-3">
-                      <Switch on={m.active} onToggle={() => void updateMethod(m.id, { active: !m.active })} label={`Bật/tắt ${m.name}`} />
+                      <Switch disabled={!canEdit} on={m.active} onToggle={() => void updateMethod(m.id, { active: !m.active })} label={`Bật/tắt ${m.name}`} />
                       <BrandBadge code={m.code} />
                       <span className="font-semibold text-ink">{m.name}</span>
-                      {m.active && <DisplayIn m={m} onChange={(patch) => void updateMethod(m.id, patch)} />}
+                      {m.active && <DisplayIn disabled={!canEdit} m={m} onChange={(patch) => void updateMethod(m.id, patch)} />}
                     </div>
                   ))}
                 </div>
@@ -810,24 +830,24 @@ export default function FinancePage() {
                 <div className="mt-4 space-y-3">
                   <p className="text-sm text-muted">Custom payment methods are record-only and only appear when adding payments within the PMS — chỉ ghi lại, không trừ tiền.</p>
                   <div className="flex flex-wrap gap-2">
-                    <input
+                    <input disabled={!canEdit}
                       value={newName}
                       onChange={(e) => setNewName(e.target.value)}
                       onKeyDown={(e) => { if (e.key === "Enter") void addCustom(); }}
                       placeholder="Tên phương thức mới (vd: Ví MoMo)"
                       className="min-w-56 flex-1 rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary"
                     />
-                    <button onClick={() => void addCustom()} disabled={busy} className="rounded-lg px-3 py-2 text-sm font-semibold text-primary transition hover:bg-primary-soft active:scale-95 disabled:opacity-50">+ Add custom method</button>
+                    <button onClick={() => void addCustom()} disabled={!canEdit || (busy)} className="rounded-lg px-3 py-2 text-sm font-semibold text-primary transition hover:bg-primary-soft active:scale-95 disabled:opacity-50">+ Add custom method</button>
                   </div>
                   <div className="space-y-2">
                     {customs.map((m) => (
                       <div key={m.id} className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-surface px-4 py-3">
-                        <Switch on={m.active} onToggle={() => void updateMethod(m.id, { active: !m.active })} label={`Bật/tắt ${m.name}`} />
+                        <Switch disabled={!canEdit} on={m.active} onToggle={() => void updateMethod(m.id, { active: !m.active })} label={`Bật/tắt ${m.name}`} />
                         <span className="font-semibold text-ink">{m.name}</span>
                         {m.isDefault ? (
                           <span className="ml-auto text-xs text-muted">Mặc định — không xoá được</span>
                         ) : (
-                          <button onClick={() => void deleteMethod(m)} title={`Xoá ${m.name}`} className="ml-auto flex h-8 w-8 items-center justify-center rounded-lg text-muted transition hover:bg-danger-soft hover:text-danger active:scale-95"><TrashIcon /></button>
+                          <button disabled={!canEdit} onClick={() => void deleteMethod(m)} title={`Xoá ${m.name}`} className="ml-auto flex h-8 w-8 items-center justify-center rounded-lg text-muted transition hover:bg-danger-soft hover:text-danger active:scale-95"><TrashIcon /></button>
                         )}
                       </div>
                     ))}
@@ -861,7 +881,7 @@ export default function FinancePage() {
                       <div className="min-w-0 flex-1">
                         <label className="block">
                           <span className="font-medium text-ink">Link ảnh logo</span>
-                          <input
+                          <input disabled={!canEdit}
                             value={logoUrl}
                             onChange={(e) => setLogoUrl(e.target.value)}
                             onBlur={() => void saveLogoUrl(logoUrl)}
@@ -870,7 +890,7 @@ export default function FinancePage() {
                           />
                         </label>
                         <p className="mt-1 text-xs text-muted">Logo hiện trên đầu hoá đơn in. Tải ảnh thật lên / cắt ảnh làm ở Vòng B — ở đây chỉ nhập link ảnh.</p>
-                        {logoUrl && <button onClick={() => void saveLogoUrl("")} className="mt-2 text-sm font-medium text-danger transition hover:brightness-95 active:scale-95">Gỡ logo</button>}
+                        {logoUrl && <button disabled={!canEdit} onClick={() => void saveLogoUrl("")} className="mt-2 text-sm font-medium text-danger transition hover:brightness-95 active:scale-95">Gỡ logo</button>}
                       </div>
                     </div>
                   </div>
@@ -881,13 +901,13 @@ export default function FinancePage() {
                     <div className="mt-3 grid gap-3 sm:grid-cols-2">
                       <label className="block">
                         <span className="font-medium text-ink">Default language</span>
-                        <select value={invSet.defaultLanguage} onChange={(e) => void saveInvSettings({ defaultLanguage: e.target.value as "vi" | "en" })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
+                        <select disabled={!canEdit} value={invSet.defaultLanguage} onChange={(e) => void saveInvSettings({ defaultLanguage: e.target.value as "vi" | "en" })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
                           <option value="vi">Tiếng Việt</option>
                           <option value="en">English</option>
                         </select>
                       </label>
                       <label className="flex cursor-pointer items-end gap-2 pb-2 text-sm text-ink">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.useGuestLanguage} onChange={(e) => void saveInvSettings({ useGuestLanguage: e.target.checked })} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.useGuestLanguage} onChange={(e) => void saveInvSettings({ useGuestLanguage: e.target.checked })} />
                         Use guest language if available
                       </label>
                     </div>
@@ -896,11 +916,11 @@ export default function FinancePage() {
                       <span className="font-medium text-ink">Generate invoice</span>
                       <div className="mt-1 flex gap-4">
                         <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                          <input type="radio" name="genMode" className="h-4 w-4 accent-primary" checked={invSet.generateMode === "automatic"} onChange={() => void saveInvSettings({ generateMode: "automatic" })} />
+                          <input disabled={!canEdit} type="radio" name="genMode" className="h-4 w-4 accent-primary" checked={invSet.generateMode === "automatic"} onChange={() => void saveInvSettings({ generateMode: "automatic" })} />
                           Automatically
                         </label>
                         <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                          <input type="radio" name="genMode" className="h-4 w-4 accent-primary" checked={invSet.generateMode === "manual"} onChange={() => void saveInvSettings({ generateMode: "manual" })} />
+                          <input disabled={!canEdit} type="radio" name="genMode" className="h-4 w-4 accent-primary" checked={invSet.generateMode === "manual"} onChange={() => void saveInvSettings({ generateMode: "manual" })} />
                           Manually
                         </label>
                       </div>
@@ -915,7 +935,7 @@ export default function FinancePage() {
                     <div className="mt-3 grid gap-3 sm:grid-cols-2">
                       <label className="block">
                         <span className="font-medium text-ink">Title *</span>
-                        <input
+                        <input disabled={!canEdit}
                           value={titleLang === "vi" ? invSet.titleVi : invSet.titleEn}
                           onChange={(e) => { const v = e.target.value; setInvSet((p) => ({ ...p, [titleLang === "vi" ? "titleVi" : "titleEn"]: v })); }}
                           onBlur={() => void saveInvSettings({})}
@@ -924,7 +944,7 @@ export default function FinancePage() {
                       </label>
                       <label className="block">
                         <span className="font-medium text-ink">Language</span>
-                        <select value={titleLang} onChange={(e) => setTitleLang(e.target.value as "vi" | "en")} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
+                        <select disabled={!canEdit} value={titleLang} onChange={(e) => setTitleLang(e.target.value as "vi" | "en")} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
                           <option value="vi">Tiếng Việt</option>
                           <option value="en">English</option>
                         </select>
@@ -933,7 +953,7 @@ export default function FinancePage() {
                     <div className="mt-3 grid gap-3 sm:grid-cols-3">
                       <label className="block">
                         <span className="font-medium text-ink">Prefix</span>
-                        <input
+                        <input disabled={!canEdit}
                           value={invPrefix}
                           onChange={(e) => setInvPrefix(e.target.value)}
                           onBlur={() => void updateSettings({ invoice_prefix: invPrefix.trim() || "HD-" })}
@@ -946,7 +966,7 @@ export default function FinancePage() {
                           type="number"
                           min={1}
                           value={invStart}
-                          disabled={invCount > 0}
+                          disabled={!canEdit || (invCount > 0)}
                           aria-invalid={!(invStart >= 1) || minusInv.minusAttempt}
                           onChange={(e) => setInvStart(Number(e.target.value))}
                           onBlur={() => {
@@ -960,7 +980,7 @@ export default function FinancePage() {
                       </label>
                       <label className="block">
                         <span className="font-medium text-ink">Suffix</span>
-                        <input
+                        <input disabled={!canEdit}
                           value={invSuffix}
                           onChange={(e) => setInvSuffix(e.target.value)}
                           onBlur={() => void saveInvSettings({ suffix: invSuffix.trim() })}
@@ -982,20 +1002,20 @@ export default function FinancePage() {
                     <div className="font-semibold text-ink">Invoice details</div>
                     <div className="mt-3 space-y-2">
                       <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showPropertyDetails} onChange={(e) => void saveInvSettings({ showPropertyDetails: e.target.checked })} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showPropertyDetails} onChange={(e) => void saveInvSettings({ showPropertyDetails: e.target.checked })} />
                         Show property details
                       </label>
                       <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showCompanyDetails} onChange={(e) => void saveInvSettings({ showCompanyDetails: e.target.checked })} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showCompanyDetails} onChange={(e) => void saveInvSettings({ showCompanyDetails: e.target.checked })} />
                         Show company details
                       </label>
                       <p className="-mt-1 pl-6 text-xs text-muted">Chưa có thông tin công ty riêng trong PMS nên ô này hiện chỉ lưu — chưa hiện thêm gì trên hoá đơn.</p>
                       <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showRoomColumn} onChange={(e) => void saveInvSettings({ showRoomColumn: e.target.checked })} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showRoomColumn} onChange={(e) => void saveInvSettings({ showRoomColumn: e.target.checked })} />
                         Show room number column
                       </label>
                       <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showTaxSpecifics} onChange={(e) => void saveInvSettings({ showTaxSpecifics: e.target.checked })} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showTaxSpecifics} onChange={(e) => void saveInvSettings({ showTaxSpecifics: e.target.checked })} />
                         Show tax/fee specifics
                       </label>
                       <p className="-mt-1 pl-6 text-xs text-muted">Tắt thì hoá đơn chỉ hiện bảng Tổng hợp VAT, không hiện từng dòng VAT trong bảng kê.</p>
@@ -1006,34 +1026,34 @@ export default function FinancePage() {
                   <div className="rounded-lg border border-line bg-surface px-4 py-4">
                     <div className="font-semibold text-ink">Date display</div>
                     <label className="mt-3 block max-w-xs">
-                      <select value={invSet.dateDisplay} onChange={(e) => void saveInvSettings({ dateDisplay: e.target.value as "transaction" })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
+                      <select disabled={!canEdit} value={invSet.dateDisplay} onChange={(e) => void saveInvSettings({ dateDisplay: e.target.value as "transaction" })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
                         <option value="transaction">Transaction date</option>
                       </select>
                     </label>
                     <p className="mt-1 text-xs text-muted">Hoá đơn hiện ngày giao dịch (ngày tạo hoá đơn).</p>
                     <div className="mt-4 space-y-2">
                       <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.compactInvoices} onChange={(e) => void saveInvSettings({ compactInvoices: e.target.checked })} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.compactInvoices} onChange={(e) => void saveInvSettings({ compactInvoices: e.target.checked })} />
                         Use compact invoices
                       </label>
                       <p className="-mt-1 pl-6 text-xs text-muted">Chỉ lưu trong đợt này — trang in chưa gộp các đêm tiền phòng thành 1 dòng.</p>
                       <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showDueDate} onChange={(e) => void saveInvSettings({ showDueDate: e.target.checked })} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showDueDate} onChange={(e) => void saveInvSettings({ showDueDate: e.target.checked })} />
                         Show invoice due date
                       </label>
                       <p className="-mt-1 pl-6 text-xs text-muted">Chỉ lưu — chưa hiện hạn thanh toán trên hoá đơn.</p>
                       <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.useGuestDocNumber} onChange={(e) => void saveInvSettings({ useGuestDocNumber: e.target.checked })} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.useGuestDocNumber} onChange={(e) => void saveInvSettings({ useGuestDocNumber: e.target.checked })} />
                         Use guest&apos;s Document Number
                       </label>
                       <p className="-mt-1 pl-6 text-xs text-muted">Chỉ lưu — PMS chưa nhập CCCD/số giấy tờ khách.</p>
                       <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showPackageBreakdown} onChange={(e) => void saveInvSettings({ showPackageBreakdown: e.target.checked })} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.showPackageBreakdown} onChange={(e) => void saveInvSettings({ showPackageBreakdown: e.target.checked })} />
                         Show package breakdown option
                       </label>
                       <p className="-mt-1 pl-6 text-xs text-muted">Chỉ lưu — PMS chưa có gói dịch vụ.</p>
                       <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.allowPending} onChange={(e) => void saveInvSettings({ allowPending: e.target.checked })} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={invSet.allowPending} onChange={(e) => void saveInvSettings({ allowPending: e.target.checked })} />
                         Allow invoicing pending transactions
                       </label>
                       <p className="-mt-1 pl-6 text-xs text-muted">Tắt thì ngăn tạo hoá đơn không cho chọn dòng chờ ghi (đêm chưa tới / dịch vụ chưa chốt).</p>
@@ -1044,7 +1064,7 @@ export default function FinancePage() {
                   <div className="rounded-lg border border-line bg-surface px-4 py-4">
                     <div className="flex items-center justify-between gap-3">
                       <div className="font-semibold text-ink">Invoice Footer</div>
-                      <select value={footerLang} onChange={(e) => setFooterLang(e.target.value as "vi" | "en")} className="rounded-lg border border-line bg-surface px-2 py-1.5 text-xs outline-none focus:border-primary">
+                      <select disabled={!canEdit} value={footerLang} onChange={(e) => setFooterLang(e.target.value as "vi" | "en")} className="rounded-lg border border-line bg-surface px-2 py-1.5 text-xs outline-none focus:border-primary">
                         <option value="vi">Tiếng Việt</option>
                         <option value="en">English</option>
                       </select>
@@ -1053,7 +1073,7 @@ export default function FinancePage() {
                       {footerToolbar()}
                       <div
                         ref={footerRef}
-                        contentEditable
+                        contentEditable={canEdit}
                         suppressContentEditableWarning
                         onInput={onFooterInput}
                         onBlur={() => { const html = footerRef.current?.innerHTML ?? ""; void saveInvSettings({ [footerLang === "vi" ? "footerVi" : "footerEn"]: html } as Partial<InvoiceSettings>); }}
@@ -1061,8 +1081,8 @@ export default function FinancePage() {
                       />
                       {showFooterLink && (
                         <div className="mt-2 flex gap-2">
-                          <input className="min-w-0 flex-1 rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary" value={footerLinkUrl} onChange={(e) => setFooterLinkUrl(e.target.value)} placeholder="Dán link (https://...)" onKeyDown={(e) => { if (e.key === "Enter") insertFooterLink(); }} />
-                          <button onClick={insertFooterLink} className="cb-btn-primary shrink-0 px-3 py-1.5 text-xs transition hover:brightness-95 active:scale-95">Chèn link</button>
+                          <input disabled={!canEdit} className="min-w-0 flex-1 rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary" value={footerLinkUrl} onChange={(e) => setFooterLinkUrl(e.target.value)} placeholder="Dán link (https://...)" onKeyDown={(e) => { if (e.key === "Enter") insertFooterLink(); }} />
+                          <button disabled={!canEdit} onClick={insertFooterLink} className="cb-btn-primary shrink-0 px-3 py-1.5 text-xs transition hover:brightness-95 active:scale-95">Chèn link</button>
                           <button onClick={() => setShowFooterLink(false)} className="cb-btn-ghost shrink-0 px-3 py-1.5 text-xs transition hover:brightness-95 active:scale-95">Huỷ</button>
                         </div>
                       )}
@@ -1142,7 +1162,7 @@ export default function FinancePage() {
                   <div className="mt-3 grid gap-3 sm:grid-cols-2">
                     <label className="block">
                       <span className="font-medium text-ink">Type *</span>
-                      <select value={taxForm.type} disabled={taxForm.id !== null} onChange={(e) => setTaxForm({ ...taxForm, type: e.target.value as "tax" | "fee" })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary disabled:opacity-60">
+                      <select value={taxForm.type} disabled={!canEdit || (taxForm.id !== null)} onChange={(e) => setTaxForm({ ...taxForm, type: e.target.value as "tax" | "fee" })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary disabled:opacity-60">
                         <option value="tax">Tax</option>
                         <option value="fee">Fee</option>
                       </select>
@@ -1150,14 +1170,14 @@ export default function FinancePage() {
                     </label>
                     <label className="block">
                       <span className="font-medium text-ink">Title *</span>
-                      <input value={taxForm.title} onChange={(e) => setTaxForm({ ...taxForm, title: e.target.value })} placeholder="Ví dụ: 8%" className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary" />
+                      <input disabled={!canEdit} value={taxForm.title} onChange={(e) => setTaxForm({ ...taxForm, title: e.target.value })} placeholder="Ví dụ: 8%" className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary" />
                       <span className="mt-1 block text-xs text-muted">Mã tự sinh từ tên: {slugFromName(taxForm.title) || "—"}</span>
                     </label>
                     <label className="block">
                       <span className="font-medium text-ink">Amount *</span>
                       <div className="mt-1 flex gap-2">
-                        <input onKeyDown={minusTax.keyDown} onBeforeInput={minusTax.beforeInput} onPaste={minusTax.paste} onDrop={minusTax.drop} onInput={minusTaxInput} type="text" inputMode="decimal" value={taxForm.amountType === "fixed" ? formatMoneyInput(taxForm.amount, currency) : taxForm.amount} aria-invalid={isNegativeMoneyText(taxForm.amount)} onChange={(e) => setTaxForm({ ...taxForm, amount: taxForm.amountType === "fixed" ? moneyInputText(e.target.value, currency) : unsignedDecimalText(e.target.value) })} className={`w-full rounded-lg border bg-surface px-3 py-2 text-sm outline-none ${isNegativeMoneyText(taxForm.amount) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />
-                        <select value={taxForm.amountType} onChange={(e) => setTaxForm({ ...taxForm, amountType: e.target.value as "percent" | "fixed" })} className="rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
+                        <input disabled={!canEdit} onKeyDown={minusTax.keyDown} onBeforeInput={minusTax.beforeInput} onPaste={minusTax.paste} onDrop={minusTax.drop} onInput={minusTaxInput} type="text" inputMode="decimal" value={taxForm.amountType === "fixed" ? formatMoneyInput(taxForm.amount, currency) : taxForm.amount} aria-invalid={isNegativeMoneyText(taxForm.amount)} onChange={(e) => setTaxForm({ ...taxForm, amount: taxForm.amountType === "fixed" ? moneyInputText(e.target.value, currency) : unsignedDecimalText(e.target.value) })} className={`w-full rounded-lg border bg-surface px-3 py-2 text-sm outline-none ${isNegativeMoneyText(taxForm.amount) ? "border-danger focus:border-danger" : "border-line focus:border-primary"}`} />
+                        <select disabled={!canEdit} value={taxForm.amountType} onChange={(e) => setTaxForm({ ...taxForm, amountType: e.target.value as "percent" | "fixed" })} className="rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
                           <option value="percent">Percent</option>
                           <option value="fixed">Fixed</option>
                         </select>
@@ -1167,20 +1187,20 @@ export default function FinancePage() {
                     </label>
                     <label className="block">
                       <span className="font-medium text-ink">Classification</span>
-                      <select value={taxForm.classification} onChange={(e) => setTaxForm({ ...taxForm, classification: e.target.value })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
+                      <select disabled={!canEdit} value={taxForm.classification} onChange={(e) => setTaxForm({ ...taxForm, classification: e.target.value })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
                         {TAX_CLASSIFICATIONS.map((c) => (<option key={c} value={c}>{c}</option>))}
                       </select>
                     </label>
                     {taxForm.amountType === "percent" && (
                       <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                        <input type="checkbox" className="h-4 w-4 accent-primary" checked={taxForm.category === "inclusive"} onChange={(e) => setTaxForm({ ...taxForm, category: e.target.checked ? "inclusive" : "exclusive" })} />
+                        <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={taxForm.category === "inclusive"} onChange={(e) => setTaxForm({ ...taxForm, category: e.target.checked ? "inclusive" : "exclusive" })} />
                         Gồm trong giá (Included in price)
                       </label>
                     )}
                     {taxForm.amountType === "percent" && taxForm.category === "exclusive" && (
                       <label className="block">
                         <span className="font-medium text-ink">Tính trên giá</span>
-                        <select value={taxForm.chargeBase} onChange={(e) => setTaxForm({ ...taxForm, chargeBase: e.target.value as "net" | "gross" })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
+                        <select disabled={!canEdit} value={taxForm.chargeBase} onChange={(e) => setTaxForm({ ...taxForm, chargeBase: e.target.value as "net" | "gross" })} className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-primary">
                           <option value="net">Net</option>
                           <option value="gross">Gross</option>
                         </select>
@@ -1193,7 +1213,7 @@ export default function FinancePage() {
                     <div className="mt-1 flex flex-wrap gap-4">
                       {(["reservations", "products", "on_top_of_fee", "on_top_of_tax"] as const).map((k) => (
                         <label key={k} className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                          <input type="checkbox" className="h-4 w-4 accent-primary" checked={taxForm.availableFor.includes(k)} onChange={(e) => setTaxForm({ ...taxForm, availableFor: e.target.checked ? [...taxForm.availableFor, k] : taxForm.availableFor.filter((x) => x !== k) })} />
+                          <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={taxForm.availableFor.includes(k)} onChange={(e) => setTaxForm({ ...taxForm, availableFor: e.target.checked ? [...taxForm.availableFor, k] : taxForm.availableFor.filter((x) => x !== k) })} />
                           {AVAIL_LABELS[k]}
                         </label>
                       ))}
@@ -1201,11 +1221,11 @@ export default function FinancePage() {
                   </div>
                   <div className="mt-3 flex flex-wrap gap-4">
                     <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                      <input type="checkbox" className="h-4 w-4 accent-primary" checked={taxForm.onTopOfFees} onChange={(e) => setTaxForm({ ...taxForm, onTopOfFees: e.target.checked })} />
+                      <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={taxForm.onTopOfFees} onChange={(e) => setTaxForm({ ...taxForm, onTopOfFees: e.target.checked })} />
                       Cộng dồn lên phí (On top of fees)
                     </label>
                     <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
-                      <input type="checkbox" className="h-4 w-4 accent-primary" checked={taxForm.onTopOfTaxes} onChange={(e) => setTaxForm({ ...taxForm, onTopOfTaxes: e.target.checked })} />
+                      <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={taxForm.onTopOfTaxes} onChange={(e) => setTaxForm({ ...taxForm, onTopOfTaxes: e.target.checked })} />
                       Cộng dồn lên thuế (On top of taxes)
                     </label>
                   </div>
@@ -1213,7 +1233,7 @@ export default function FinancePage() {
                     <p className="mt-2 text-xs text-muted">Thuế cộng dồn chưa tự tính trong đợt này — chỉ lưu.</p>
                   )}
                   <div className="mt-4 flex gap-2">
-                    <button onClick={() => void saveTaxForm()} disabled={taxBusy || minusTax.minusAttempt || isNegativeMoneyText(taxForm.amount)} className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white transition hover:bg-primary-hover active:scale-95 disabled:opacity-50">{taxBusy ? "Đang lưu..." : "Lưu"}</button>
+                    <button onClick={() => void saveTaxForm()} disabled={!canEdit || (taxBusy || minusTax.minusAttempt || isNegativeMoneyText(taxForm.amount))} className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white transition hover:bg-primary-hover active:scale-95 disabled:opacity-50">{taxBusy ? "Đang lưu..." : "Lưu"}</button>
                     <button onClick={() => setTaxForm(null)} className="cb-btn-ghost px-4 py-2 text-sm">Huỷ</button>
                   </div>
                 </div>
@@ -1290,7 +1310,7 @@ export default function FinancePage() {
                           <div className="mt-1 space-y-1">
                             {primarySources.map((s) => (
                               <label key={s.id} className="flex cursor-pointer items-center gap-2 text-sm">
-                                <input type="checkbox" className="h-4 w-4 accent-primary" checked={sourceAssigns.some((a) => a.taxId === assignTax.id && a.sourceId === s.id)} onChange={(e) => void toggleSourceAssign(assignTax, s.id, e.target.checked)} />
+                                <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={sourceAssigns.some((a) => a.taxId === assignTax.id && a.sourceId === s.id)} onChange={(e) => void toggleSourceAssign(assignTax, s.id, e.target.checked)} />
                                 {s.name}{!s.active && <span className="text-xs text-muted">(đã tắt)</span>}
                               </label>
                             ))}
@@ -1299,7 +1319,7 @@ export default function FinancePage() {
                           <div className="mt-1 space-y-1">
                             {thirdSources.map((s) => (
                               <label key={s.id} className="flex cursor-pointer items-center gap-2 text-sm">
-                                <input type="checkbox" className="h-4 w-4 accent-primary" checked={sourceAssigns.some((a) => a.taxId === assignTax.id && a.sourceId === s.id)} onChange={(e) => void toggleSourceAssign(assignTax, s.id, e.target.checked)} />
+                                <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={sourceAssigns.some((a) => a.taxId === assignTax.id && a.sourceId === s.id)} onChange={(e) => void toggleSourceAssign(assignTax, s.id, e.target.checked)} />
                                 {s.name}{!s.active && <span className="text-xs text-muted">(đã tắt)</span>}
                               </label>
                             ))}
@@ -1314,7 +1334,7 @@ export default function FinancePage() {
                       <div className="mt-1 space-y-1">
                         {PRODUCT_CODES.map((p) => (
                           <label key={p.code} className="flex cursor-pointer items-center gap-2 text-sm">
-                            <input type="checkbox" className="h-4 w-4 accent-primary" checked={productAssigns.some((a) => a.taxId === assignTax.id && a.productCode === p.code)} onChange={(e) => void toggleProductAssign(assignTax, p.code, e.target.checked)} />
+                            <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={productAssigns.some((a) => a.taxId === assignTax.id && a.productCode === p.code)} onChange={(e) => void toggleProductAssign(assignTax, p.code, e.target.checked)} />
                             {p.name}
                           </label>
                         ))}

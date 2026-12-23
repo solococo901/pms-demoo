@@ -1,3 +1,4 @@
+// AUDIT1256-20261223 — quyen channels.sync theo vai o toa.
 // AUDIT1222-20261221 — bat buoc dang nhap + quyen toa; property lay tu
 // ket noi da luu cua toa, khong keo feed (thong tin khach) cua toa khac.
 import { NextRequest, NextResponse } from "next/server";
@@ -10,7 +11,7 @@ export async function POST(req: NextRequest) {
     hotelId?: string;
     propertyId?: string;
   };
-  const auth = await requireChannexHotel(req, body.hotelId, {
+  const auth = await requireChannexHotel(req, body.hotelId, { permission: "channels.sync",
     requireProperty: true,
     clientPropertyId: body.propertyId,
   });

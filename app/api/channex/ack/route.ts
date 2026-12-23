@@ -1,3 +1,4 @@
+// AUDIT1256-20261223 — quyen channels.sync theo vai o toa.
 // AUDIT1222-20261221 — bat buoc dang nhap + quyen toa; chi ack revision
 // da ghi nhan thuoc dung toa do (channex_inbox / channex_revisions),
 // khong ack bua revision cua toa khac de lam mat don cua ho.
@@ -12,7 +13,7 @@ export async function POST(req: NextRequest) {
     propertyId?: string;
     revisionIds?: string[];
   };
-  const auth = await requireChannexHotel(req, body.hotelId, {
+  const auth = await requireChannexHotel(req, body.hotelId, { permission: "channels.sync",
     requireProperty: true,
     clientPropertyId: body.propertyId,
   });

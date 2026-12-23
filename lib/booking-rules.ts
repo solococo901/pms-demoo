@@ -1,3 +1,4 @@
+// AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 // AUDIT1252-20261222 — Courtesy Hold chi trung khi cung phong; phong khac cung ngay van giu duoc.
 // AUDIT1251-20261222 — chan phong ca 2 loai (Blocked Dates/Phòng hỏng + Out of Service/Tạm đóng) deu tru ton + chan gan/nhan/giu nhu Cloudbeds.
 // AUDIT1223-20261221 — ban booking-rules dong bo wizard: co stopSellError + arrival/departureError.
@@ -633,6 +634,20 @@ export function stopSellError(
     if (existingCheckIn && existingCheckOut && existingCheckIn <= d && d < existingCheckOut) continue;
     if (restrictions[`${planId}|${d}`]?.stopSell)
       return `Đêm ${fmtDateShort(d)} đang đóng bán theo gói giá này — mở bán lại ở Lịch giá / Chặn phòng & Đóng bán rồi đặt, hoặc chọn gói/kênh khác.`;
+  }
+  return undefined;
+}
+
+export function inventoryStopSellError(
+  invBlocks: InventoryBlock[] | undefined,
+  channelCode: string,
+  roomTypeId: string,
+  checkIn: string,
+  checkOut: string,
+): string | undefined {
+  for (const d of stayDates(checkIn, checkOut)) {
+    const b = inventoryBlockOn(invBlocks ?? [], channelCode, roomTypeId, d);
+    if (b) return `Đêm ${fmtDateShort(d)} đang đóng bán ${b.scope === "channel" ? `trên kênh ${getChannelName(b.channelCode ?? channelCode)}` : "ở tất cả kênh"} — mở bán lại ở Lịch giá / Chặn phòng & Đóng bán rồi đặt, hoặc chọn kênh khác.`;
   }
   return undefined;
 }

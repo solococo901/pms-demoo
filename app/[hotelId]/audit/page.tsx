@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1256-20261223 — nhan nhat ky tao/sua/xoa vai tro.
+// AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 // AUDIT1243-20261222 — nhan Keo tha don/tach ky/chuyen phong trong nhat ky.
 // PROPPERM2-20261221 — nhan nhat ky doi phan quyen tung toa.
 // EMAIL1-20261216 — nhan nhat ky email.
@@ -56,6 +58,10 @@ const ACTION_LABELS: Record<string, string> = {
   ar_compensation_decision: "Quyết định bồi thường nợ khách",
   night_audit_run: "Kiểm đêm",
   hotel_roles_updated: "Đổi phân quyền tòa", // PROPPERM2-20261221
+  property_updated: "Sửa thông tin khách sạn",
+  role_created: "Tạo vai trò",
+  role_updated: "Sửa vai trò",
+  role_deleted: "Xóa vai trò",
 };
 
 const p2 = (n: number) => String(n).padStart(2, "0");

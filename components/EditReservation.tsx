@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — edit/override_rate/override_restrictions/past_dates theo quyen toa.
 // AUDIT1226-20261221 — don tren 14 dem: gop thang thu gon mac dinh, bam moi mo tung dem (mau AUDIT1225).
 // CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // FREEZE2-20261217 — Override chi admin + don truc tiep that.
@@ -12,6 +13,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { NEGATIVE_MONEY_ERROR, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import { DatePicker } from "@/components/DatePicker";
+import { useHotelPermissions } from "@/lib/current-role"; // AUDIT1256-20261223
 import { getChannelName, type BaseRatePeriod, type FolioItem, type RatePlan, type Reservation, type RoomType, type TaxSnapshot } from "@/lib/mock-data";
 import {
   applyNightlyRates,
@@ -71,8 +73,10 @@ type Result = {
 export function editFinalTotal(oldTotal: number, computedTotal: number, mode: EditPriceMode, stayUnchanged: boolean, channelPreserved = false): number {
   return stayUnchanged || channelPreserved || mode === "override" ? oldTotal : computedTotal;
 }
-export function canUseOverride(role: string | null, booking: Reservation): boolean {
-  return role === "admin" && !isTrueChannelBooking(booking); // FREEZE2
+export function canUseOverride(hasOverridePermission: boolean, booking: Reservation): boolean {
+  // AUDIT1256-20261223: Override theo quyen reservations.override_rate
+  // (FO Supervisor/Quan ly/Admin), khong con chi admin; don kenh van khong.
+  return hasOverridePermission && !isTrueChannelBooking(booking);
 }
 
 const fmtDate = (d: string) => d.split("-").reverse().join("/");
@@ -118,6 +122,18 @@ export default function EditReservation(props: {
   onSave: (draft: EditReservationDraft) => Promise<string | null>;
 }) {
   const { booking } = props;
+  const perm = useHotelPermissions(props.hotelId); // AUDIT1256-20261223
+  const canEditRes = perm.can("reservations.edit");
+  const canOverrideRate = perm.can("reservations.override_rate");
+  const canOverrideRestrictions = perm.can("reservations.override_restrictions");
+  const canPastDates = perm.can("reservations.past_dates");
+  const permTitle = (ok: boolean, label: string) => (ok ? undefined : `Vai của bạn không có quyền ${label} ở tòa này`);
+  // AUDIT1256: thieu folio.view thi an moi so tien trong popup sua don.
+  const fmtMoneyPerm = (n: number) => (perm.can("folio.view") ? props.formatMoney(n) : "—");
+  // AUDIT1256: vuot han che ban chi bo min/max stay + CTA/CTD; dong ban (stop-sell) van chan.
+  const effectiveRestrictions: StayRestrictions = canOverrideRestrictions
+    ? Object.fromEntries(Object.entries(props.restrictions).map(([k, v]) => [k, { stopSell: v.stopSell }]))
+    : props.restrictions;
   const minus = useMinusAttempt(); // NOMINUS2-20261217
   const initialCriteria: Criteria = {
     checkIn: booking.checkIn,
@@ -182,11 +198,11 @@ export default function EditReservation(props: {
           // loai/goi/ngay hien tai; loai khac tinh theo goi rieng.
           nightlyRates: editNightlyRatesFor(booking, roomType.id, plan.id, searched.checkIn, searched.checkOut),
           baseRatePeriods: props.baseRatePeriods,
-          restrictions: props.restrictions,
+          restrictions: effectiveRestrictions, // AUDIT1256-20261223
           channelCode: booking.channelCode,
           isLongStay: booking.isLongStay,
           currency: props.currency,
-          today: props.today,
+          today: canPastDates && searched.checkIn < props.today ? searched.checkIn : props.today, // AUDIT1256: past_dates
           booking: effectiveBooking,
         });
         const rawBreakdown = check.breakdown ?? applyNightlyRates(
@@ -233,7 +249,7 @@ export default function EditReservation(props: {
   const computedTotal = draftBreakdown?.grandTotal ?? 0;
   const finalTotal = editFinalTotal(booking.totalAmount, computedTotal, priceMode, stayUnchanged, channelSameNights(booking, draft.checkIn, draft.checkOut));
   const difference = finalTotal - booking.totalAmount;
-  const overrideAllowed = canUseOverride(props.role, booking);
+  const overrideAllowed = canUseOverride(canOverrideRate, booking); // AUDIT1256-20261223
   const draftChanged = !stayUnchanged;
   const selectedResult = results.find((r) => r.key === selectedKey);
 
@@ -247,6 +263,7 @@ export default function EditReservation(props: {
   const balance = finalTotal + extrasTotal + taxLines.vatService + taxLines.roomExclusive - booking.paidAmount - (booking.transferredAmount ?? 0);
 
   async function runSearch() {
+    if (!canEditRes) { setError("Vai của bạn không có quyền sửa đơn ở tòa này — chỉ xem được."); return; } // AUDIT1256
     if (minus.minusAttempt) { setError(NEGATIVE_MONEY_ERROR); return; }
     setError("");
     if (!criteria.checkIn || !criteria.checkOut || criteria.checkOut <= criteria.checkIn) {
@@ -275,6 +292,7 @@ export default function EditReservation(props: {
   }
 
   function updateDraft() {
+    if (!canEditRes) { setError("Vai của bạn không có quyền sửa đơn ở tòa này — chỉ xem được."); return; } // AUDIT1256
     if (minus.minusAttempt) { setError(NEGATIVE_MONEY_ERROR); return; }
     if (criteriaDirty) {
       setError("Tiêu chí đã đổi — bấm Search để kiểm tra phòng trống và giá mới trước khi Update.");
@@ -294,6 +312,9 @@ export default function EditReservation(props: {
   }
 
   async function save() {
+    if (!canEditRes) return setError("Vai của bạn không có quyền sửa đơn ở tòa này — chỉ xem được."); // AUDIT1256
+    if (draft.checkIn < props.today && draft.checkIn !== booking.checkIn && !canPastDates)
+      return setError("Ngày đến đã qua — sửa đơn về ngày quá khứ cần quyền của Quản lý tòa/Admin."); // AUDIT1256
     if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR); // NOMINUS2-20261217
     // CASE5FIX-20261213: ban nhap 0 nguoi lon khong bao gio luu duoc,
     // ke ca khi tieu chi Search bi sua sau khi da Update.
@@ -307,7 +328,7 @@ export default function EditReservation(props: {
     if (!channelTypeErr.ok) return setError(channelTypeErr.error ?? "Đơn kênh không đổi loại phòng trong PMS được.");
     if (booking.status === "in_house" && draft.ratePlanId !== booking.ratePlanId)
       return setError("Gói giá đã khoá sau khi nhận phòng — không đổi gói/giá ở đây. Giảm giá dùng Điều chỉnh (Adjustment), phát sinh dùng Thêm sản phẩm/dịch vụ (Add Products) và Thu tiền (Add Payment) trong Folio.");
-    if (priceMode === "override" && !overrideAllowed) return setError("Override giữ giá cũ chỉ admin làm được; đơn kênh không sửa giá tay.");
+    if (priceMode === "override" && !overrideAllowed) return setError("Override giữ giá cũ cần quyền Override của FO Supervisor/Quản lý/Admin; đơn kênh không sửa giá tay."); // AUDIT1256
     if (taxMode === "recalculate" && !newTaxSnapshot) return setError("Chưa tải được bảng thuế hiện tại — giữ cấu hình thuế hiện tại hoặc tải lại trang.");
     const invWarn = issuedInvoiceEditWarning(props.issuedInvoices ?? []);
     if (invWarn && draftChanged && !(await props.askConfirm(`${invWarn}\n\nVẫn Save Updates?`, "Save Updates"))) return setError("Chưa lưu — kiểm tra hoá đơn đã xuất trước khi sửa đơn.");
@@ -345,6 +366,9 @@ export default function EditReservation(props: {
         <button type="button" onClick={props.onCancel} aria-label="Đóng Edit Reservation" className="cb-btn-ghost flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sm">✕</button>
       </div>
 
+      {!perm.loading && !canEditRes && (
+        <p className="mb-4 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">Vai của bạn chỉ xem được đơn này — sửa ngày/loại phòng/giá cần quyền “Sửa đơn” ở tòa này.</p>
+      )}
       {issuedInvoiceEditWarning(props.issuedInvoices ?? []) && (
         <p className="mb-4 rounded-lg bg-warning-soft px-3 py-2 text-xs text-warning">⚠ {issuedInvoiceEditWarning(props.issuedInvoices ?? [])}</p>
       )}
@@ -377,7 +401,7 @@ export default function EditReservation(props: {
               >
                 <span className="block font-semibold text-ink">{roomTypeName(item.roomTypeId)}{item.roomNumbers.length ? ` · Phòng ${item.roomNumbers.join(", ")}` : " · Chưa gán phòng"}</span>
                 <span className="mt-1 block text-xs text-muted">{fmtDate(item.checkIn)} → {fmtDate(item.checkOut)} · {nightsBetween(item.checkIn, item.checkOut)} đêm · {item.adults ?? item.guests} người lớn{(item.children ?? 0) > 0 ? `, ${item.children} trẻ em` : ""}</span>
-                <span className="mt-1 block text-xs text-muted">{current ? "Đang sửa" : props.accommodations.length > 1 ? `Phòng/đoạn ${index + 1} · bấm để mở` : ""} · {props.formatMoney(isCancelledOrNoShow(item) ? terminalFolioTotals(item, (props.allFolioItems ?? props.folioItems).filter((f) => f.reservationId === item.id)).totalDue : item.totalAmount)}{isCancelledOrNoShow(item) ? ` (trước ${item.status === "cancelled" ? "huỷ" : "không đến"} ${props.formatMoney(item.totalAmount)})` : ""}</span>
+                <span className="mt-1 block text-xs text-muted">{current ? "Đang sửa" : props.accommodations.length > 1 ? `Phòng/đoạn ${index + 1} · bấm để mở` : ""} · {fmtMoneyPerm(isCancelledOrNoShow(item) ? terminalFolioTotals(item, (props.allFolioItems ?? props.folioItems).filter((f) => f.reservationId === item.id)).totalDue : item.totalAmount)}{isCancelledOrNoShow(item) ? ` (trước ${item.status === "cancelled" ? "huỷ" : "không đến"} ${fmtMoneyPerm(item.totalAmount)})` : ""}</span>
               </button>
             );
           })}
@@ -404,7 +428,7 @@ export default function EditReservation(props: {
                 <span className="mb-1 block text-xs font-medium text-muted">Trẻ em</span>
                 <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minus.input} type="number" min={0} className={inputCls} value={criteria.children} onChange={(e) => setCriteria((c) => ({ ...c, children: Number(e.target.value) }))} />
               </label>
-              <button type="button" onClick={() => void runSearch()} disabled={searching || minus.minusAttempt} className="cb-btn-primary self-end px-5 py-2.5 text-sm disabled:opacity-60">{searching ? "Đang kiểm tra…" : "Search"}</button>
+              <button type="button" onClick={() => void runSearch()} disabled={searching || minus.minusAttempt || !canEditRes} title={permTitle(canEditRes, "sửa đơn")} className="cb-btn-primary self-end px-5 py-2.5 text-sm disabled:opacity-60">{searching ? "Đang kiểm tra…" : "Search"}</button>
             </div>
             {criteriaDirty && <p className="mt-2 text-xs text-warning">Tiêu chí đã đổi — bấm Search để cập nhật kết quả.</p>}
             {(!Number.isFinite(criteria.adults) || criteria.adults < 1) && <p className="mt-2 text-xs font-medium text-danger">Phải có ít nhất 1 người lớn.</p>}
@@ -414,19 +438,19 @@ export default function EditReservation(props: {
           <section className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-semibold text-ink">Kết quả · {fmtDate(searched.checkIn)} → {fmtDate(searched.checkOut)} · {nightsBetween(searched.checkIn, searched.checkOut)} đêm</div>
-              <button type="button" onClick={updateDraft} disabled={minus.minusAttempt || criteriaDirty || !selectedResult?.ok} className="cb-btn-primary px-4 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-50">Update</button>
+              <button type="button" onClick={updateDraft} disabled={minus.minusAttempt || criteriaDirty || !selectedResult?.ok || !canEditRes} title={permTitle(canEditRes, "sửa đơn")} className="cb-btn-primary px-4 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-50">Update</button>
             </div>
             {results.length === 0 && <p className="rounded-xl border border-line p-4 text-muted">Kênh này chưa có gói giá nào cho các loại phòng đang bán.</p>}
             {results.map((result) => {
               const selected = selectedKey === result.key;
               const nightly = result.breakdown.perNight.length <= 14
-                ? result.breakdown.perNight.map((n) => n.price === null ? "Chưa có giá" : props.formatMoney(n.price)).join(" · ")
-                : groupByMonth(result.breakdown.perNight).map((g) => `${g.label} · ${g.rows.length} đêm: ${g.rows.some((n) => n.price === null) ? "Chưa có giá" : props.formatMoney(g.rows.reduce((sum, n) => sum + (n.price ?? 0), 0))}`).join(" · "); // AUDIT1226-20261221
+                ? result.breakdown.perNight.map((n) => n.price === null ? "Chưa có giá" : fmtMoneyPerm(n.price)).join(" · ")
+                : groupByMonth(result.breakdown.perNight).map((g) => `${g.label} · ${g.rows.length} đêm: ${g.rows.some((n) => n.price === null) ? "Chưa có giá" : fmtMoneyPerm(g.rows.reduce((sum, n) => sum + (n.price ?? 0), 0))}`).join(" · "); // AUDIT1226-20261221
               return (
                 <button
                   key={result.key}
                   type="button"
-                  disabled={!result.ok}
+                  disabled={!result.ok || !canEditRes}
                   onClick={() => { setSelectedKey(result.key); setError(""); }}
                   aria-pressed={selected}
                   className={`w-full rounded-xl border p-4 text-left transition active:scale-[0.995] ${selected ? "border-primary bg-primary-soft" : "border-line bg-surface"} ${result.ok ? "hover:border-primary hover:bg-primary-soft" : "cursor-not-allowed opacity-60"}`}
@@ -435,12 +459,12 @@ export default function EditReservation(props: {
                     <span>
                       <span className="block font-semibold text-ink">{result.roomType.name} · {result.plan.name}{result.plan.derivedFromId ? " (kế thừa)" : ""}</span>
                       <span className="mt-1 block text-xs text-muted">Tối đa {result.roomType.maxOccupancy} khách · {result.roomsLeft > 0 ? `Còn ${result.roomsLeft} phòng` : `Hết phòng${result.worstDate ? ` đêm ${fmtDate(result.worstDate)}` : ""}`}</span>
-                      <span className="mt-1 block text-xs text-muted">Giá từng đêm: {nightly}{result.breakdown.feesTotal > 0 ? ` · Phụ thu ${props.formatMoney(result.breakdown.feesTotal)}` : ""}</span>
+                      <span className="mt-1 block text-xs text-muted">Giá từng đêm: {nightly}{result.breakdown.feesTotal > 0 ? ` · Phụ thu ${fmtMoneyPerm(result.breakdown.feesTotal)}` : ""}</span>
                       {!result.ok && result.error && <span className="mt-1 block text-xs font-medium text-danger">{result.error}</span>}
                       {result.warnings.map((warning) => <span key={warning} className="mt-1 block text-xs text-warning">{warning}</span>)}
                     </span>
                     <span className="text-right">
-                      <span className="block font-bold text-ink">{props.formatMoney(result.breakdown.grandTotal)}</span>
+                      <span className="block font-bold text-ink">{fmtMoneyPerm(result.breakdown.grandTotal)}</span>
                       <span className="text-xs text-muted">{selected ? "Đang chọn" : "Bấm để chọn"}</span>
                     </span>
                   </span>
@@ -453,14 +477,14 @@ export default function EditReservation(props: {
             <div className="mb-2 font-semibold text-ink">Bản nháp sau Update</div>
             <div className="space-y-1">
               <div className="flex justify-between gap-3"><span>{roomTypeName(draft.roomTypeId)} · {draftPlan?.name ?? draft.ratePlanId}</span><span>{fmtDate(draft.checkIn)} → {fmtDate(draft.checkOut)}</span></div>
-              <div className="flex justify-between gap-3"><span>Tổng cũ</span><span>{props.formatMoney(booking.totalAmount)}</span></div>
-              <div className="flex justify-between gap-3"><span>Tổng tính theo giá mới</span><span>{props.formatMoney(computedTotal)}</span></div>
-              <div className="flex justify-between gap-3 font-semibold"><span>Tổng sẽ lưu</span><span>{props.formatMoney(finalTotal)}</span></div>
-              <div className="flex justify-between gap-3"><span>Chênh lệch</span><span className={difference > 0 ? "text-danger" : difference < 0 ? "text-success" : ""}>{difference > 0 ? "+" : ""}{props.formatMoney(difference)}</span></div>
-              <div className="flex justify-between gap-3 text-muted"><span>Thuế trong giá phòng</span><span>{props.formatMoney(taxLines.vatInclusive)}</span></div>
-              {taxLines.roomExclusive > 0 && <div className="flex justify-between gap-3 text-muted"><span>Thuế cộng thêm tiền phòng</span><span>{props.formatMoney(taxLines.roomExclusive)}</span></div>}
-              <div className="flex justify-between gap-3 text-muted"><span>Đã thu</span><span>{props.formatMoney(booking.paidAmount)}</span></div>
-              <div className="flex justify-between gap-3 font-semibold"><span>{balance >= 0 ? "Còn nợ sau sửa" : "Thừa sau sửa"}</span><span>{props.formatMoney(Math.abs(balance))}</span></div>
+              <div className="flex justify-between gap-3"><span>Tổng cũ</span><span>{fmtMoneyPerm(booking.totalAmount)}</span></div>
+              <div className="flex justify-between gap-3"><span>Tổng tính theo giá mới</span><span>{fmtMoneyPerm(computedTotal)}</span></div>
+              <div className="flex justify-between gap-3 font-semibold"><span>Tổng sẽ lưu</span><span>{fmtMoneyPerm(finalTotal)}</span></div>
+              <div className="flex justify-between gap-3"><span>Chênh lệch</span><span className={difference > 0 ? "text-danger" : difference < 0 ? "text-success" : ""}>{difference > 0 ? "+" : ""}{fmtMoneyPerm(difference)}</span></div>
+              <div className="flex justify-between gap-3 text-muted"><span>Thuế trong giá phòng</span><span>{fmtMoneyPerm(taxLines.vatInclusive)}</span></div>
+              {taxLines.roomExclusive > 0 && <div className="flex justify-between gap-3 text-muted"><span>Thuế cộng thêm tiền phòng</span><span>{fmtMoneyPerm(taxLines.roomExclusive)}</span></div>}
+              <div className="flex justify-between gap-3 text-muted"><span>Đã thu</span><span>{fmtMoneyPerm(booking.paidAmount)}</span></div>
+              <div className="flex justify-between gap-3 font-semibold"><span>{balance >= 0 ? "Còn nợ sau sửa" : "Thừa sau sửa"}</span><span>{fmtMoneyPerm(Math.abs(balance))}</span></div>
             </div>
 
             {draftChanged && computedTotal !== booking.totalAmount && (
@@ -468,11 +492,11 @@ export default function EditReservation(props: {
                 <legend className="font-semibold text-ink">Xử lí chênh lệch giá</legend>
                 <label className="flex cursor-pointer items-start gap-2 rounded-lg bg-surface p-3 transition hover:border-primary">
                   <input type="radio" name="edit-price-mode" checked={priceMode === "continue"} onChange={() => setPriceMode("continue")} className="mt-1" />
-                  <span><b>Continue / + tiền</b><span className="block text-xs text-muted">Áp tổng mới {props.formatMoney(computedTotal)}.</span></span>
+                  <span><b>Continue / + tiền</b><span className="block text-xs text-muted">Áp tổng mới {fmtMoneyPerm(computedTotal)}.</span></span>
                 </label>
                 <label className={`flex items-start gap-2 rounded-lg bg-surface p-3 transition ${overrideAllowed ? "cursor-pointer hover:border-primary" : "cursor-not-allowed opacity-60"}`}>
                   <input type="radio" name="edit-price-mode" checked={priceMode === "override"} disabled={!overrideAllowed} onChange={() => setPriceMode("override")} className="mt-1" />
-                  <span><b>Override · giữ giá cũ</b><span className="block text-xs text-muted">{isTrueChannelBooking(booking) ? "Đơn kênh không Override giá." : overrideAllowed ? `Giữ tổng cũ ${props.formatMoney(booking.totalAmount)}.` : "Chỉ admin mới Override được."}</span></span>
+                  <span><b>Override · giữ giá cũ</b><span className="block text-xs text-muted">{isTrueChannelBooking(booking) ? "Đơn kênh không Override giá." : overrideAllowed ? `Giữ tổng cũ ${fmtMoneyPerm(booking.totalAmount)}.` : "Cần quyền Override (FO Supervisor/Quản lý/Admin)." }</span></span>
                 </label>
               </fieldset>
             )}
@@ -495,7 +519,7 @@ export default function EditReservation(props: {
           )}
           {error && <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">{error}</p>}
           <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={() => void save()} disabled={saving || criteriaDirty || minus.minusAttempt} className="cb-btn-primary flex-1 px-5 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50">{saving ? "Đang lưu..." : "Save Updates"}</button>
+            <button type="button" onClick={() => void save()} disabled={saving || criteriaDirty || minus.minusAttempt || !canEditRes} title={permTitle(canEditRes, "sửa đơn")} className="cb-btn-primary flex-1 px-5 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50">{saving ? "Đang lưu..." : "Save Updates"}</button>
             <button type="button" onClick={props.onCancel} disabled={saving} className="cb-btn-ghost px-5 py-2.5 text-sm disabled:opacity-50">Huỷ</button>
           </div>
           <p className="text-xs text-muted">Update chỉ đưa lựa chọn vào bản nháp. Save Updates mới ghi xuống dữ liệu; Huỷ bỏ toàn bộ bản nháp.</p>

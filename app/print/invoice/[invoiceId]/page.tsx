@@ -1,3 +1,4 @@
+// AUDIT1256-20261223 — in hoa don can folio.invoice o dung toa.
 // AUDIT1222-20261221 — chua dang nhap thi ve /login?next=<trang in nay>, dang nhap xong quay lai dung hoa don (dong bo trang in folio).
 // FREEZE1-20261217 — code freeze fixes (see delivery notes).
 // FOLIOFIX4-20261216 — tien chinh xac theo tien te, thue cong them/ VAT am, footer da loc HTML.
@@ -10,6 +11,7 @@
 import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { fetchHotelPermissions } from "@/lib/current-role";
 import type { FolioItem, Invoice, InvoiceSettings, Reservation } from "@/lib/mock-data";
 import { bookingSourceLabel, DEFAULT_INVOICE_SETTINGS, getChannelName, mergeInvoiceSettings } from "@/lib/mock-data"; // CASE38FIX2-20261215
 
@@ -63,6 +65,12 @@ export default function InvoicePrintPage() {
         const next = window.location.pathname + window.location.search;
         router.replace(`/login?next=${encodeURIComponent(next)}`);
         return;
+      }
+      const { data: hotelRow } = await supabase.from("invoices").select("hotel_id").eq("id", invoiceId).maybeSingle();
+      if (!hotelRow?.hotel_id) { setError("Không tìm thấy hoá đơn."); return; }
+      const permissions = await fetchHotelPermissions(String(hotelRow.hotel_id));
+      if (!permissions.has("folio.invoice") && !permissions.has("folio.view")) {
+        setError("Vai trò của bạn ở khách sạn này không có quyền xem/in hóa đơn."); return;
       }
       const { data, error } = await supabase.from("invoices").select("*").eq("id", invoiceId).single();
       if (error || !data) { setError("Không tìm thấy hoá đơn."); return; }

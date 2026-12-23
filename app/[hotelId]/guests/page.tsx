@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Sua nhan/ghi chu can guests.edit; xuat CSV can guests.export; xem can guests.view.
 // SPLITFIX1 — loader phan trang + doc split fields.
 // GUESTS1 — app/[hotelId]/guests/page.tsx (Khach hang)
 // Danh sach khach gom tu cac don dat phong (khong co bang khach rieng):
@@ -6,6 +7,7 @@
 // xem lich su o (ngay, loai phong, kenh, trang thai, tien) + link sang don.
 
 import { Fragment, Suspense, useEffect, useMemo, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
@@ -62,6 +64,9 @@ type GuestNote = { id: string; note: string; archived: boolean; createdAt: strin
 function GuestsPageInner() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canEditGuests = perms.can("guests.edit");
+  const canExportGuests = perms.can("guests.export");
   const [bookings, setBookings] = useState<DbBooking[] | null>(null);
   const [typeNames, setTypeNames] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
@@ -161,6 +166,7 @@ function GuestsPageInner() {
 
   // Luu nhan vao ho so khach (upsert theo khoa ten+sdt — chua co ho so thi tao moi).
   async function saveTags(g: Guest, tags: string[]): Promise<boolean> {
+    if (!canEditGuests) { showToast("Vai của bạn chỉ xem hồ sơ khách — sửa cần quyền guests.edit.", "error"); return false; }
     setSavingTag(g.key);
     const { error } = await supabase.from("guest_profiles").upsert(
       { id: `gp-${Date.now()}`, hotel_id: HOTEL_ID, account_id: ACCOUNT_ID, key: g.key, name: g.name, phone_digits: normPhone(g.phone), tags },
@@ -185,6 +191,7 @@ function GuestsPageInner() {
 
   // Ho so khach chua co thi tao moi (upsert theo khoa ten+sdt, tra ve id).
   async function ensureProfile(g: Guest): Promise<string | null> {
+    if (!canEditGuests) { showToast("Vai của bạn chỉ xem hồ sơ khách — sửa cần quyền guests.edit.", "error"); return null; }
     const existing = profileIds[g.key];
     if (existing) return existing;
     const { data, error } = await supabase.from("guest_profiles").upsert(
@@ -196,6 +203,7 @@ function GuestsPageInner() {
     return data.id;
   }
   async function addNote(g: Guest) {
+    if (!canEditGuests) { showToast("Vai của bạn chỉ xem hồ sơ khách — sửa cần quyền guests.edit.", "error"); return; }
     const text = (noteDraft[g.key] ?? "").trim();
     if (!text) return;
     setSavingNote(g.key);
@@ -212,11 +220,24 @@ function GuestsPageInner() {
     showToast(`Đã thêm ghi chú cho ${g.name}.`);
   }
   async function archiveNote(g: Guest, noteId: string, archived: boolean) {
+    if (!canEditGuests) { showToast("Vai của bạn chỉ xem hồ sơ khách — sửa cần quyền guests.edit.", "error"); return; }
     const { error } = await supabase.from("guest_notes").update({ archived }).eq("id", noteId);
     if (error) { showToast("Không lưu được: " + error.message, "error"); return; }
     setNotesMap((prev) => ({ ...prev, [g.key]: (prev[g.key] ?? []).map((n) => n.id === noteId ? { ...n, archived } : n) }));
   }
 
+  function exportGuestsCsv() {
+    if (!canExportGuests) { showToast("Xuất dữ liệu khách cần quyền Quản lý tòa/Admin (guests.export).", "error"); return; }
+    const esc = (v: string) => '"' + v.split('"').join('""') + '"';
+    const lines = filtered.map((g) => [esc(g.name), esc(g.phone), esc(g.email), g.stays, g.nights, g.spent, g.lastCheckOut].join(","));
+    const blob = new Blob(["\ufeff" + ["Tên,Số điện thoại,Email,Số lần ở,Tổng đêm,Tổng tiền,Lần ở gần nhất", ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob); const a = document.createElement("a");
+    a.href = url; a.download = "khach-hang.csv"; a.click(); URL.revokeObjectURL(url);
+  }
+
+  if (!perms.loading && !perms.can("guests.view")) {
+    return (<div><h1 className="text-xl font-bold text-ink">Khách hàng</h1><p className="mt-4 rounded-lg bg-warning-soft px-4 py-3 text-sm">Vai của bạn không có quyền xem hồ sơ khách.</p></div>);
+  }
   if (error) {
     return (
       <div>
@@ -244,6 +265,7 @@ function GuestsPageInner() {
           <h1 className="text-xl font-bold text-ink">Khách hàng</h1>
           <p className="text-sm text-muted">Gom từ các đơn đặt phòng — cùng tên + số điện thoại tính là 1 khách. {guests.length} khách · {totalStays} lượt ở.</p>
         </div>
+        <button type="button" onClick={exportGuestsCsv} disabled={!canExportGuests} title={canExportGuests ? "Xuất danh sách khách đang lọc" : "Cần quyền guests.export"} className="cb-btn-ghost px-3 py-2 text-sm disabled:opacity-40">Xuất CSV</button>
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -282,12 +304,12 @@ function GuestsPageInner() {
                       <td className="px-3 py-3 font-medium">{openKey === g.key ? "▾" : "▸"} {g.name}{activeNotes.length > 0 && (<span className="ml-1 text-xs font-normal text-muted">· {activeNotes.length} ghi chú</span>)}</td>
                       <td className="px-3 py-3" onClick={(e) => e.stopPropagation()}>
                         <span className="flex flex-wrap items-center gap-1">
-                          <GuestTagChips tags={tagsMap[g.key] ?? []} onRemove={(t) => removeTag(g, t)} />
+                          <GuestTagChips tags={tagsMap[g.key] ?? []} onRemove={canEditGuests ? (t) => removeTag(g, t) : undefined} />
                           <input
                             value={tagDraft[g.key] ?? ""}
                             onChange={(e) => setTagDraft((prev) => ({ ...prev, [g.key]: e.target.value }))}
                             onKeyDown={(e) => { if (e.key === "Enter") addTag(g); }}
-                            disabled={savingTag === g.key}
+                            disabled={!canEditGuests || (savingTag === g.key)}
                             placeholder="+ Thêm nhãn"
                             className="w-24 rounded-full border border-line bg-surface px-2 py-0.5 text-xs outline-none focus:border-primary"
                           />
@@ -330,7 +352,7 @@ function GuestsPageInner() {
                                   <div key={n.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
                                     <span className="text-muted">{fmtDate(n.createdAt.slice(0, 10))}</span>
                                     <span className="flex-1">{n.note}</span>
-                                    <button onClick={() => archiveNote(g, n.id, true)} className="text-xs text-muted hover:underline">Lưu trữ</button>
+                                    <button disabled={!canEditGuests} onClick={() => archiveNote(g, n.id, true)} className="text-xs text-muted hover:underline">Lưu trữ</button>
                                   </div>
                                 ))}
                               </div>
@@ -346,7 +368,7 @@ function GuestsPageInner() {
                                       <div key={n.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted">
                                         <span>{fmtDate(n.createdAt.slice(0, 10))}</span>
                                         <span className="flex-1 line-through">{n.note}</span>
-                                        <button onClick={() => archiveNote(g, n.id, false)} className="text-xs hover:underline">Khôi phục</button>
+                                        <button disabled={!canEditGuests} onClick={() => archiveNote(g, n.id, false)} className="text-xs hover:underline">Khôi phục</button>
                                       </div>
                                     ))}
                                   </div>
@@ -358,11 +380,11 @@ function GuestsPageInner() {
                                 value={noteDraft[g.key] ?? ""}
                                 onChange={(e) => setNoteDraft((prev) => ({ ...prev, [g.key]: e.target.value }))}
                                 onKeyDown={(e) => { if (e.key === "Enter") addNote(g); }}
-                                disabled={savingNote === g.key}
+                                disabled={!canEditGuests || (savingNote === g.key)}
                                 placeholder="Thêm ghi chú cho khách này... (vd dị ứng đậu phộng, thích tầng cao)"
                                 className="min-w-0 flex-1 rounded-lg border border-line bg-surface px-3 py-1.5 text-sm text-ink outline-none focus:border-primary"
                               />
-                              <button onClick={() => addNote(g)} disabled={savingNote === g.key} className="cb-btn-primary px-3 py-1.5 text-sm">Thêm</button>
+                              <button onClick={() => addNote(g)} disabled={!canEditGuests || (savingNote === g.key)} className="cb-btn-primary px-3 py-1.5 text-sm">Thêm</button>
                             </div>
                           </div>
                         </td>

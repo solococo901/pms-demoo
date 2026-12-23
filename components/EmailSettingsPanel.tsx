@@ -1,8 +1,11 @@
 "use client";
+// AUDIT1257-20261223 — Mau email cua toa: email.settings; SMTP/danh tinh gui/test: chi Admin (email.smtp).
+// AUDIT1256-20261223 — Sua mau/thiet lap email can email.settings; gui test/gui lai can email.send.
 // EMAIL5FIX3-20261216 — preview xac nhan mobile khong tran mep phai.
 // EMAIL5FIX2-20261216 — preview dien thoai khong cat mep phai (bo le mac dinh cua iframe).
 // EMAIL5FIX-20261216 — xac nhan CityHouse Booking + custom layout/HTML, preview, test.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { emailApi, emailAttachmentLabel, emailKindLabel, emailStatusLabel, type EmailMessage, type EmailSettings } from "@/lib/email-client";
 import {
   EMAIL_TEMPLATE_KEYS, EMAIL_VARIABLES, defaultEmailLayout, emailTemplateLabel,
@@ -34,6 +37,10 @@ type HotelInfo = { name: string; logoUrl: string; address: string; phone: string
 
 export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
   const { showToast } = useToast();
+  const perms = useHotelPermissions(hotelId);
+  const canEdit = perms.can("email.settings");
+  const canSend = perms.can("email.send");
+  const canSmtp = perms.can("email.smtp"); // AUDIT1257: chi Admin toan he
   const [settings, setSettings] = useState<EmailSettings | null>(null);
   const [hotel, setHotel] = useState<HotelInfo | null>(null);
   const [messages, setMessages] = useState<EmailMessage[]>([]);
@@ -88,12 +95,11 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
   if (error) return <section className="cb-card mt-6 p-5"><h2 className="text-base font-bold text-ink">Email khách hàng</h2><p className="mt-2 rounded-lg bg-warning-soft px-3 py-2 text-sm text-warning">{error}</p></section>;
   if (!settings || !layout || !preview) return <section className="cb-card mt-6 p-5 text-sm text-muted">Đang tải cài đặt email…</section>;
 
-  const set = <K extends keyof EmailSettings>(key: K, value: EmailSettings[K]) =>
-    setSettings((prev) => prev ? { ...prev, [key]: value } : prev);
-  const setLayout = (patch: Partial<EmailLayout>) =>
-    setSettings((prev) => prev ? { ...prev, layouts: { ...prev.layouts, [templateKey]: { ...prev.layouts[templateKey], ...patch } } } : prev);
+  const set = <K extends keyof EmailSettings>(key: K, value: EmailSettings[K]) => { if (canEdit) setSettings((prev) => prev ? { ...prev, [key]: value } : prev); };
+  const setLayout = (patch: Partial<EmailLayout>) => { if (canEdit) setSettings((prev) => prev ? { ...prev, layouts: { ...prev.layouts, [templateKey]: { ...prev.layouts[templateKey], ...patch } } } : prev); };
 
   async function save() {
+    if (!canEdit) { showToast("Sửa mẫu email cần quyền Quản lý tòa/Admin.", "error"); return; }
     if (!settings) return;
     setBusy("save");
     const result = await emailApi({ action: "save_settings", hotelId, settings });
@@ -104,6 +110,7 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
   }
 
   async function sendTest() {
+    if (!canSmtp) { showToast("Gửi email test qua SMTP toàn hệ chỉ Admin hệ thống làm được.", "error"); return; } // AUDIT1257
     if (!settings) return;
     setBusy("test");
     const result = await emailApi({ action: "test", hotelId, recipient: settings.testRecipient, templateKey, settings });
@@ -115,6 +122,7 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
   }
 
   async function retry(message: EmailMessage) {
+    if (message.kind === "test" ? !canSmtp : !canSend) { showToast(message.kind === "test" ? "Gửi lại email test chỉ Admin hệ thống làm được." : "Vai của bạn không có quyền gửi email.", "error"); return; } // AUDIT1257
     setBusy(message.id);
     const result = await emailApi({ action: "retry", hotelId, messageId: message.id });
     setBusy("");
@@ -123,6 +131,7 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
   }
 
   function resetTemplate() {
+    if (!canEdit) return;
     if (!resetArmed) { setResetArmed(true); return; }
     setSettings((prev) => prev ? {
       ...prev,
@@ -135,6 +144,7 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
   }
 
   function insertVariable(name: string) {
+    if (!canEdit) return;
     const token = `{{${name}}}`;
     const target = layout?.mode === "html" ? htmlRef.current : bodyRef.current;
     if (!target) return;
@@ -155,20 +165,22 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-base font-bold text-ink">Email khách hàng</h2>
-          <p className="mt-0.5 text-sm text-muted">Tuỳ chỉnh layout từng mẫu email cho khách sạn này, giống Email Templates của Cloudbeds. Gửi qua Google Workspace SMTP relay.</p>
+          <p className="mt-0.5 text-sm text-muted">Tuỳ chỉnh layout từng mẫu email cho khách sạn này, giống Email Templates của Cloudbeds.{canSmtp ? " Gửi qua Google Workspace SMTP relay." : " Máy chủ gửi (SMTP) do Admin hệ thống quản lý."}</p>
         </div>
+        {canSmtp && ( /* AUDIT1257: khong lo host/from/bien thieu cho vai theo toa */
         <span className={`rounded-full px-3 py-1 text-xs font-semibold ${smtp?.configured ? "bg-success-soft text-success" : "bg-warning-soft text-warning"}`}>
           {smtp?.configured ? `SMTP sẵn sàng · ${smtp.from}` : `Thiếu ${smtp?.missing.join(", ") || "SMTP_PASS"}`}
         </span>
+        )}
       </div>
 
       <div className="mt-4 grid gap-3 sm:grid-cols-2">
-        <label className={labelCls}>Tên người gửi<input value={settings.fromName} onChange={(e) => set("fromName", e.target.value)} className={inputCls} /></label>
-        <label className={labelCls}>Email trả lời<input value={settings.replyTo} onChange={(e) => set("replyTo", e.target.value)} placeholder="digital@cityhousemore.com" className={inputCls} /></label>
-        <label className={labelCls}>Email nhận test<input value={settings.testRecipient} onChange={(e) => set("testRecipient", e.target.value)} placeholder="digital@cityhousemore.com" className={inputCls} /></label>
+        <label className={labelCls}>Tên người gửi (Admin)<input disabled={!canSmtp} value={settings.fromName} onChange={(e) => set("fromName", e.target.value)} className={inputCls} /></label>
+        <label className={labelCls}>Email trả lời (Admin)<input disabled={!canSmtp} value={settings.replyTo} onChange={(e) => set("replyTo", e.target.value)} placeholder="digital@cityhousemore.com" className={inputCls} /></label>
+        <label className={labelCls}>Email nhận test (Admin)<input disabled={!canSmtp} value={settings.testRecipient} onChange={(e) => set("testRecipient", e.target.value)} placeholder="digital@cityhousemore.com" className={inputCls} /></label>
         <div className="flex flex-wrap items-end gap-2 pb-1">
-          <label className={toggleCls}><input type="checkbox" checked={settings.confirmationEnabled} onChange={(e) => set("confirmationEnabled", e.target.checked)} /> Tự gửi xác nhận đặt phòng</label>
-          <label className={toggleCls}><input type="checkbox" checked={settings.invoiceEnabled} onChange={(e) => set("invoiceEnabled", e.target.checked)} /> Cho gửi hoá đơn PDF</label>
+          <label className={toggleCls}><input disabled={!canEdit} type="checkbox" checked={settings.confirmationEnabled} onChange={(e) => set("confirmationEnabled", e.target.checked)} /> Tự gửi xác nhận đặt phòng</label>
+          <label className={toggleCls}><input disabled={!canEdit} type="checkbox" checked={settings.invoiceEnabled} onChange={(e) => set("invoiceEnabled", e.target.checked)} /> Cho gửi hoá đơn PDF</label>
         </div>
       </div>
 
@@ -177,45 +189,45 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
           <button key={key} onClick={() => setTemplateKey(key)} className={tabCls(templateKey === key)}>{emailTemplateLabel(key)}</button>
         ))}
         <div className="ml-auto flex gap-2">
-          <button onClick={() => setLayout({ mode: "visual" })} className={tabCls(layout.mode === "visual")}>Trực quan</button>
-          <button onClick={() => setLayout({ mode: "html" })} className={tabCls(layout.mode === "html")}>HTML nâng cao</button>
+          <button disabled={!canEdit} onClick={() => setLayout({ mode: "visual" })} className={tabCls(layout.mode === "visual")}>Trực quan</button>
+          <button disabled={!canEdit} onClick={() => setLayout({ mode: "html" })} className={tabCls(layout.mode === "html")}>HTML nâng cao</button>
         </div>
       </div>
 
       <div className="mt-4 grid items-start gap-5 xl:grid-cols-2">
         <div className="space-y-4">
           <label className={labelCls}>Tiêu đề email
-            <input value={settings[SUBJECT_KEY[templateKey]]} onChange={(e) => set(SUBJECT_KEY[templateKey], e.target.value)} className={inputCls} />
+            <input disabled={!canEdit} value={settings[SUBJECT_KEY[templateKey]]} onChange={(e) => set(SUBJECT_KEY[templateKey], e.target.value)} className={inputCls} />
           </label>
 
           {layout.mode === "visual" ? (
             <>
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className={labelCls}>Link ảnh logo (https://...)
-                  <input value={layout.logoUrl} onChange={(e) => setLayout({ logoUrl: e.target.value })} placeholder="https://.../logo.png hoặc /cityhouse-booking-logo.png" className={inputCls} />
+                  <input disabled={!canEdit} value={layout.logoUrl} onChange={(e) => setLayout({ logoUrl: e.target.value })} placeholder="https://.../logo.png hoặc /cityhouse-booking-logo.png" className={inputCls} />
                 </label>
                 <label className={labelCls}>Màu thương hiệu
                   <span className="mt-1 flex items-center gap-2">
-                    <input type="color" value={layout.brandColor} onChange={(e) => setLayout({ brandColor: e.target.value })} className="h-10 w-14 cursor-pointer rounded-lg border border-line bg-surface p-1 transition hover:brightness-95 active:scale-95" />
-                    <input value={layout.brandColor} onChange={(e) => setLayout({ brandColor: e.target.value })} className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink outline-none transition focus:border-primary" />
+                    <input disabled={!canEdit} type="color" value={layout.brandColor} onChange={(e) => setLayout({ brandColor: e.target.value })} className="h-10 w-14 cursor-pointer rounded-lg border border-line bg-surface p-1 transition hover:brightness-95 active:scale-95" />
+                    <input disabled={!canEdit} value={layout.brandColor} onChange={(e) => setLayout({ brandColor: e.target.value })} className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink outline-none transition focus:border-primary" />
                   </span>
                 </label>
               </div>
               <div className="flex flex-wrap gap-2">
                 {hotel?.logoUrl && layout.logoUrl !== hotel.logoUrl && (
-                  <button onClick={() => setLayout({ logoUrl: hotel.logoUrl })} className="cb-btn-ghost px-3 py-1.5 text-xs">Dùng logo khách sạn đã có</button>
+                  <button disabled={!canEdit} onClick={() => setLayout({ logoUrl: hotel.logoUrl })} className="cb-btn-ghost px-3 py-1.5 text-xs">Dùng logo khách sạn đã có</button>
                 )}
                 {templateKey === "confirmation" && layout.logoUrl !== "/cityhouse-booking-logo.png" && (
-                  <button onClick={() => setLayout({ logoUrl: "/cityhouse-booking-logo.png", brandColor: "#1e3a6e" })} className="cb-btn-ghost px-3 py-1.5 text-xs">Dùng logo CityHouse Booking</button>
+                  <button disabled={!canEdit} onClick={() => setLayout({ logoUrl: "/cityhouse-booking-logo.png", brandColor: "#1e3a6e" })} className="cb-btn-ghost px-3 py-1.5 text-xs">Dùng logo CityHouse Booking</button>
                 )}
-                {layout.logoUrl && <button onClick={() => setLayout({ logoUrl: "" })} className="cb-btn-ghost px-3 py-1.5 text-xs">Gỡ logo</button>}
+                {layout.logoUrl && <button disabled={!canEdit} onClick={() => setLayout({ logoUrl: "" })} className="cb-btn-ghost px-3 py-1.5 text-xs">Gỡ logo</button>}
                 <span className="self-center text-xs text-muted">Dùng link ảnh công khai hoặc /cityhouse-booking-logo.png đã đặt trong public. Khi lên VPS, NEXT_PUBLIC_APP_URL phải là domain thật để Gmail tải được logo.</span>
               </div>
               <label className={labelCls}>Dòng đầu email (header)
-                <input value={layout.headerText} onChange={(e) => setLayout({ headerText: e.target.value })} className={inputCls} />
+                <input disabled={!canEdit} value={layout.headerText} onChange={(e) => setLayout({ headerText: e.target.value })} className={inputCls} />
               </label>
               <label className={labelCls}>Lời mở đầu
-                <textarea value={layout.introText} onChange={(e) => setLayout({ introText: e.target.value })} rows={2} className={inputCls} placeholder="Ví dụ: Chào mừng quý khách đến với {{hotel_name}}." />
+                <textarea disabled={!canEdit} value={layout.introText} onChange={(e) => setLayout({ introText: e.target.value })} rows={2} className={inputCls} placeholder="Ví dụ: Chào mừng quý khách đến với {{hotel_name}}." />
               </label>
             </>
           ) : (
@@ -225,12 +237,12 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
           )}
 
           <label className={labelCls}>{layout.mode === "html" ? "Nội dung chữ dự phòng (khi hộp thư không hiện HTML)" : "Nội dung chính"}
-            <textarea ref={bodyRef} value={settings[BODY_KEY[templateKey]]} onChange={(e) => set(BODY_KEY[templateKey], e.target.value)} rows={layout.mode === "html" ? 5 : 7} className={inputCls} />
+            <textarea disabled={!canEdit} ref={bodyRef} value={settings[BODY_KEY[templateKey]]} onChange={(e) => set(BODY_KEY[templateKey], e.target.value)} rows={layout.mode === "html" ? 5 : 7} className={inputCls} />
           </label>
 
           {layout.mode === "html" && (
             <label className={labelCls}>Mã HTML email
-              <textarea ref={htmlRef} value={layout.htmlTemplate} onChange={(e) => setLayout({ htmlTemplate: e.target.value })} rows={18} spellCheck={false}
+              <textarea disabled={!canEdit} ref={htmlRef} value={layout.htmlTemplate} onChange={(e) => setLayout({ htmlTemplate: e.target.value })} rows={18} spellCheck={false}
                 className="mt-1 w-full rounded-lg border border-line bg-[#17293e] px-3 py-2 font-mono text-xs leading-relaxed text-white outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20" />
             </label>
           )}
@@ -244,7 +256,7 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
             <div className="text-sm font-medium text-ink">Chèn biến vào {layout.mode === "html" ? "HTML" : "nội dung"}</div>
             <div className="mt-2 flex flex-wrap gap-1.5">
               {EMAIL_VARIABLES.map((name) => (
-                <button key={name} onClick={() => insertVariable(name)} title={`Chèn {{${name}}}`}
+                <button disabled={!canEdit} key={name} onClick={() => insertVariable(name)} title={`Chèn {{${name}}}`}
                   className="rounded-full border border-line bg-surface px-2.5 py-1 font-mono text-xs text-ink transition hover:bg-surface-muted hover:brightness-95 active:scale-95">
                   {`{{${name}}}`}
                 </button>
@@ -257,42 +269,42 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
               <div>
                 <div className="text-sm font-medium text-ink">Khối thông tin đặt phòng</div>
                 <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                  <label className={toggleCls}><input type="checkbox" checked={layout.showBookingInfo} onChange={(e) => setLayout({ showBookingInfo: e.target.checked })} /> Hiện khối thông tin</label>
-                  <label className={toggleCls}><input type="checkbox" checked={layout.showGuestName} disabled={!layout.showBookingInfo} onChange={(e) => setLayout({ showGuestName: e.target.checked })} /> Tên khách</label>
-                  <label className={toggleCls}><input type="checkbox" checked={layout.showDates} disabled={!layout.showBookingInfo} onChange={(e) => setLayout({ showDates: e.target.checked })} /> Ngày đến / đi / số đêm</label>
-                  <label className={toggleCls}><input type="checkbox" checked={layout.showRoomType} disabled={!layout.showBookingInfo} onChange={(e) => setLayout({ showRoomType: e.target.checked })} /> Loại phòng / số phòng</label>
-                  <label className={toggleCls}><input type="checkbox" checked={layout.showTotal} disabled={!layout.showBookingInfo} onChange={(e) => setLayout({ showTotal: e.target.checked })} /> Tổng tiền</label>
-                  <label className={toggleCls}><input type="checkbox" checked={layout.showBalance} disabled={!layout.showBookingInfo} onChange={(e) => setLayout({ showBalance: e.target.checked })} /> Số còn lại</label>
+                  <label className={toggleCls}><input disabled={!canEdit} type="checkbox" checked={layout.showBookingInfo} onChange={(e) => setLayout({ showBookingInfo: e.target.checked })} /> Hiện khối thông tin</label>
+                  <label className={toggleCls}><input type="checkbox" checked={layout.showGuestName} disabled={!canEdit || (!layout.showBookingInfo)} onChange={(e) => setLayout({ showGuestName: e.target.checked })} /> Tên khách</label>
+                  <label className={toggleCls}><input type="checkbox" checked={layout.showDates} disabled={!canEdit || (!layout.showBookingInfo)} onChange={(e) => setLayout({ showDates: e.target.checked })} /> Ngày đến / đi / số đêm</label>
+                  <label className={toggleCls}><input type="checkbox" checked={layout.showRoomType} disabled={!canEdit || (!layout.showBookingInfo)} onChange={(e) => setLayout({ showRoomType: e.target.checked })} /> Loại phòng / số phòng</label>
+                  <label className={toggleCls}><input type="checkbox" checked={layout.showTotal} disabled={!canEdit || (!layout.showBookingInfo)} onChange={(e) => setLayout({ showTotal: e.target.checked })} /> Tổng tiền</label>
+                  <label className={toggleCls}><input type="checkbox" checked={layout.showBalance} disabled={!canEdit || (!layout.showBookingInfo)} onChange={(e) => setLayout({ showBalance: e.target.checked })} /> Số còn lại</label>
                 </div>
               </div>
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className={labelCls}>Chữ trên nút bấm
-                  <input value={layout.buttonText} onChange={(e) => setLayout({ buttonText: e.target.value })} placeholder="Ví dụ: Xem website khách sạn" className={inputCls} />
+                  <input disabled={!canEdit} value={layout.buttonText} onChange={(e) => setLayout({ buttonText: e.target.value })} placeholder="Ví dụ: Xem website khách sạn" className={inputCls} />
                 </label>
                 <label className={labelCls}>Link nút bấm (https://...)
-                  <input value={layout.buttonUrl} onChange={(e) => setLayout({ buttonUrl: e.target.value })} placeholder={hotel?.websiteUrl || "https://..."} className={inputCls} />
+                  <input disabled={!canEdit} value={layout.buttonUrl} onChange={(e) => setLayout({ buttonUrl: e.target.value })} placeholder={hotel?.websiteUrl || "https://..."} className={inputCls} />
                 </label>
               </div>
               {hotel?.websiteUrl && layout.buttonUrl !== hotel.websiteUrl && (
-                <button onClick={() => setLayout({ buttonUrl: hotel.websiteUrl, buttonText: layout.buttonText || "Xem website khách sạn" })} className="cb-btn-ghost px-3 py-1.5 text-xs">Dùng link website khách sạn</button>
+                <button disabled={!canEdit} onClick={() => setLayout({ buttonUrl: hotel.websiteUrl, buttonText: layout.buttonText || "Xem website khách sạn" })} className="cb-btn-ghost px-3 py-1.5 text-xs">Dùng link website khách sạn</button>
               )}
               <label className={labelCls}>Chân email (footer)
-                <textarea value={layout.footerText} onChange={(e) => setLayout({ footerText: e.target.value })} rows={3} className={inputCls} />
+                <textarea disabled={!canEdit} value={layout.footerText} onChange={(e) => setLayout({ footerText: e.target.value })} rows={3} className={inputCls} />
               </label>
               {templateKey === "confirmation" && (
                 <div className="space-y-3 rounded-xl border border-line bg-surface-muted p-3">
                   <div className="text-sm font-bold text-ink">Nội dung xác nhận CityHouse Booking</div>
                   <label className={labelCls}>Chính sách hủy phòng
-                    <textarea value={layout.cancellationPolicy} onChange={(e) => setLayout({ cancellationPolicy: e.target.value })} rows={3} className={inputCls} />
+                    <textarea disabled={!canEdit} value={layout.cancellationPolicy} onChange={(e) => setLayout({ cancellationPolicy: e.target.value })} rows={3} className={inputCls} />
                   </label>
                   <label className={labelCls}>Chuẩn bị nhận phòng
-                    <textarea value={layout.prepareCheckin} onChange={(e) => setLayout({ prepareCheckin: e.target.value })} rows={2} className={inputCls} />
+                    <textarea disabled={!canEdit} value={layout.prepareCheckin} onChange={(e) => setLayout({ prepareCheckin: e.target.value })} rows={2} className={inputCls} />
                   </label>
                   <div className="grid gap-3 sm:grid-cols-2">
-                    <label className={labelCls}>Hỗ trợ tại cơ sở — điện thoại<input value={layout.supportPhone} onChange={(e) => setLayout({ supportPhone: e.target.value })} className={inputCls} /></label>
-                    <label className={labelCls}>Hỗ trợ tại cơ sở — email<input value={layout.supportEmail} onChange={(e) => setLayout({ supportEmail: e.target.value })} className={inputCls} /></label>
-                    <label className={labelCls}>Hỗ trợ đặt phòng — điện thoại<input value={layout.bookingSupportPhone} onChange={(e) => setLayout({ bookingSupportPhone: e.target.value })} className={inputCls} /></label>
-                    <label className={labelCls}>Hỗ trợ đặt phòng — email<input value={layout.bookingSupportEmail} onChange={(e) => setLayout({ bookingSupportEmail: e.target.value })} className={inputCls} /></label>
+                    <label className={labelCls}>Hỗ trợ tại cơ sở — điện thoại<input disabled={!canEdit} value={layout.supportPhone} onChange={(e) => setLayout({ supportPhone: e.target.value })} className={inputCls} /></label>
+                    <label className={labelCls}>Hỗ trợ tại cơ sở — email<input disabled={!canEdit} value={layout.supportEmail} onChange={(e) => setLayout({ supportEmail: e.target.value })} className={inputCls} /></label>
+                    <label className={labelCls}>Hỗ trợ đặt phòng — điện thoại<input disabled={!canEdit} value={layout.bookingSupportPhone} onChange={(e) => setLayout({ bookingSupportPhone: e.target.value })} className={inputCls} /></label>
+                    <label className={labelCls}>Hỗ trợ đặt phòng — email<input disabled={!canEdit} value={layout.bookingSupportEmail} onChange={(e) => setLayout({ bookingSupportEmail: e.target.value })} className={inputCls} /></label>
                   </div>
                   <p className="text-xs text-muted">Email xác nhận tự đính kèm PDF CityHouse_Booking_&lt;mã đơn&gt;.pdf giống mẫu. Ưu đãi chỉ hiện khi Folio có điều chỉnh giảm tiền phòng thật.</p>
                 </div>
@@ -325,14 +337,14 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
       </div>
 
       <div className="mt-5 flex flex-wrap gap-2">
-        <button onClick={() => void save()} disabled={busy !== ""} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">{busy === "save" ? "Đang lưu..." : "Lưu layout email"}</button>
-        <button onClick={() => void sendTest()} disabled={busy !== ""} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">{busy === "test" ? "Đang gửi..." : `Gửi test mẫu ${emailTemplateLabel(templateKey)}`}</button>
-        <button onClick={resetTemplate} disabled={busy !== ""} className={`px-4 py-2 text-sm disabled:opacity-50 ${resetArmed ? "rounded-lg bg-danger font-semibold text-white transition hover:brightness-95 active:scale-95" : "cb-btn-ghost"}`}>
+        <button onClick={() => void save()} disabled={!canEdit || (busy !== "")} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">{busy === "save" ? "Đang lưu..." : "Lưu layout email"}</button>
+        <button onClick={() => void sendTest()} disabled={!canSmtp || (busy !== "")} title={canSmtp ? undefined : "Chỉ Admin hệ thống gửi email test"} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">{busy === "test" ? "Đang gửi..." : `Gửi test mẫu ${emailTemplateLabel(templateKey)}`}</button>
+        <button onClick={resetTemplate} disabled={!canEdit || (busy !== "")} className={`px-4 py-2 text-sm disabled:opacity-50 ${resetArmed ? "rounded-lg bg-danger font-semibold text-white transition hover:brightness-95 active:scale-95" : "cb-btn-ghost"}`}>
           {resetArmed ? "Bấm lần nữa để đặt lại mặc định" : "Đặt lại mẫu mặc định"}
         </button>
         <button onClick={() => void load()} disabled={busy !== ""} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Tải lại</button>
       </div>
-      <p className="mt-2 text-xs text-muted">Gửi test dùng mẫu đang sửa trên màn hình, kể cả chưa lưu. Dữ liệu trong email test là dữ liệu mẫu.</p>
+      <p className="mt-2 text-xs text-muted">{canSmtp ? "Gửi test dùng mẫu đang sửa trên màn hình, kể cả chưa lưu. Dữ liệu trong email test là dữ liệu mẫu." : "Tên người gửi, email trả lời/test và gửi test là phần SMTP toàn hệ — chỉ Admin hệ thống sửa/gửi. Bạn vẫn sửa và lưu mẫu email của khách sạn này."}</p>
 
       <h3 className="mt-6 text-sm font-bold text-ink">Nhật ký email gần đây</h3>
       {messages.length === 0 ? <p className="mt-2 text-sm text-muted">Chưa có email nào.</p> : (
@@ -346,7 +358,7 @@ export default function EmailSettingsPanel({ hotelId }: { hotelId: string }) {
               <span className="text-xs text-muted">{fmtTime(m.sentAt ?? m.createdAt)}</span>
               {!!m.attachments?.length && <span className="w-full text-xs text-muted">Đính kèm: {m.attachments.map(emailAttachmentLabel).join(", ")}</span>}
               {m.error && <span className="w-full break-words text-xs leading-relaxed text-danger">{m.error}</span>}
-              {m.status === "failed" && <button onClick={() => void retry(m)} disabled={busy !== ""} className="ml-auto text-sm text-primary underline transition hover:brightness-90 active:scale-95 disabled:opacity-50">{busy === m.id ? "Đang gửi..." : "Gửi lại"}</button>}
+              {m.status === "failed" && <button onClick={() => void retry(m)} disabled={(m.kind === "test" ? !canSmtp : !canSend) || (busy !== "")} className="ml-auto text-sm text-primary underline transition hover:brightness-90 active:scale-95 disabled:opacity-50">{busy === m.id ? "Đang gửi..." : "Gửi lại"}</button>}
             </div>
           ))}
         </div>

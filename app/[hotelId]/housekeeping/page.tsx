@@ -1,4 +1,6 @@
+// AUDIT1257-20261223
 "use client";
+// AUDIT1256-20261223 — Buong phong: Chua don/Dang don/Sach=housekeeping.update (hoac inspect); Ngung ban/mo ngung them availability.block; an ten khach neu khong guests.view.
 
 // NATEUI7 — app/[hotelId]/housekeeping/page.tsx (Buong phong)
 // Phong theo trang thai don phong, phong tra hom nay len dau; doi sang token toi gian 2026-11-21.
@@ -7,6 +9,7 @@
 // CASE13FIX-20261213 — don dang o hien "Dang o", khong phai "Khach den".
 
 import { useEffect, useMemo, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
@@ -89,6 +92,18 @@ export default function HousekeepingPage() {
   const params = useParams();
   const HOTEL_ID =
     typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canUpdate = perms.can("housekeeping.update");
+  const canInspect = perms.can("housekeeping.inspect");
+  const canBlock = perms.can("availability.block");
+  const canSeeGuest = perms.can("guests.view");
+  // Sach la buoc cuoi cua vong don (Dọn xong) nen housekeeping.update lam duoc,
+  // khop trigger SQL 68 (chi trang thai 'inspected' chua co trong UI moi can
+  // housekeeping.inspect). Ngung ban/mo ngung van can availability.block,
+  // va van can update/inspect vi RLS bang rooms chi cho 2 quyen do ghi.
+  const canSetHK = (prev: Room["housekeepingStatus"] | undefined, next: Room["housekeepingStatus"]) =>
+    (canUpdate || canInspect) &&
+    (next === "out_of_order" || prev === "out_of_order" ? canBlock : true);
   const [hotelName, setHotelName] = useState("");
   const [todayStr, setTodayStr] = useState("");
   const [typeNames, setTypeNames] = useState<Record<string, string>>({});
@@ -207,20 +222,25 @@ export default function HousekeepingPage() {
   }, [HOTEL_ID]);
 
   async function setHK(roomNumber: string, next: Room["housekeepingStatus"]) {
+    const prevForPerm = rooms.find((r) => r.number === roomNumber)?.housekeepingStatus;
+    if (!canSetHK(prevForPerm, next)) { setDbError(next === "out_of_order" || prevForPerm === "out_of_order" ? "Ngừng bán/mở ngừng bán cần quyền chặn phòng — buồng phòng không làm được." : "Vai của bạn không có quyền cập nhật trạng thái dọn."); return; }
     setBusy(roomNumber);
     setDbError("");
     const prevStatus = rooms.find((r) => r.number === roomNumber)?.housekeepingStatus;
-    const { error } = await supabase
+    const { data: updated, error } = await supabase
       .from("rooms")
       .update({ housekeeping_status: next })
       .eq("hotel_id", HOTEL_ID)
-      .eq("number", roomNumber);
+      .eq("number", roomNumber)
+      .select("number");
     setBusy(null);
-    if (error) {
+    // RLS chan ghi thi Supabase khong bao loi ma tra 0 dong — phai kiem tra
+    // so dong that, khong thi giao dien hien da doi nhung tai lai lai cu.
+    if (error || !updated || updated.length === 0) {
       setDbError(
-        "Không đổi được trạng thái phòng: " +
-          error.message +
-          " — chạy file SQL 22 (HKBOARD) trong Supabase để mở quyền đổi trạng thái dọn phòng cho lễ tân / buồng phòng."
+        "Không đổi được trạng thái phòng" +
+          (error ? ": " + error.message : " (cơ sở dữ liệu không ghi dòng nào)") +
+          " — kiểm tra vai của bạn ở tòa này có quyền Cập nhật trạng thái dọn và SQL 68 đã chạy chưa."
       );
       return;
     }
@@ -305,11 +325,17 @@ export default function HousekeepingPage() {
       <p className="mt-1 text-sm text-muted">
         Phòng trả hôm nay xếp lên đầu — dọn xong bấm “Dọn xong”, phòng sạch cho lễ
         tân gán. Chặn phòng theo ngày (bảo trì, chủ giữ) làm ở{" "}
-        <Link href={`/${HOTEL_ID}/inventory`} className="text-primary underline">
-          Chặn phòng &amp; Đóng bán
-        </Link>
+        {canBlock ? <Link href={`/${HOTEL_ID}/inventory`} className="text-primary underline">Chặn phòng &amp; Đóng bán</Link> : "Chặn phòng & Đóng bán (FO/Supervisor)"}
         .
       </p>
+
+      {!perms.loading && !canUpdate && !canInspect && (
+        <div className="mt-4 rounded-lg border border-warning bg-warning-soft p-3 text-sm text-warning">
+          Vai của bạn ở tòa này{perms.roleName ? ` (${perms.roleName})` : ""} chưa có quyền
+          Cập nhật trạng thái dọn nên các nút dọn phòng đang bị khóa — nhờ Admin gán vai
+          Buồng phòng / FO hoặc cấp quyền housekeeping.update cho vai này.
+        </div>
+      )}
 
       {dbError && (
         <div className="mt-4 rounded-lg border border-danger bg-danger-soft p-3 text-sm text-danger">
@@ -384,7 +410,7 @@ export default function HousekeepingPage() {
                       {mv.label}
                     </span>
                   </td>
-                  <td className="px-4 py-3 text-ink">{mv.guest || "—"}</td>
+                  <td className="px-4 py-3 text-ink">{canSeeGuest ? mv.guest || "—" : "—"}</td>
                   <td className="px-4 py-3">
                     <span
                       className={`inline-block rounded-full px-2.5 py-1 text-xs font-semibold ${HK_BADGE[r.housekeepingStatus]}`}
@@ -397,7 +423,7 @@ export default function HousekeepingPage() {
                       {r.housekeepingStatus === "clean" ? (
                         <button
                           type="button"
-                          disabled={isBusy}
+                          disabled={isBusy || !canSetHK(r.housekeepingStatus, "dirty")}
                           onClick={() => setHK(r.number, "dirty")}
                           className="rounded-lg border border-line bg-surface px-3 py-1.5 text-sm text-ink hover:border-primary disabled:opacity-50"
                         >
@@ -407,7 +433,7 @@ export default function HousekeepingPage() {
                         next && (
                           <button
                             type="button"
-                            disabled={isBusy}
+                            disabled={isBusy || !canSetHK(r.housekeepingStatus, next.to)}
                             onClick={() => setHK(r.number, next.to)}
                             className="cb-btn-primary px-3 py-1.5 text-sm disabled:opacity-50"
                           >
@@ -417,7 +443,7 @@ export default function HousekeepingPage() {
                       )}
                       <select
                         value={r.housekeepingStatus}
-                        disabled={isBusy}
+                        disabled={isBusy || !(canUpdate || canInspect)}
                         onChange={(e) =>
                           setHK(r.number, e.target.value as Room["housekeepingStatus"])
                         }
@@ -426,7 +452,7 @@ export default function HousekeepingPage() {
                       >
                         {(Object.keys(HK_LABELS) as Room["housekeepingStatus"][]).map(
                           (s) => (
-                            <option key={s} value={s}>
+                            <option key={s} value={s} disabled={s !== r.housekeepingStatus && !canSetHK(r.housekeepingStatus, s)}>
                               {HK_LABELS[s]}
                             </option>
                           )

@@ -1,3 +1,5 @@
+// AUDIT1256-20261223 — create/edit_rate/assign/folio.charge/email/restriction/past theo quyen toa.
+// AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 // AUDIT1253-20261222 — dong bo tien moi man hinh lien doi (quy tac Vos 2026-12-22).
 // AUDIT1252-20261222 — Confirm Reservation tu Courtesy Hold dien san email khach.
 // AUDIT1246-20261222 — mo tu Lich phong keo chon o trong: dien san phong/ngay.
@@ -65,7 +67,7 @@ import {
   applyNightlyRates,
   LONG_STAY_NIGHTS,
   arrivalError,
-  stopSellError, // STOPLOAD1-20261219
+  stopSellError, inventoryStopSellError, // AUDIT1255
   departureError,
   dobError,
   phoneError,
@@ -84,6 +86,7 @@ import { IconBed, IconCalendar, IconCheck, IconSearch } from "@/components/icons
 import { useToast } from "@/components/Toast";
 import { formatMoney, roundMoney } from "@/lib/money"; // CURR3-20261218
 import { emailApi } from "@/lib/email-client";
+import { useHotelPermissions } from "@/lib/current-role"; // AUDIT1256-20261223
 
 type WizardProps = {
   hotelId: string;
@@ -175,6 +178,18 @@ export default function NewReservationWizard({
   restrictions,
 }: WizardProps) {
   const { showToast } = useToast();
+  const perm = useHotelPermissions(hotelId); // AUDIT1256-20261223
+  const canCreate = perm.can("reservations.create");
+  const canEditRate = perm.can("reservations.edit_rate");
+  const canAssignRoom = perm.can("reservations.assign_room");
+  const canCharge = perm.can("folio.charge");
+  const canPastDates = perm.can("reservations.past_dates");
+  const permTitle = (ok: boolean, label: string) => (ok ? undefined : `Vai của bạn không có quyền ${label} ở tòa này`);
+  const denyCreate = () => { if (!canCreate) { setError("Vai của bạn không có quyền tạo đơn ở tòa này."); return true; } return false; };
+  // AUDIT1256: vuot han che chi bo min/max + CTA/CTD; stop-sell/dong ban van chan.
+  const effectiveRestrictions: StayRestrictions = perm.can("reservations.override_restrictions")
+    ? Object.fromEntries(Object.entries(restrictions).map(([k, v]) => [k, { stopSell: v.stopSell }]))
+    : restrictions;
   const minus = useMinusAttempt(); // NOMINUS2-20261217
   const [step, setStep] = useState(1);
 // Hop xac nhan dung chung (thay cho confirm() cua trinh duyet).
@@ -454,8 +469,8 @@ export default function NewReservationWizard({
         const bd = plan
           ? priceBreakdown(plan, ratePlans, checkIn, checkOut, g.adults, g.children, priceOverrides, baseRatePeriods, currency)
           : null;
-        const stayErr = plan ? stayLengthError(restrictions, plan.id, checkIn, nights) : undefined;
-        const blockErr = (plan ? stopSellError(restrictions, plan.id, checkIn, checkOut) : undefined) ?? stayErr ?? (plan ? arrivalError(restrictions, plan.id, checkIn) : undefined) ?? (plan ? departureError(restrictions, plan.id, checkOut) : undefined);
+        const stayErr = plan ? stayLengthError(effectiveRestrictions, plan.id, checkIn, nights) : undefined; // AUDIT1256
+        const blockErr = inventoryStopSellError(invBlocks, source, t.id, checkIn, checkOut) ?? (plan ? stopSellError(restrictions, plan.id, checkIn, checkOut) : undefined) ?? stayErr ?? (plan ? arrivalError(effectiveRestrictions, plan.id, checkIn) : undefined) ?? (plan ? departureError(effectiveRestrictions, plan.id, checkOut) : undefined); // AUDIT1256
         return { type: t, plan, left: left.minLeft, worstDate: left.worstDate, bd, guests: g, blockErr };
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -515,10 +530,11 @@ export default function NewReservationWizard({
   }
 
   function runSearch() {
+    if (denyCreate()) return; // AUDIT1256
     if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     if (!checkIn || !checkOut) return setError("Chọn ngày đến / ngày đi.");
     if (nightsBetween(checkIn, checkOut) <= 0) return setError("Ngày đi phải sau ngày đến.");
-    if (todayStr && checkIn < todayStr) return setError("Ngày đến đã qua — không đặt được đơn vào ngày quá khứ.");
+    if (todayStr && checkIn < todayStr && !canPastDates) return setError("Ngày đến đã qua — tạo đơn ngày quá khứ cần quyền của Quản lý tòa/Admin."); // AUDIT1256
     if (adults < 1) return setError("Phải có ít nhất 1 người lớn.");
     setError("");
     setSearched(true);
@@ -539,6 +555,7 @@ export default function NewReservationWizard({
   }
 
   function addToCart(offer: (typeof offers)[number]) {
+    if (denyCreate()) return; // AUDIT1256
     if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     const plan = offer.plan;
     if (!plan || !offer.bd || offer.bd.unpriced.length > 0) return;
@@ -569,6 +586,7 @@ export default function NewReservationWizard({
 
   // Mo bang sua gia tung dem cho 1 loai phong (dien san gia theo goi).
   function openRateEditor(o: (typeof offers)[number]) {
+    if (!canEditRate) return setError("Sửa giá từng đêm cần quyền của FO Supervisor/Quản lý/Admin."); // AUDIT1256
     if (!o.bd) return;
     minus.reset(); // NOMINUS2: ban nhap gia cu bi bo, nap lai gia goc/gia da luu
     const current = rateEdits[o.type.id];
@@ -579,6 +597,7 @@ export default function NewReservationWizard({
   }
   // Kiem tra roi luu gia sua: moi dem phai co gia la so >= 0.
   function applyRateEdit(o: (typeof offers)[number]) {
+    if (!canEditRate) return setError("Sửa giá từng đêm cần quyền của FO Supervisor/Quản lý/Admin."); // AUDIT1256
     if (!o.bd) return;
     if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     const rates: Record<string, number> = {};
@@ -595,6 +614,8 @@ export default function NewReservationWizard({
   }
 
   function updateCartItem(key: string, patch: Partial<CartItem>) {
+    // AUDIT1256: gan phong ngay luc tao don can reservations.assign_room.
+    if (patch.roomNumber && !canAssignRoom) { setError("Vai của bạn không có quyền gán phòng ở tòa này — tạo đơn chưa gán, lễ tân gán sau."); return; }
     setCart((prev) => prev.map((i) => (i.key === key ? { ...i, ...patch } : i)));
   }
 
@@ -608,6 +629,7 @@ export default function NewReservationWizard({
   }
 
   function goStep2() {
+    if (denyCreate()) return; // AUDIT1256
     if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     if (cart.length === 0) return setError("Chưa thêm phòng nào — bấm ADD ở danh sách bên phải.");
     setError("");
@@ -631,13 +653,13 @@ export default function NewReservationWizard({
       overrides: priceOverrides,
       nightlyRates: item.nightlyRates,
       baseRatePeriods,
-      restrictions,
+      restrictions: effectiveRestrictions, // AUDIT1256
       channelCode: source,
       roomNumber: item.roomNumber || undefined,
       isLongStay: isLongStayTab,
       extrasTotal: addOnsTotal + addOnsVat,
       currency,
-      today: todayStr,
+      today: canPastDates && checkIn < todayStr ? checkIn : todayStr, // AUDIT1256 past_dates
     };
   }
 
@@ -708,6 +730,7 @@ export default function NewReservationWizard({
   }
 
   async function goStep3() {
+    if (denyCreate()) return; // AUDIT1256
     if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     if (cart.length === 0) return setError("Chưa thêm phòng nào — bấm ADD ở bước 1.");
     if (!(await validateCart("Tiếp tục"))) return;
@@ -717,6 +740,7 @@ export default function NewReservationWizard({
   }
 
   function goStep4() {
+    if (denyCreate()) return; // AUDIT1256
     if (!guestName.trim()) return setError("Chưa nhập họ tên khách.");
     const pErr = phoneError(guestPhone, true); if (pErr) return setError(pErr);
     const dErr = dobError(guestDob, localToday()); if (dErr) return setError(dErr);
@@ -727,6 +751,7 @@ export default function NewReservationWizard({
   }
 
   function addAddOn() {
+    if (!canCharge) { setError("Thêm dịch vụ/phí cần quyền “Thêm dịch vụ / phí” ở tòa này."); return; } // AUDIT1256
     setAddOns((prev) => [
       ...prev,
       { id: `ao-${Date.now()}-${prev.length}`, name: ADDON_NAMES[0], basis: "night", qty: 1, unitPrice: ADDON_DEFAULT_PRICES[ADDON_NAMES[0]] ?? 0 },
@@ -738,6 +763,10 @@ export default function NewReservationWizard({
   // luot, khong trung don/dich vu. Tao duoc it nhat 1 don thi giu khoa
   // toi khi resetWizard, tranh bam lai tao trung phan da tao.
   async function createBooking() {
+    if (denyCreate()) return; // AUDIT1256
+    if (addOns.length > 0 && !canCharge) { setError("Đơn có dịch vụ thêm — cần quyền “Thêm dịch vụ / phí” ở tòa này, hoặc bỏ dịch vụ thêm."); return; } // AUDIT1256
+    if (cart.some((i) => i.nightlyRates) && !canEditRate) { setError("Đơn có giá sửa tay — cần quyền sửa giá của FO Supervisor/Quản lý/Admin."); return; } // AUDIT1256
+    if (cart.some((i) => i.roomNumber) && !canAssignRoom) { setError("Đơn có gán phòng ngay — cần quyền gán phòng ở tòa này."); return; } // AUDIT1256
     if (creatingRef.current) return;
     creatingRef.current = true;
     let keepLocked = false;
@@ -891,7 +920,7 @@ const collector = effectiveCollector; // AUDIT1232
     }
     setLocalCreated((prev) => { const next = [...prev, ...cart.map((item, i) => ({ id: codes[i], guestName: guestName.trim(), guestPhone: guestPhone.trim(), channelCode: source, paymentCollector: collector, roomNumbers: item.roomNumber ? [item.roomNumber] : [], roomTypeId: item.roomTypeId, ratePlanId: item.planId, checkIn, checkOut, guests: item.adults + item.children, adults: item.adults, children: item.children, totalAmount: 0, paidAmount: 0, status: item.status, createdAt: todayStr || localToday() } as Reservation))]; return next; });
     queueChannexDates(stayDates(checkIn, checkOut));
-    if (guestEmail.trim() && collector !== "channel_collect") {
+    if (guestEmail.trim() && collector !== "channel_collect" && perm.can("email.send")) { // AUDIT1256: khong co email.send thi khong gui
       const emailResult = await emailApi({ action: "confirmation", hotelId, reservationId: codes[0] });
       if (emailResult.ok && !emailResult.skipped) showToast(`Đã gửi email xác nhận tới ${guestEmail.trim()}.`, "success");
       else if (!emailResult.ok) showToast(`Đơn đã tạo nhưng chưa gửi được email xác nhận: ${emailResult.error ?? "lỗi không rõ"} — xem nhật ký email ở chi tiết đơn.`, "error");
@@ -944,6 +973,16 @@ const collector = effectiveCollector; // AUDIT1232
     if (!rm) return [];
     return roomFits(avail, rm, item.roomTypeId, checkIn, checkOut).warnings;
   };
+
+  // AUDIT1256-20261223: wizard chi cho vai co quyen tao don (ke ca mo tu
+  // Lich phong/gia han/gio phong) — khong lo gia/thong tin khach cho vai khac.
+  if (perm.loading) return <p className="mt-10 text-center text-sm text-muted">Đang tải quyền của bạn ở tòa này...</p>;
+  if (!canCreate) return (
+    <div className="cb-card mt-10 p-6 text-center">
+      <h1 className="text-xl font-bold text-ink">Vai của bạn không có quyền tạo đơn</h1>
+      <p className="mt-2 text-sm text-muted">Tạo đơn cần quyền “Tạo đơn” ở tòa này. Kế toán / Buồng phòng chỉ xem phần được cấp.</p>
+    </div>
+  );
 
   // ---------- man hinh tao xong ----------
   if (createdCodes.length > 0) {
@@ -1084,7 +1123,7 @@ const collector = effectiveCollector; // AUDIT1232
                 <DatePicker fullWidth value={checkOut} onChange={(v) => { setCheckOut(v); clearCartForNewSearch(); }} min={checkIn ? addDays(checkIn, 1) : todayStr ? addDays(todayStr, 1) : undefined} rangeStart={checkIn || undefined} />
               </span>
             </label>
-            <button onClick={runSearch} disabled={minus.minusAttempt} className="inline-flex h-[42px] items-center justify-center gap-2 rounded-full bg-primary px-8 text-sm font-bold text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50">
+            <button onClick={runSearch} disabled={minus.minusAttempt || !canCreate} title={permTitle(canCreate, "tạo đơn")} className="inline-flex h-[42px] items-center justify-center gap-2 rounded-full bg-primary px-8 text-sm font-bold text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50">
               <IconSearch className="h-4 w-4" /> SEARCH
             </button>
           </div>
@@ -1209,7 +1248,7 @@ const collector = effectiveCollector; // AUDIT1232
                 <div className="py-16 text-center">
                   <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-[var(--nui-bg)]"><IconCalendar className="h-8 w-8 text-muted" /></div>
                   <p className="mt-4 text-sm text-muted">{nights > 0 ? `Đã chọn ${nights} đêm · ${fmtDate(checkIn)} → ${fmtDate(checkOut)} — bấm SEARCH để xem phòng trống.` : "Chọn ngày đến / ngày đi rồi bấm SEARCH để xem phòng trống."}</p>
-                  <button onClick={runSearch} disabled={minus.minusAttempt} className="mt-4 inline-flex items-center gap-2 rounded-full bg-primary px-6 py-2.5 text-sm font-bold text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50"><IconSearch className="h-4 w-4" /> SEARCH</button>
+                  <button onClick={runSearch} disabled={minus.minusAttempt || !canCreate} title={permTitle(canCreate, "tạo đơn")} className="mt-4 inline-flex items-center gap-2 rounded-full bg-primary px-6 py-2.5 text-sm font-bold text-white transition hover:brightness-95 active:scale-[0.96] disabled:opacity-50"><IconSearch className="h-4 w-4" /> SEARCH</button>
                 </div>
               ) : roomTypes.filter((t) => t.active !== false).length === 0 ? (
                 <p className="py-10 text-center text-sm text-muted">Khách sạn chưa có loại phòng nào — tạo loại phòng ở Thiết lập khách sạn trước.</p>
@@ -1266,7 +1305,7 @@ const collector = effectiveCollector; // AUDIT1232
                             <td className="whitespace-nowrap px-3 py-3">
                               {shownPrice !== null && !unpriced ? (
                                 <span className="flex items-center gap-2">
-                                  <button type="button" disabled={disabled} onClick={() => openRateEditor(o)} className="font-medium text-primary underline decoration-primary/40 underline-offset-2 transition hover:decoration-primary hover:brightness-90 active:scale-[0.96] disabled:opacity-40" title="Sửa giá từng đêm">Sửa giá</button>
+                                  <button type="button" disabled={disabled || !canEditRate} onClick={() => openRateEditor(o)} className="font-medium text-primary underline decoration-primary/40 underline-offset-2 transition hover:decoration-primary hover:brightness-90 active:scale-[0.96] disabled:opacity-40" title={canEditRate ? "Sửa giá từng đêm" : "Sửa giá cần quyền của FO Supervisor/Quản lý/Admin"}>Sửa giá</button>
                                   <span className="font-medium text-ink">{money(shownPrice)}</span>
                                   {rateEdits[o.type.id] && <span className="rounded-full bg-warning-soft px-2 py-0.5 text-xs text-warning">Đã sửa giá</span>}
                                 </span>
@@ -1294,7 +1333,7 @@ const collector = effectiveCollector; // AUDIT1232
                               </select>
                             </td>
                             <td className="px-4 py-3 text-right">
-                              <button disabled={disabled || minus.minusAttempt} onClick={() => addToCart(o)} className="rounded bg-primary px-6 py-2 text-sm font-semibold uppercase text-white transition hover:brightness-95 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-40">ADD</button>
+                              <button disabled={disabled || minus.minusAttempt || !canCreate} title={permTitle(canCreate, "tạo đơn")} onClick={() => addToCart(o)} className="rounded bg-primary px-6 py-2 text-sm font-semibold uppercase text-white transition hover:brightness-95 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-40">ADD</button>
                             </td>
                           </tr>
                           {warn && (
@@ -1312,7 +1351,7 @@ const collector = effectiveCollector; // AUDIT1232
                                     <div className="flex shrink-0 flex-wrap gap-2">
                                       <button type="button" onClick={() => { minus.reset(); setRateEdits((prev) => { const next = { ...prev }; delete next[o.type.id]; return next; }); setEditingTypeId(null); }} className="cb-btn-ghost h-9 px-3 text-xs">Về giá gốc</button>
                                       <button type="button" onClick={() => { minus.reset(); setEditingTypeId(null); }} className="cb-btn-ghost h-9 px-4 text-xs">Hủy</button>
-                                      <button type="button" onClick={() => applyRateEdit(o)} disabled={minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))} className="cb-btn-primary h-9 px-4 text-xs disabled:cursor-not-allowed disabled:opacity-50">Áp dụng giá</button>
+                                      <button type="button" onClick={() => applyRateEdit(o)} disabled={!canEditRate || minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))} title={permTitle(canEditRate, "sửa giá của đơn")} className="cb-btn-primary h-9 px-4 text-xs disabled:cursor-not-allowed disabled:opacity-50">Áp dụng giá</button>
                                     </div>
                                   </div>
                                   <div className="grid gap-px border-b border-line bg-line sm:grid-cols-3">
@@ -1413,7 +1452,7 @@ const collector = effectiveCollector; // AUDIT1232
                       </label>
                       <label className="text-ink">
                         Gán phòng ngay
-                        <select value={item.roomNumber} onChange={(e) => updateCartItem(item.key, { roomNumber: e.target.value })} className={`${inputCls} mt-1 block w-full`}>
+                        <select value={item.roomNumber} disabled={!canAssignRoom} title={permTitle(canAssignRoom, "gán phòng")} onChange={(e) => updateCartItem(item.key, { roomNumber: e.target.value })} className={`${inputCls} mt-1 block w-full disabled:opacity-50`}>
                           <option value="">Chưa gán — gán sau trên lịch</option>
                           {fit.map((rm) => (
                             <option key={rm.number} value={rm.number}>
@@ -1628,7 +1667,7 @@ const collector = effectiveCollector; // AUDIT1232
                   </button>
                 </div>
               ))}
-              <button onClick={addAddOn} className="cb-btn-ghost px-4 py-2 text-sm">+ Thêm dịch vụ</button>
+              <button onClick={addAddOn} disabled={!canCharge} title={permTitle(canCharge, "thêm dịch vụ / phí")} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">+ Thêm dịch vụ</button>
               <div className="space-y-1 rounded-xl bg-primary-soft px-4 py-3">
                 <div className="flex justify-between"><span>Tiền phòng + phụ thu ({cart.length} phòng)</span><span className="font-medium">{money(cartRoomSum)}</span></div>
                 <div className="text-xs text-muted">Tiền phòng đã gồm VAT 8% (chỉ tách dòng, tổng không đổi).</div>
@@ -1639,7 +1678,7 @@ const collector = effectiveCollector; // AUDIT1232
               </div>
               <div className="flex gap-2">
                 <button onClick={() => goTo(3)} className="cb-btn-ghost px-4 py-2.5 text-sm">← Quay lại</button>
-                <button onClick={createBooking} disabled={creating || minus.minusAttempt} className="cb-btn-primary flex-1 py-2.5 text-sm disabled:opacity-50">
+                <button onClick={createBooking} disabled={creating || minus.minusAttempt || !canCreate} title={permTitle(canCreate, "tạo đơn")} className="cb-btn-primary flex-1 py-2.5 text-sm disabled:opacity-50">
                   {creating ? "Đang tạo đơn..." : cart.length > 1 ? `Tạo ${cart.length} đơn` : "Tạo đơn"}
                 </button>
               </div>
@@ -1660,7 +1699,7 @@ const collector = effectiveCollector; // AUDIT1232
         {step === 1 && (
           <button
             onClick={goStep2}
-            disabled={cart.length === 0 || minus.minusAttempt}
+            disabled={cart.length === 0 || minus.minusAttempt || !canCreate}
             className="cb-btn-primary px-5 py-2.5 text-sm disabled:opacity-40"
             title={cart.length === 0 ? "Thêm ít nhất 1 phòng bằng nút ADD" : "Sang bước Details"}
           >

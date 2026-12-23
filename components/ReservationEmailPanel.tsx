@@ -1,7 +1,9 @@
 "use client";
+// AUDIT1256-20261223 — Gui/gui lai email khach can email.send; khong co quyen thi chi xem nhat ky.
 // FOLIOFIX4-20261216 — gui lai thu cong luon tao dong nhat ky moi; Folio dung dung Folio da chon.
 // EMAIL5FIX-20261216 — Cloudbeds: ACTIONS Email + Email Messages; mau lay tu Cai dat email.
 import { Fragment, useCallback, useEffect, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { emailApi, emailAttachmentLabel, emailKindLabel, emailStatusLabel, type EmailMessage } from "@/lib/email-client";
 import { useToast } from "@/components/Toast";
 
@@ -11,6 +13,7 @@ const fmtTime = (iso?: string | null) => iso ? new Date(iso).toLocaleString("vi-
 
 export function EmailComposeModal(props: CommonProps & { mode: EmailComposeMode | null; folioSummary: string; folioId?: string; folioName?: string; folioTotal?: number; folioPaid?: number; folioBalance?: number; onClose: () => void; onSent: () => void }) { // FOLIOFIX4-20261216
   const { showToast } = useToast();
+  const canSendEmail = useHotelPermissions(props.hotelId).can("email.send");
   const [recipient, setRecipient] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
@@ -62,8 +65,9 @@ export function EmailComposeModal(props: CommonProps & { mode: EmailComposeMode 
   if (!props.mode) return null;
   const title = props.mode === "folio" ? "Email Folio" : props.mode === "invoice" ? "Email Invoice" : props.mode === "confirmation" ? "Email Confirmation" : "Compose Message";
   const recipientOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient.trim());
-  const canSend = recipientOk && !!subject.trim() && !!body.trim() && !(props.mode === "invoice" && !props.latestInvoiceId);
+  const canSend = canSendEmail && recipientOk && !!subject.trim() && !!body.trim() && !(props.mode === "invoice" && !props.latestInvoiceId);
   async function send() {
+    if (!canSendEmail) { showToast("Vai của bạn không có quyền gửi email cho khách.", "error"); return; }
     if (!canSend) { showToast("Điền đúng email người nhận, tiêu đề và nội dung trước khi gửi.", "error"); return; }
     setBusy(true);
     const action = props.mode === "invoice" ? "invoice" : props.mode === "confirmation" ? "confirmation" : "compose";
@@ -81,13 +85,13 @@ export function EmailComposeModal(props: CommonProps & { mode: EmailComposeMode 
           <button onClick={props.onClose} className="rounded-lg px-2 py-1 text-xl text-muted transition hover:bg-surface-muted hover:text-ink active:scale-95" aria-label="Đóng">✕</button>
         </div>
         <div className="mt-4 space-y-3 text-sm">
-          <label className="block font-medium text-ink">To<input value={recipient} onChange={(e) => setRecipient(e.target.value)} type="email" placeholder="email@khach.com" className="mt-1 w-full rounded-lg border border-line px-3 py-2 font-normal text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20" />{recipient.trim() !== "" && !recipientOk && <span className="mt-1 block text-xs font-normal text-danger">Email người nhận chưa đúng định dạng.</span>}{recipient.trim() === "" && <span className="mt-1 block text-xs font-normal text-warning">Nhập email người nhận trước khi gửi.</span>}</label>
-          <label className="block font-medium text-ink">Subject<input value={subject} onChange={(e) => setSubject(e.target.value)} className="mt-1 w-full rounded-lg border border-line px-3 py-2 font-normal text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20" /></label>
-          <label className="block font-medium text-ink">Message<textarea value={body} onChange={(e) => setBody(e.target.value)} rows={10} className="mt-1 w-full rounded-lg border border-line px-3 py-2 font-normal text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20" /></label>
+          <label className="block font-medium text-ink">To<input disabled={!canSendEmail} value={recipient} onChange={(e) => setRecipient(e.target.value)} type="email" placeholder="email@khach.com" className="mt-1 w-full rounded-lg border border-line px-3 py-2 font-normal text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20" />{recipient.trim() !== "" && !recipientOk && <span className="mt-1 block text-xs font-normal text-danger">Email người nhận chưa đúng định dạng.</span>}{recipient.trim() === "" && <span className="mt-1 block text-xs font-normal text-warning">Nhập email người nhận trước khi gửi.</span>}</label>
+          <label className="block font-medium text-ink">Subject<input disabled={!canSendEmail} value={subject} onChange={(e) => setSubject(e.target.value)} className="mt-1 w-full rounded-lg border border-line px-3 py-2 font-normal text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20" /></label>
+          <label className="block font-medium text-ink">Message<textarea disabled={!canSendEmail} value={body} onChange={(e) => setBody(e.target.value)} rows={10} className="mt-1 w-full rounded-lg border border-line px-3 py-2 font-normal text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20" /></label>
           <p className="text-xs text-muted">Layout, logo và màu lấy từ Cài đặt → Email khách hàng. Biến {"{{hotel_name}}"}, {"{{check_in}}"}, {"{{check_out}}"}, {"{{room_type}}"}, {"{{total}}"}, {"{{balance}}"} sẽ tự thay khi gửi. Gửi tay luôn gửi bản mới và ghi một dòng nhật ký mới.</p>
           {props.mode !== "invoice" && props.mode !== "confirmation" && props.latestInvoiceId && (
             <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-line px-3 py-2 transition hover:bg-surface-muted active:scale-[0.99]">
-              <input type="checkbox" checked={attachInvoice} onChange={(e) => setAttachInvoice(e.target.checked)} className="h-4 w-4" /><span>Đính kèm hoá đơn PDF {props.latestInvoiceNumber}</span>
+              <input disabled={!canSendEmail} type="checkbox" checked={attachInvoice} onChange={(e) => setAttachInvoice(e.target.checked)} className="h-4 w-4" /><span>Đính kèm hoá đơn PDF {props.latestInvoiceNumber}</span>
             </label>
           )}
           {props.mode === "invoice" && !props.latestInvoiceId && <p className="rounded-lg bg-warning-soft px-3 py-2 text-warning">Đơn chưa có hoá đơn. Tạo hoá đơn trước rồi mới gửi email.</p>}
@@ -103,6 +107,7 @@ export function EmailComposeModal(props: CommonProps & { mode: EmailComposeMode 
 
 export function EmailMessagesTab(props: CommonProps & { refreshKey: number; onCompose: (mode: EmailComposeMode) => void }) {
   const { showToast } = useToast();
+  const canSendEmail = useHotelPermissions(props.hotelId).can("email.send");
   const [messages, setMessages] = useState<EmailMessage[]>([]);
   const [busy, setBusy] = useState("");
   const [loadError, setLoadError] = useState("");
@@ -114,6 +119,7 @@ export function EmailMessagesTab(props: CommonProps & { refreshKey: number; onCo
   }, [props.hotelId, props.reservationId]);
   useEffect(() => { void load(); }, [load, props.refreshKey]);
   async function retry(messageId: string) {
+    if (!canSendEmail) { showToast("Vai của bạn không có quyền gửi email cho khách.", "error"); return; }
     setBusy(messageId);
     const result = await emailApi({ action: "retry", hotelId: props.hotelId, reservationId: props.reservationId, messageId });
     setBusy("");
@@ -125,8 +131,8 @@ export function EmailMessagesTab(props: CommonProps & { refreshKey: number; onCo
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div><div className="text-base font-bold text-ink">Email Messages</div><p className="mt-0.5 text-xs text-muted">{props.guestEmail ? `Email khách: ${props.guestEmail}` : "Đơn chưa có email khách — bổ sung ở Guest Details hoặc nhập người nhận khi soạn email."}</p></div>
         <div className="flex flex-wrap gap-2">
-          <button onClick={() => props.onCompose("folio")} className="cb-btn-ghost px-3 py-1.5 text-xs">Email Folio</button>
-          <button onClick={() => props.onCompose("custom")} className="cb-btn-primary px-3 py-1.5 text-xs">Compose Message</button>
+          <button disabled={!canSendEmail} onClick={() => props.onCompose("folio")} className="cb-btn-ghost px-3 py-1.5 text-xs">Email Folio</button>
+          <button disabled={!canSendEmail} onClick={() => props.onCompose("custom")} className="cb-btn-primary px-3 py-1.5 text-xs">Compose Message</button>
           <button onClick={() => void load()} disabled={busy !== ""} className="cb-btn-ghost px-3 py-1.5 text-xs disabled:opacity-50">Tải lại</button>
         </div>
       </div>
@@ -144,7 +150,7 @@ export function EmailMessagesTab(props: CommonProps & { refreshKey: number; onCo
                 <td className="whitespace-nowrap py-2.5 pr-3"><span className={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-semibold ${m.status === "sent" ? "bg-success-soft text-success" : m.status === "failed" ? "bg-danger-soft text-danger" : "bg-warning-soft text-warning"}`}>{emailStatusLabel(m.status)}</span></td>
                 <td className="whitespace-nowrap py-2.5 text-right">
                   {m.body && <button onClick={() => setOpenId(openId === m.id ? "" : m.id)} className="mr-3 text-primary underline transition hover:brightness-90 active:scale-95">{openId === m.id ? "Ẩn nội dung" : "Xem nội dung"}</button>}
-                  {m.status === "failed" && <button onClick={() => void retry(m.id)} disabled={busy !== ""} className="text-primary underline transition hover:brightness-90 active:scale-95 disabled:opacity-50">{busy === m.id ? "Đang gửi..." : "Gửi lại"}</button>}
+                  {m.status === "failed" && <button onClick={() => void retry(m.id)} disabled={!canSendEmail || (busy !== "")} className="text-primary underline transition hover:brightness-90 active:scale-95 disabled:opacity-50">{busy === m.id ? "Đang gửi..." : "Gửi lại"}</button>}
                 </td>
               </tr>
               {openId === m.id && m.body && <tr className="border-b border-line bg-surface-muted"><td colSpan={6} className="px-3 py-3 text-muted">{!!m.attachments?.length && <div className="mb-2 font-medium text-ink">File đính kèm: {m.attachments.map(emailAttachmentLabel).join(", ")}</div>}<div className="whitespace-pre-wrap">{m.body}</div></td></tr>}

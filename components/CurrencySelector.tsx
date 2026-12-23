@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Doi tien te can settings.edit (Quan ly toa/Admin).
 // CURR3-20261218 — components/CurrencySelector.tsx: o chon tien te chinh
 // duy nhat (VND/USD) dung chung o Finance > Currencies va Cau hinh van
 // hanh. Nguon su that: hotels.currency. Doi tien te KHONG quy doi so cu
@@ -6,7 +7,7 @@
 // ghi nhat ky kiem tra. Chi admin doi duoc.
 import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
-import { useCurrentRole } from "@/lib/current-role";
+import { useCurrentRole, useHotelPermissions } from "@/lib/current-role";
 import { writeAuditLog } from "@/lib/audit-log";
 import { SELECTABLE_CURRENCIES, currencyLabel, formatMoneyExact, isSelectableCurrency } from "@/lib/money";
 import { useToast } from "@/components/Toast";
@@ -18,6 +19,7 @@ export default function CurrencySelector({ hotelId, currency, onChanged, classNa
   className?: string;
 }) {
   const role = useCurrentRole();
+  const canEditCurrency = useHotelPermissions(hotelId).can("settings.edit");
   const { showToast } = useToast();
   const [pending, setPending] = useState<string | null>(null);
   const [ack, setAck] = useState(false);
@@ -37,10 +39,12 @@ export default function CurrencySelector({ hotelId, currency, onChanged, classNa
     return () => { on = false; };
   }, [hotelId]);
 
-  const isAdmin = role === "admin";
+  const isAdmin = canEditCurrency; // AUDIT1256: ten cu giu de khong doi logic duoi; quyen that la settings.edit
+  void role;
   const legacy = !isSelectableCurrency(currency);
 
   const confirmChange = async () => {
+    if (!canEditCurrency) { showToast("Đổi tiền tệ cần quyền sửa cấu hình (Quản lý tòa/Admin).", "error"); return; }
     if (!pending || !ack || busy) return;
     setBusy(true);
     const { data: hotel, error: readErr } = await supabase.from("hotels")
@@ -86,7 +90,7 @@ export default function CurrencySelector({ hotelId, currency, onChanged, classNa
         {legacy && <option value={currency}>{currencyLabel(currency)}</option>}
         {SELECTABLE_CURRENCIES.map((c) => (<option key={c} value={c}>{currencyLabel(c)}</option>))}
       </select>
-      {!isAdmin && <p className="mt-1 text-xs text-muted">Chỉ quản trị viên (admin) mới đổi được tiền tệ chính.</p>}
+      {!isAdmin && <p className="mt-1 text-xs text-muted">Chỉ Quản lý tòa/Admin (quyền sửa cấu hình) mới đổi được tiền tệ chính.</p>}
       {legacy && <p className="mt-1 text-xs text-warning">Khách sạn đang dùng mã cũ {currency} — số tiền vẫn hiển thị đúng số lẻ của mã này. Khi đổi, chỉ chọn được VND hoặc USD.</p>}
       <p className="mt-2 text-sm text-ink">
         Ví dụ: giá 890 theo tiền tệ này hiển thị <b>{formatMoneyExact(890, currency)}</b>
@@ -112,7 +116,7 @@ export default function CurrencySelector({ hotelId, currency, onChanged, classNa
             </label>
             <div className="mt-5 flex justify-end gap-2">
               <button onClick={() => setPending(null)} disabled={busy} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Huỷ</button>
-              <button onClick={confirmChange} disabled={!ack || busy} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
+              <button onClick={confirmChange} disabled={!canEditCurrency || (!ack || busy)} className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50">
                 {busy ? "Đang đổi..." : `Đổi sang ${pending}`}
               </button>
             </div>

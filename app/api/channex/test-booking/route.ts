@@ -1,3 +1,4 @@
+// AUDIT1256-20261223 — quyen channels.edit theo vai o toa.
 // AUDIT1222-20261221 — bat buoc dang nhap + quyen toa; don test chi tao
 // tren property da luu cua toa do, loai phong/goi gia phai thuoc toa do.
 import { NextRequest, NextResponse } from "next/server";
@@ -14,7 +15,7 @@ export async function POST(req: NextRequest) {
   if (!body?.booking) {
     return NextResponse.json({ ok: false, error: "Thiếu dữ liệu đơn" }, { status: 400 });
   }
-  const auth = await requireChannexHotel(req, body.hotelId, {
+  const auth = await requireChannexHotel(req, body.hotelId, { permission: "channels.edit",
     requireProperty: true,
     clientPropertyId: body.booking.property_id,
   });

@@ -17,6 +17,7 @@
 // dau sent, loi thi cong attempts va thu lai sau (toi da 5 lan).
 // ============================================================
 
+// AUDIT1256-20261223 — chi vai co channels.sync moi nhan hang doi gui tay; FO de cron/supervisor gui.
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { hotelAccountId, sessionAuthHeaders } from "@/lib/current-account"; // AUDIT1222-20261221
@@ -315,6 +316,10 @@ export async function drainChannexOutbox(hotelId: string, propertyId: string): P
   const { data: canAccess, error: accessErr } = await supabase.rpc("auth_can_access_hotel", { p_hotel_id: hotelId });
   if (accessErr || canAccess !== true) {
     return { sent: 0, pending: 0, failed: 0, channels: [] };
+  }
+  const { data: canSync } = await supabase.rpc("auth_has_permission", { p_hotel_id: hotelId, p_permission: "channels.sync" });
+  if (canSync !== true) {
+    return { sent: 0, pending: await countPendingOutbox(hotelId).catch(() => 0), failed: 0, channels: [] };
   }
   lastDrainAt.set(hotelId, Date.now());
   // CHANCERT5: hoi phuc sending ket (locked_at null/qua 5 phut) truoc khi

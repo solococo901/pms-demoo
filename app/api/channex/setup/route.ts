@@ -1,3 +1,4 @@
+// AUDIT1256-20261223 — quyen channels.edit theo vai o toa.
 // AUDIT1222-20261221 — bat buoc dang nhap + quyen toa; loai phong/goi gia
 // phai thuoc toa do; property da luu thi dung ma da luu (khong tao trung,
 // khong gan property cua toa khac).
@@ -84,7 +85,7 @@ export async function POST(req: Request) {
   if (!input || !input.property || !Array.isArray(input.roomTypes) || !Array.isArray(input.ratePlans)) {
     return NextResponse.json({ ok: false, error: "Thiếu dữ liệu thiết lập Channex." }, { status: 400 });
   }
-  const auth = await requireChannexHotel(req, input.hotelId, {
+  const auth = await requireChannexHotel(req, input.hotelId, { permission: "channels.edit",
     clientPropertyId: input.propertyId,
   });
   if (!auth.ok) return auth.response;

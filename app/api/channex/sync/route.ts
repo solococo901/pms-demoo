@@ -1,3 +1,4 @@
+// AUDIT1256-20261223 — quyen channels.sync theo vai o toa.
 // AUDIT1222-20261221 — bat buoc dang nhap + quyen toa; gia tri chi duoc
 // mang ma loai phong/goi gia cua toa do, property lay tu ket noi da luu.
 // CHANCERT3-20261221 — 1 lenh duy nhat moi loai bat ke so gia tri (da nen khoang ngay).
@@ -80,7 +81,7 @@ export async function POST(req: Request) {
   if (!input || !Array.isArray(input.availability) || !Array.isArray(input.restrictions)) {
     return NextResponse.json({ ok: false, error: "Thiếu dữ liệu đồng bộ Channex." }, { status: 400 });
   }
-  const auth = await requireChannexHotel(req, input.hotelId, {
+  const auth = await requireChannexHotel(req, input.hotelId, { permission: "channels.sync",
     requireProperty: true,
     clientPropertyId: input.propertyId,
   });

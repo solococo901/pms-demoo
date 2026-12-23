@@ -1,3 +1,5 @@
+// AUDIT1256-20261223 — in Folio can folio.invoice o dung toa.
+// AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 // AUDIT1222-20261221 — chua dang nhap thi ve /login?next=<trang in nay> (dang nhap xong quay lai dung folio, giu ca tham so loc); staff da dang nhap in binh thuong.
 // POSTFIX1-20261218 — so du am in theo nguon tien thua (kenh khong hoan khach tai quay).
 // STOPLOAD1-20261219 — in Folio nhan tien kenh du khong hoan khach tai quay.
@@ -14,6 +16,7 @@
 import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { fetchHotelPermissions } from "@/lib/current-role";
 import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 import { fetchAllPages } from "@/lib/paged-query"; // FOLIOFIX4-20261216
 import { allocateRoomCharges, roomChargeFolioId, roomChargeTotalForFolio, sortFolios } from "@/lib/room-charge-folio"; // CASE37FIX-20261215
@@ -77,6 +80,7 @@ export default function FolioPrintPage() {
   const [snap, setSnap] = useState<TaxSnapshot | null>(null);
   const [roomNights, setRoomNights] = useState<{ date: string; price: number | null }[]>([]);
   const [error, setError] = useState("");
+  const [loaded, setLoaded] = useState(false); // AUDIT1255: khong in du lieu nua chung
   useEffect(() => {
     if (!resId) return;
     (async () => {
@@ -88,6 +92,12 @@ export default function FolioPrintPage() {
         const next = window.location.pathname + window.location.search;
         router.replace(`/login?next=${encodeURIComponent(next)}`);
         return;
+      }
+      const { data: hotelRow } = await supabase.from("reservations").select("hotel_id").eq("id", resId).maybeSingle();
+      if (!hotelRow?.hotel_id) { setError("Không tìm thấy đơn này."); return; }
+      const permissions = await fetchHotelPermissions(String(hotelRow.hotel_id));
+      if (!permissions.has("folio.invoice") && !permissions.has("folio.view")) {
+        setError("Vai trò của bạn ở khách sạn này không có quyền xem/in Folio."); return;
       }
       const { data, error } = await supabase.from("reservations").select("hotel_id, guest_name, check_in, check_out, channel_code, total_amount, paid_amount, status, rate_plan_id, nightly_rates, tax_snapshot, adults, children, channex_booking_id, payment_collector, group_id").eq("id", resId).single();
       if (error || !data) { setError("Không tìm thấy đơn này."); return; }
@@ -161,10 +171,11 @@ export default function FolioPrintPage() {
       setItems((fi.data ?? []) as ItemRow[]);
       setFolios(((fo.data ?? []) as { id: string; name: string; created_at?: string }[]).map((f) => ({ id: f.id, name: f.name, createdAt: f.created_at }))); // FREEZE1-20261217
       setArEntries((ar.data ?? []) as any); setTransferred((ar.data ?? []).reduce((a, x: any) => a + Number(x.amount), 0)); setTransferredChannel((ar.data ?? []).filter((a: any) => a.debtor_type === "channel").reduce((a, x: any) => a + Number(x.amount), 0));
+      setLoaded(true); // AUDIT1255
     })();
   }, [resId, router]);
   if (error) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-danger">{error}</main>;
-  if (!res) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-muted">Đang tải folio…</main>;
+  if (!res || !loaded) return <main className="mx-auto max-w-3xl px-6 py-10 text-sm text-muted">Đang tải folio…</main>; // AUDIT1255
   const fmt = (n: number) => formatMoneyExact(n, hotel?.currency ?? "VND"); // FOLIOFIX4-20261216
   const live = items.filter((f) => !f.voided);
   // FIN2 — sua loi dem 2 lan tien phong: dong kind room (Kiem dem da ghi)

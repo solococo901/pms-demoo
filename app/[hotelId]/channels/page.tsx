@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Kenh ban: tat/bat ban can availability.stop_sell; kiem tra ket noi can channels.edit.
 // AUDIT1222-20261221 — kiem tra ket noi gui token + hotelId; ma tai khoan lay tu toa, bo ma demo.
 // HEALTHPAGE1-20261221 — the Suc khoe he thong len dau trang Kenh ban.
 // MVP1A-20261218 — them the Tu dong hoa may chu (ChannexHealth).
@@ -10,6 +11,7 @@
 // Da ket noi = co goi gia mang channex_id; tat ban = tao block dong ban theo kenh.
 
 import { useEffect, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { useParams } from "next/navigation";
 import { CHANNELS } from "@/lib/mock-data";
 import ChannexSetup from "@/components/ChannexSetup";
@@ -47,6 +49,9 @@ export default function ChannelsPage() {
   const { showToast } = useToast();
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canStopSell = perms.can("availability.stop_sell");
+  const canChannelsEdit = perms.can("channels.edit");
   const [environment, setEnvironment] = useState<"staging" | "production">("staging");
   const [channexStatus, setChannexStatus] = useState<"unchecked" | "checking" | "ok" | "error">("unchecked");
   const [channexMsg, setChannexMsg] = useState("");
@@ -61,6 +66,7 @@ export default function ChannelsPage() {
 
   // Kiem tra ket noi that: trinh duyet goi route may chu giu API key.
   async function testChannex() {
+    if (!canChannelsEdit) { showToast("Kiểm tra kết nối Channex cần quyền nối kênh (Admin).", "error"); return; }
     setChannexStatus("checking");
     setChannexMsg("");
     try {
@@ -125,6 +131,7 @@ export default function ChannelsPage() {
 
   // Tat ban = tao block dong ban theo kenh cho moi loai phong (365 ngay), bat lai = xoa cac block do.
   async function setSelling(code: string, sell: boolean) {
+    if (!canStopSell) { showToast("Vai của bạn chỉ xem kênh bán — đóng/mở bán cần quyền FO Supervisor trở lên.", "error"); return; }
     if (!connected[code] || busyCode) return;
     setBusyCode(code);
     const today = isoDay(new Date());
@@ -197,7 +204,7 @@ export default function ChannelsPage() {
           </div>
           <button
             onClick={testChannex}
-            disabled={channexStatus === "checking"}
+            disabled={!canChannelsEdit || (channexStatus === "checking")}
             className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-60"
           >
             {channexStatus === "checking" ? "Đang kiểm tra..." : "Kiểm tra kết nối"}
@@ -273,7 +280,7 @@ export default function ChannelsPage() {
                     <span className="text-muted">Đang bán trên kênh này</span>
                     <button
                       onClick={() => setSelling(c.code, !on)}
-                      disabled={!conn || busyCode === c.code}
+                      disabled={!canStopSell || (!conn || busyCode === c.code)}
                       className={`h-6 w-11 rounded-full p-0.5 transition ${on ? "bg-success" : "bg-line"} disabled:opacity-50`}
                       title={conn ? "Bật/tắt bán trên kênh này (đẩy stop-sell lên Channex)" : "Cần tạo cấu trúc trên Channex trước"}
                     >

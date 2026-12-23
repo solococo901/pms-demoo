@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Thong tin khach san can property.edit de sua.
 // NEGMONEY1-20261217 — vi/kinh do ngoai khoang, zoom/khoang cach am: bao loi + chan luu/them.
 // NOMINUS2-20261217 — thu go dau tru o zoom/khoang cach thi o do + khoa luu/them toi khi xoa trong o (vi/kinh do duoc am, khong ap).
 
@@ -7,6 +8,7 @@
 // Doi sang token toi gian 2026-11-21.
 
 import { useEffect, useRef, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { NEGATIVE_MONEY_ERROR, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import Link from "next/link";
 import { useParams } from "next/navigation";
@@ -96,6 +98,7 @@ export default function HotelInfoPage() {
   const { showToast } = useToast();
   const params = useParams();
   const id = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const canEdit = useHotelPermissions(id).can("property.edit");
 
   // ----- state: profile (loaded from DB; unedited parts are kept as-is for save) -----
   const [hotel, setHotel] = useState<Hotel>({
@@ -171,6 +174,7 @@ export default function HotelInfoPage() {
 
   // ----- SAVE: gop voi profile goc da nap roi moi ghi (khong xoa key la) -----
   const save = async () => {
+    if (!canEdit) { setSavedMsg("Lỗi: vai của bạn chỉ xem, không có quyền sửa."); return; }
     if (!loadedRef.current) return;
     if (minus.minusAttempt) { setSavedMsg("Lỗi khi lưu: " + NEGATIVE_MONEY_ERROR); return; } // NOMINUS2-20261217
     // NEGMONEY1-20261217: dau am cua vi/kinh do la dung (nam/tay ban cau), chi chan ngoai khoang.
@@ -243,29 +247,29 @@ export default function HotelInfoPage() {
                   className={inputCls}
                   value={hotel.code ?? ""}
                   placeholder="Nhập mã, VD: DEMO"
-                  disabled={!!hotel.code}
+                  disabled={!canEdit || (!!hotel.code)}
                   onChange={(e) => setHotel({ ...hotel, code: e.target.value || undefined })}
                 />
               </Field>
               <Field label="Tên khách sạn *">
-                <input className={inputCls} value={hotel.name} onChange={(e) => setHotel({ ...hotel, name: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={hotel.name} onChange={(e) => setHotel({ ...hotel, name: e.target.value })} />
               </Field>
               <Field label="Tên tiếng Anh">
-                <input className={inputCls} value={hotel.nameEn ?? ""} onChange={(e) => setHotel({ ...hotel, nameEn: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={hotel.nameEn ?? ""} onChange={(e) => setHotel({ ...hotel, nameEn: e.target.value })} />
               </Field>
               <Field label="Hạng sao">
-                <select className={inputCls} value={hotel.starRating ?? ""} onChange={(e) => setHotel({ ...hotel, starRating: e.target.value === "" ? undefined : Number(e.target.value) })}>
+                <select disabled={!canEdit} className={inputCls} value={hotel.starRating ?? ""} onChange={(e) => setHotel({ ...hotel, starRating: e.target.value === "" ? undefined : Number(e.target.value) })}>
                   <option value="">— Chưa xếp hạng —</option>
                   {[1, 2, 3, 4, 5].map((s) => (<option key={s} value={s}>{s} sao</option>))}
                 </select>
               </Field>
               <Field label="Loại hình kinh doanh">
-                <select className={inputCls} value={hotel.businessType ?? "Hotel"} onChange={(e) => setHotel({ ...hotel, businessType: e.target.value })}>
+                <select disabled={!canEdit} className={inputCls} value={hotel.businessType ?? "Hotel"} onChange={(e) => setHotel({ ...hotel, businessType: e.target.value })}>
                   {["Hotel", "Apartment", "Resort", "Homestay", "Villa"].map((t) => (<option key={t}>{t}</option>))}
                 </select>
               </Field>
               <Field label="Múi giờ của khách sạn">
-                <select className={inputCls} value={hotel.timezone ?? "Asia/Ho_Chi_Minh"} onChange={(e) => setHotel({ ...hotel, timezone: e.target.value })}>
+                <select disabled={!canEdit} className={inputCls} value={hotel.timezone ?? "Asia/Ho_Chi_Minh"} onChange={(e) => setHotel({ ...hotel, timezone: e.target.value })}>
                   <option value="Asia/Ho_Chi_Minh">(GMT+07:00) Hồ Chí Minh</option>
                   <option value="Asia/Bangkok">(GMT+07:00) Bangkok</option>
                   <option value="Asia/Jakarta">(GMT+07:00) Jakarta</option>
@@ -287,77 +291,77 @@ export default function HotelInfoPage() {
                 </select>
               </Field>
               <Field label="Số điện thoại liên hệ *">
-                <input className={inputCls} value={hotel.phone} onChange={(e) => setHotel({ ...hotel, phone: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={hotel.phone} onChange={(e) => setHotel({ ...hotel, phone: e.target.value })} />
               </Field>
               <Field label="Email *">
-                <input className={inputCls} value={hotel.email} onChange={(e) => setHotel({ ...hotel, email: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={hotel.email} onChange={(e) => setHotel({ ...hotel, email: e.target.value })} />
               </Field>
               <Field label="Logo khách sạn">
                 {hotel.logoUrl && (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img src={hotel.logoUrl} alt="Logo khách sạn" className="mb-2 h-12 w-auto rounded-lg border border-line bg-surface object-contain" />
                 )}
-                <input
+                <input disabled={!canEdit}
                   className={inputCls}
                   value={hotel.logoUrl ?? ""}
                   placeholder="Dán link ảnh logo (https://...)"
                   onChange={(e) => setHotel({ ...hotel, logoUrl: e.target.value || undefined })}
                 />
                 {hotel.logoUrl && (
-                  <button onClick={() => setHotel({ ...hotel, logoUrl: undefined })} className="mt-1 text-xs font-medium text-danger hover:underline">
+                  <button disabled={!canEdit} onClick={() => setHotel({ ...hotel, logoUrl: undefined })} className="mt-1 text-xs font-medium text-danger hover:underline">
                     Xoá logo
                   </button>
                 )}
               </Field>
               <Field label="Website">
-                <input className={inputCls} value={hotel.websiteUrl ?? ""} onChange={(e) => setHotel({ ...hotel, websiteUrl: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={hotel.websiteUrl ?? ""} onChange={(e) => setHotel({ ...hotel, websiteUrl: e.target.value })} />
               </Field>
               <Field label="Trang đặt phòng (Booking Engine)">
-                <input className={inputCls} value={hotel.bookingEngineUrl ?? ""} onChange={(e) => setHotel({ ...hotel, bookingEngineUrl: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={hotel.bookingEngineUrl ?? ""} onChange={(e) => setHotel({ ...hotel, bookingEngineUrl: e.target.value })} />
               </Field>
               <Field label="Địa chỉ">
-                <input className={inputCls} value={hotel.address} onChange={(e) => setHotel({ ...hotel, address: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={hotel.address} onChange={(e) => setHotel({ ...hotel, address: e.target.value })} />
               </Field>
               <Field label="Quốc gia">
-                <input className={inputCls} value={hotel.country ?? ""} onChange={(e) => setHotel({ ...hotel, country: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={hotel.country ?? ""} onChange={(e) => setHotel({ ...hotel, country: e.target.value })} />
               </Field>
               <Field label="Tỉnh / Thành phố">
-                <input className={inputCls} value={hotel.city ?? ""} onChange={(e) => setHotel({ ...hotel, city: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={hotel.city ?? ""} onChange={(e) => setHotel({ ...hotel, city: e.target.value })} />
               </Field>
               <Field label="Phường / Xã">
-                <input className={inputCls} value={hotel.ward ?? ""} onChange={(e) => setHotel({ ...hotel, ward: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={hotel.ward ?? ""} onChange={(e) => setHotel({ ...hotel, ward: e.target.value })} />
               </Field>
               <Field label="Khu vực">
-                <input className={inputCls} value={hotel.area ?? ""} onChange={(e) => setHotel({ ...hotel, area: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={hotel.area ?? ""} onChange={(e) => setHotel({ ...hotel, area: e.target.value })} />
               </Field>
             </div>
 
             <div className="mt-4 grid gap-4 lg:grid-cols-2">
               <Field label={`Mô tả (Tiếng Việt) — ${(hotel.descriptionVi ?? "").length}/3000 ký tự`}>
-                <textarea className={inputCls} rows={4} maxLength={3000} value={hotel.descriptionVi ?? ""} onChange={(e) => setHotel({ ...hotel, descriptionVi: e.target.value })} />
+                <textarea disabled={!canEdit} className={inputCls} rows={4} maxLength={3000} value={hotel.descriptionVi ?? ""} onChange={(e) => setHotel({ ...hotel, descriptionVi: e.target.value })} />
               </Field>
               <Field label={`Description (English) — ${(hotel.descriptionEn ?? "").length}/3000 ký tự`}>
-                <textarea className={inputCls} rows={4} maxLength={3000} value={hotel.descriptionEn ?? ""} onChange={(e) => setHotel({ ...hotel, descriptionEn: e.target.value })} />
+                <textarea disabled={!canEdit} className={inputCls} rows={4} maxLength={3000} value={hotel.descriptionEn ?? ""} onChange={(e) => setHotel({ ...hotel, descriptionEn: e.target.value })} />
               </Field>
             </div>
 
             <GroupTitle>Vị trí trên bản đồ</GroupTitle>
             <div className="mt-3 grid gap-4 sm:grid-cols-3">
               <Field label="Vĩ độ">
-                <input type="number" step="0.0001" aria-invalid={hotel.latitude != null && !(hotel.latitude >= -90 && hotel.latitude <= 90)} className={`${inputCls} ${negCls(hotel.latitude != null && !(hotel.latitude >= -90 && hotel.latitude <= 90))}`} value={hotel.latitude ?? ""} onChange={(e) => setHotel({ ...hotel, latitude: e.target.value === "" ? undefined : Number(e.target.value) })} />
+                <input disabled={!canEdit} type="number" step="0.0001" aria-invalid={hotel.latitude != null && !(hotel.latitude >= -90 && hotel.latitude <= 90)} className={`${inputCls} ${negCls(hotel.latitude != null && !(hotel.latitude >= -90 && hotel.latitude <= 90))}`} value={hotel.latitude ?? ""} onChange={(e) => setHotel({ ...hotel, latitude: e.target.value === "" ? undefined : Number(e.target.value) })} />
                 <RangeError bad={hotel.latitude != null && !(hotel.latitude >= -90 && hotel.latitude <= 90)} text="Vĩ độ phải từ -90 đến 90." />
               </Field>
               <Field label="Kinh độ">
-                <input type="number" step="0.0001" aria-invalid={hotel.longitude != null && !(hotel.longitude >= -180 && hotel.longitude <= 180)} className={`${inputCls} ${negCls(hotel.longitude != null && !(hotel.longitude >= -180 && hotel.longitude <= 180))}`} value={hotel.longitude ?? ""} onChange={(e) => setHotel({ ...hotel, longitude: e.target.value === "" ? undefined : Number(e.target.value) })} />
+                <input disabled={!canEdit} type="number" step="0.0001" aria-invalid={hotel.longitude != null && !(hotel.longitude >= -180 && hotel.longitude <= 180)} className={`${inputCls} ${negCls(hotel.longitude != null && !(hotel.longitude >= -180 && hotel.longitude <= 180))}`} value={hotel.longitude ?? ""} onChange={(e) => setHotel({ ...hotel, longitude: e.target.value === "" ? undefined : Number(e.target.value) })} />
                 <RangeError bad={hotel.longitude != null && !(hotel.longitude >= -180 && hotel.longitude <= 180)} text="Kinh độ phải từ -180 đến 180." />
               </Field>
               <Field label="Mức zoom">
-                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" aria-invalid={hotel.mapZoom != null && !(hotel.mapZoom >= 0 && hotel.mapZoom <= 22)} className={`${inputCls} ${negCls(hotel.mapZoom != null && !(hotel.mapZoom >= 0 && hotel.mapZoom <= 22))}`} value={hotel.mapZoom ?? 15} onChange={(e) => setHotel({ ...hotel, mapZoom: Number(e.target.value) })} />
+                <input disabled={!canEdit} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" aria-invalid={hotel.mapZoom != null && !(hotel.mapZoom >= 0 && hotel.mapZoom <= 22)} className={`${inputCls} ${negCls(hotel.mapZoom != null && !(hotel.mapZoom >= 0 && hotel.mapZoom <= 22))}`} value={hotel.mapZoom ?? 15} onChange={(e) => setHotel({ ...hotel, mapZoom: Number(e.target.value) })} />
                 <RangeError bad={hotel.mapZoom != null && !(hotel.mapZoom >= 0 && hotel.mapZoom <= 22)} text="Mức zoom phải từ 0 đến 22 — không được nhập số âm." />
               </Field>
             </div>
 
-            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={minus.minusAttempt} />
+            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={!canEdit || minus.minusAttempt} />
           </div>
         )}
 
@@ -374,7 +378,7 @@ export default function HotelInfoPage() {
                 <div className="mt-2 grid gap-x-4 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
                   {g.items.map((item) => (
                     <label key={item.id} className="flex cursor-pointer items-center gap-2.5 text-sm">
-                      <input
+                      <input disabled={!canEdit}
                         type="checkbox"
                         className="h-4 w-4 accent-primary"
                         checked={amenities.includes(item.id)}
@@ -390,7 +394,7 @@ export default function HotelInfoPage() {
                 </div>
               </div>
             ))}
-            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={minus.minusAttempt} />
+            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={!canEdit || minus.minusAttempt} />
           </div>
         )}
 
@@ -403,9 +407,9 @@ export default function HotelInfoPage() {
                 Dán link ảnh (https://...) — ảnh lưu vào hồ sơ khách sạn khi bấm Lưu bên dưới. Tải file ảnh trực tiếp từ máy lên sẽ có ở bước kho ảnh sau.
               </div>
               <div className="mt-3 flex flex-wrap gap-2">
-                <input className={`${rowInputCls} min-w-56 flex-1`} placeholder="Link ảnh, VD: https://..." value={newPhotoUrl} onChange={(e) => setNewPhotoUrl(e.target.value)} />
-                <input className={`${rowInputCls} w-56`} placeholder="Chú thích ảnh" value={newPhotoCaption} onChange={(e) => setNewPhotoCaption(e.target.value)} />
-                <button
+                <input disabled={!canEdit} className={`${rowInputCls} min-w-56 flex-1`} placeholder="Link ảnh, VD: https://..." value={newPhotoUrl} onChange={(e) => setNewPhotoUrl(e.target.value)} />
+                <input disabled={!canEdit} className={`${rowInputCls} w-56`} placeholder="Chú thích ảnh" value={newPhotoCaption} onChange={(e) => setNewPhotoCaption(e.target.value)} />
+                <button disabled={!canEdit}
                   onClick={() => {
                     if (!newPhotoUrl.trim().startsWith("http")) { showToast("Link ảnh phải bắt đầu bằng http:// hoặc https://", "error"); return; }
                     setPhotos((p) => [...p, { id: `photo-${Date.now()}`, url: newPhotoUrl.trim(), caption: newPhotoCaption.trim() || "Ảnh mới" }]);
@@ -428,7 +432,7 @@ export default function HotelInfoPage() {
                       Ảnh bìa
                     </span>
                   )}
-                  <button
+                  <button disabled={!canEdit}
                     onClick={() => setPhotos((p) => p.filter((x) => x.id !== ph.id))}
                     className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-surface/90 text-sm text-danger opacity-0 shadow transition group-hover:opacity-100"
                     title="Xoá ảnh"
@@ -436,14 +440,14 @@ export default function HotelInfoPage() {
                     ✕
                   </button>
                   <div className="px-3 py-2">
-                    <input
+                    <input disabled={!canEdit}
                       className="w-full rounded-md border border-transparent px-1 py-0.5 text-[13px] text-ink outline-none focus:border-primary"
                       value={ph.caption}
                       placeholder="Chú thích ảnh"
                       onChange={(e) => setPhotos((p) => p.map((x) => (x.id === ph.id ? { ...x, caption: e.target.value } : x)))}
                     />
                     {i > 0 && (
-                      <button
+                      <button disabled={!canEdit}
                         onClick={() => setPhotos((p) => [ph, ...p.filter((x) => x.id !== ph.id)])}
                         className="mt-0.5 text-xs font-medium text-primary hover:underline"
                       >
@@ -463,7 +467,7 @@ export default function HotelInfoPage() {
               Kênh bán áp dụng: <b className="text-ink">Website (Booking Engine)</b> — ảnh chỉ phục vụ
               trang đặt phòng của khách sạn, không đẩy lên các OTA.
             </div>
-            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={minus.minusAttempt} />
+            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={!canEdit || minus.minusAttempt} />
           </div>
         )}
 
@@ -474,13 +478,13 @@ export default function HotelInfoPage() {
               Địa điểm xung quanh khách sạn — hiện trên trang đặt phòng để khách hình dung vị trí.
             </p>
             <div className="mt-4 flex flex-wrap gap-2">
-              <select className={rowInputCls} value={nbCategory} onChange={(e) => setNbCategory(e.target.value as NearbyCategory)}>
+              <select disabled={!canEdit} className={rowInputCls} value={nbCategory} onChange={(e) => setNbCategory(e.target.value as NearbyCategory)}>
                 {(Object.keys(NEARBY_LABELS) as NearbyCategory[]).map((c) => (
                   <option key={c} value={c}>{NEARBY_LABELS[c]}</option>
                 ))}
               </select>
-              <input className={`${rowInputCls} min-w-56 flex-1`} placeholder="Tên địa điểm, VD: Hồ Xuân Hương" value={nbName} onChange={(e) => setNbName(e.target.value)} />
-              <input onKeyDown={minusNb.keyDown} onBeforeInput={minusNb.beforeInput} onPaste={minusNb.paste} onDrop={minusNb.drop} onInput={minusNbInput} type="number" step="0.1" min={0} aria-invalid={!(nbDistance >= 0) || minusNb.minusAttempt} className={`${rowInputCls} w-28 ${negCls(!(nbDistance >= 0))}`} value={nbDistance} onChange={(e) => setNbDistance(Number(e.target.value))} title="Khoảng cách (km)" />
+              <input disabled={!canEdit} className={`${rowInputCls} min-w-56 flex-1`} placeholder="Tên địa điểm, VD: Hồ Xuân Hương" value={nbName} onChange={(e) => setNbName(e.target.value)} />
+              <input disabled={!canEdit} onKeyDown={minusNb.keyDown} onBeforeInput={minusNb.beforeInput} onPaste={minusNb.paste} onDrop={minusNb.drop} onInput={minusNbInput} type="number" step="0.1" min={0} aria-invalid={!(nbDistance >= 0) || minusNb.minusAttempt} className={`${rowInputCls} w-28 ${negCls(!(nbDistance >= 0))}`} value={nbDistance} onChange={(e) => setNbDistance(Number(e.target.value))} title="Khoảng cách (km)" />
               <span className="self-center text-sm text-muted">km</span>
               <button
                 onClick={() => {
@@ -490,7 +494,7 @@ export default function HotelInfoPage() {
                   setNearby((p) => [...p, { category: nbCategory, name: nbName.trim(), distanceKm: nbDistance }]);
                   setNbName("");
                 }}
-                disabled={minusNb.minusAttempt}
+                disabled={!canEdit || (minusNb.minusAttempt)}
                 className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50"
               >
                 + Thêm
@@ -509,7 +513,7 @@ export default function HotelInfoPage() {
                         <span>{n.name}</span>
                         <span className="flex items-center gap-4">
                           <span className="text-muted">{n.distanceKm} km</span>
-                          <button
+                          <button disabled={!canEdit}
                             onClick={() => setNearby((p) => p.filter((x) => x !== n))}
                             className="font-medium text-danger hover:underline"
                           >
@@ -528,7 +532,7 @@ export default function HotelInfoPage() {
             <div className="mt-4 text-[13px] text-muted">
               Kênh bán áp dụng: <b className="text-ink">Website (Booking Engine)</b>.
             </div>
-            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={minus.minusAttempt} />
+            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={!canEdit || minus.minusAttempt} />
           </div>
         )}
       </div>

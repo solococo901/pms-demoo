@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1256-20261223 — chi vai co reservations.create moi vao wizard tao don.
+// STOPLOAD1-20261219 — loader nap stop_sell theo goi, chan tao/sua/gia han/dat online dem dong ban.
 // CURR3-20261218 — tien te khach san VND/USD dung luat so le.
 // SPLITFIX1 — loader phan trang ORDER BY on dinh.
 // ============================================================
@@ -14,6 +16,7 @@ import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
 import NewReservationWizard from "@/components/NewReservationWizard";
+import { useHotelPermissions } from "@/lib/current-role"; // AUDIT1256-20261223
 import { isHoldLive, releaseExpiredHolds, type StayRestrictions } from "@/lib/booking-rules";
 import {
   resolvePlanPrice,
@@ -32,6 +35,7 @@ const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 export default function NewReservationPage() {
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perm = useHotelPermissions(HOTEL_ID); // AUDIT1256-20261223
   // FIN1 — tien te doc tu hotels.currency (khong gan cung theo ten KS).
   const [currency, setCurrency] = useState("VND");
   const [loading, setLoading] = useState(true);
@@ -49,7 +53,6 @@ export default function NewReservationPage() {
 
   useEffect(() => {
     (async () => {
-      void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
       const [res, rr, typesRes, roomsRes, plansRes, blocksRes, invRes, baseRes, holdsRes, hotelRes] = await Promise.all([
         fetchAllPages((from, to) => supabase.from("reservations").select("*").eq("hotel_id", HOTEL_ID).order("booked_at", { ascending: false }).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
@@ -142,13 +145,13 @@ export default function NewReservationPage() {
       const priceRes = (plansRes.data ?? []).length > 0
         ? await fetchAllPages((from, to) => supabase
             .from("rate_prices")
-            .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd")
+            .select("rate_plan_id, date, price, min_stay, max_stay, cta, ctd, stop_sell") // STOPLOAD1-20261219
             .in("rate_plan_id", (plansRes.data ?? []).map((p) => p.id))
             .order("rate_plan_id").order("date")
             .range(from, to))
         : { data: [], error: null };
       if (priceRes.error) { setLoadError((priceRes.error as { message: string }).message); setLoading(false); return; }
-      const priceRows = (priceRes.data ?? []) as { rate_plan_id: string; date: string; price: number | null; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null }[];
+      const priceRows = (priceRes.data ?? []) as { rate_plan_id: string; date: string; price: number | null; min_stay: number | null; max_stay: number | null; cta: boolean | null; ctd: boolean | null; stop_sell: boolean | null }[];
       const dbPlans: RatePlan[] = (plansRes.data ?? []).map((p) => {
         const prices: Record<string, number> = {};
         for (const pr of priceRows) if (pr.rate_plan_id === p.id && pr.price != null) prices[pr.date] = Number(pr.price);
@@ -180,12 +183,13 @@ export default function NewReservationPage() {
       // Han che o toi thieu / toi da theo goi gia + ngay.
       const restr: StayRestrictions = {};
       for (const row of priceRows) {
-        if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd) {
+        if (row.min_stay != null || row.max_stay != null || row.cta || row.ctd || row.stop_sell) { // STOPLOAD1-20261219
           restr[`${row.rate_plan_id}|${row.date}`] = {
             minStay: row.min_stay ?? undefined,
             maxStay: row.max_stay ?? undefined,
             cta: row.cta ?? undefined,
             ctd: row.ctd ?? undefined,
+            stopSell: row.stop_sell ?? undefined, // STOPLOAD1-20261219
           };
         }
       }
@@ -232,11 +236,28 @@ export default function NewReservationPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // AUDIT1256-20261223: giai phong giu het han la ghi du lieu — chi khi co quyen giu/tao don.
+  useEffect(() => {
+    if (!perm.loading && HOTEL_ID && perm.canAny("availability.hold", "reservations.create")) void releaseExpiredHolds(HOTEL_ID, ACCOUNT_ID);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [perm.loading, HOTEL_ID]);
+
   if (!HOTEL_ID) {
     return (
       <div className="cb-card mt-10 p-6 text-center">
         <h1 className="text-xl font-bold text-[var(--cb-text)]">Chưa chọn khách sạn</h1>
         <p className="mt-2 text-sm text-[var(--cb-muted)]">Hãy chọn khách sạn trong danh sách trước.</p>
+      </div>
+    );
+  }
+  if (perm.loading) {
+    return <p className="mt-10 text-center text-sm text-[var(--cb-muted)]">Đang tải quyền của bạn ở tòa này...</p>;
+  }
+  if (!perm.can("reservations.create")) {
+    return (
+      <div className="cb-card mt-10 p-6 text-center">
+        <h1 className="text-xl font-bold text-[var(--cb-text)]">Vai của bạn không có quyền tạo đơn</h1>
+        <p className="mt-2 text-sm text-[var(--cb-muted)]">Trang tạo đơn cần quyền “Tạo đơn” ở tòa này. Kế toán / Buồng phòng chỉ xem phần được cấp; cần tạo đơn thì nhờ lễ tân hoặc quản lý tòa.</p>
       </div>
     );
   }

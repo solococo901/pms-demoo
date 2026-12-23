@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Loai phong/phong/tien ich can property.edit de sua; luu tu dong chi chay khi co quyen.
 
 // ACCOM3 — app/[hotelId]/room-types/page.tsx (Accommodations — tab Types + Amenities)
 // Tab Types: bang kieu Cloudbeds (thong ke, tim/loc, keo-tha, menu ⋮, Tags sua ngay trong bang).
@@ -8,6 +9,7 @@
 // Phong vat ly xem/sua o tab Units trong trang chi tiet. Gia ban KHONG nam o day — nhap o Lich gia.
 
 import { useEffect, useRef, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
@@ -77,6 +79,7 @@ function AmenityGroupIcon({ title }: { title: string }) {
 export default function HotelRoomTypesPage() {
   const params = useParams();
   const id = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const canEdit = useHotelPermissions(id).can("property.edit");
   const { showToast } = useToast();
 
   // ----- state: header + operations -----
@@ -184,7 +187,7 @@ export default function HotelRoomTypesPage() {
 
   // ----- SYNC room types + rooms to the database (debounced) -----
   useEffect(() => {
-    if (!loadedRef.current) return;
+    if (!loadedRef.current || !canEdit) return; // AUDIT1256
     const t = setTimeout(async () => {
       setSaveState("saving");
       const typeRows = roomTypes.map((rt) => ({
@@ -233,11 +236,12 @@ export default function HotelRoomTypesPage() {
       setSaveState("saved");
     }, 600);
     return () => clearTimeout(t);
-  }, [roomTypes, rooms, id]);
+  }, [roomTypes, rooms, id, canEdit]);
 
   // Sua Tags ngay trong bang: Enter / bam ra ngoai thi luu (qua luu tu dong),
   // Esc thi huy. Co huy de bo qua lan blur khi input bi go khoi DOM.
   function commitTags(t: RoomType) {
+    if (!canEdit) return;
     if (tagsCancelRef.current) { tagsCancelRef.current = false; return; }
     const tags = tagsDraft.split(",").map((s) => s.trim()).filter(Boolean);
     setRoomTypes((prev) => prev.map((x) => (x.id === t.id ? { ...x, tags } : x)));
@@ -245,6 +249,7 @@ export default function HotelRoomTypesPage() {
   }
 
   function copyRoomType(t: RoomType) {
+    if (!canEdit) return;
     let baseId = slugifyTypeName(t.name + " ban sao");
     let newId = baseId;
     let n = 2;
@@ -275,6 +280,7 @@ export default function HotelRoomTypesPage() {
   }
 
   function deleteRoomType(typeId: string) {
+    if (!canEdit) return;
     if (rooms.some((r) => r.roomTypeId === typeId)) { showToast("Không xoá được: khách sạn này vẫn còn phòng thuộc loại đó — chuyển hoặc xoá hết phòng của loại này trước (tab Units trong trang chi tiết).", "error"); return; }
     if (planTypeIds.has(typeId)) { showToast("Không xoá được: vẫn còn gói giá thuộc loại này.", "error"); return; }
     setRoomTypes((p) => p.filter((t) => t.id !== typeId));
@@ -284,6 +290,7 @@ export default function HotelRoomTypesPage() {
 
   // ----- luu thu tu keo-tha (1 lan, sau khi bam nut) -----
   async function saveOrder() {
+    if (!canEdit) return;
     setSaveState("saving");
     for (let i = 0; i < displayOrder.length; i++) {
       const { error } = await supabase.from("room_types").update({ sort_order: i }).eq("id", displayOrder[i]);
@@ -309,6 +316,7 @@ export default function HotelRoomTypesPage() {
   }
   // Tick/bo tick 1 loai phong cho 1 tien ich — luu qua luu tu dong 600ms da co.
   function toggleAmenityForType(amenKey: string, typeId: string) {
+    if (!canEdit) return;
     setRoomTypes((prev) => prev.map((t) => {
       if (t.id !== typeId) return t;
       const cur = t.amenities ?? [];
@@ -482,8 +490,8 @@ export default function HotelRoomTypesPage() {
         {orderDirty && (
           <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg bg-primary-soft px-3 py-2 text-sm text-ink">
             <span>Đã đổi thứ tự — bấm Lưu thứ tự để ghi lại.</span>
-            <button onClick={saveOrder} className="cb-btn-primary px-3 py-1.5 text-xs transition hover:brightness-95 active:scale-95">Lưu thứ tự</button>
-            <button onClick={resetOrder} className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-[var(--nui-bg)] active:scale-95">Hoàn tác</button>
+            <button disabled={!canEdit} onClick={saveOrder} className="cb-btn-primary px-3 py-1.5 text-xs transition hover:brightness-95 active:scale-95">Lưu thứ tự</button>
+            <button disabled={!canEdit} onClick={resetOrder} className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-[var(--nui-bg)] active:scale-95">Hoàn tác</button>
           </div>
         )}
 
@@ -508,7 +516,7 @@ export default function HotelRoomTypesPage() {
               return (
                 <tr
                   key={t.id}
-                  draggable={!dragLocked && editingTagsId !== t.id}
+                  draggable={canEdit && !dragLocked && editingTagsId !== t.id}
                   onDragStart={(e) => { e.dataTransfer.setData("text/plain", t.id); setDragId(t.id); }}
                   onDragEnd={() => { setDragId(null); setDragOverId(null); }}
                   onDragOver={(e) => { if (dragId && dragId !== t.id) { e.preventDefault(); setDragOverId(t.id); } }}
@@ -535,7 +543,7 @@ export default function HotelRoomTypesPage() {
                   <td className="py-2.5 pr-3">{typeRooms.length}</td>
                   <td className="py-2.5 pr-3">
                     {editingTagsId === t.id ? (
-                      <input
+                      <input disabled={!canEdit}
                         autoFocus
                         className="w-44 rounded-lg border border-[var(--cb-blue)] px-2 py-1 text-xs outline-none"
                         value={tagsDraft}
@@ -548,7 +556,7 @@ export default function HotelRoomTypesPage() {
                         }}
                       />
                     ) : (
-                      <button
+                      <button disabled={!canEdit}
                         type="button"
                         onClick={() => { setEditingTagsId(t.id); setTagsDraft((t.tags ?? []).join(", ")); }}
                         title="Bấm để sửa Tags"
@@ -589,7 +597,7 @@ export default function HotelRoomTypesPage() {
                             >
                               Sửa
                             </Link>
-                            <button
+                            <button disabled={!canEdit}
                               onClick={() => copyRoomType(t)}
                               className="block w-full px-3 py-2 text-left text-[13px] text-ink transition hover:bg-[var(--nui-bg)] active:scale-[0.98]"
                             >
@@ -602,7 +610,7 @@ export default function HotelRoomTypesPage() {
                             >
                               Quản lý phân phối
                             </Link>
-                            <button
+                            <button disabled={!canEdit}
                               onClick={() => deleteRoomType(t.id)}
                               className="block w-full px-3 py-2 text-left text-[13px] font-medium text-danger transition hover:bg-danger-soft active:scale-[0.98]"
                             >
@@ -701,7 +709,7 @@ export default function HotelRoomTypesPage() {
                                       )}
                                       {roomTypes.map((t) => (
                                         <label key={t.id} className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm text-ink transition hover:bg-[var(--nui-bg)]">
-                                          <input
+                                          <input disabled={!canEdit}
                                             type="checkbox"
                                             className="accent-[var(--cb-blue)]"
                                             checked={selectedIds.includes(t.id)}

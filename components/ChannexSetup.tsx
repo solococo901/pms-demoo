@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Thiet lap/mapping Channex can channels.edit (Admin); vai khac chi xem trang thai.
 // AUDIT1222-20261221 — gui token dang nhap + hotelId cho route setup; ma tai khoan lay tu toa, bo ma demo.
 // CHANPART2-20261219 — goi OTA thieu: gia khoi tao > 0 + ten rieng tung loai phong.
 // CHANNEW2 — upsert ma property cho khach san moi; chan tao property trung khi loai phong/goi da co ma Channex ma property bi mat mapping.
@@ -10,6 +11,7 @@
 // CHANSETUP37 — trang thai goi gia theo kenh hien dung so goi da co ma Channex (vd "Da co 1/2 goi") thay vi bao ca kenh "Chua co" khi chi 1 goi thieu ma.
 
 import { useCallback, useEffect, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { hotelAccountId, sessionAuthHeaders } from "@/lib/current-account"; // AUDIT1222-20261221
@@ -39,6 +41,7 @@ export default function ChannexSetup() {
   // Khach san lay tu URL khi co, khong thi dung khach san da luu theo tab.
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const canEdit = useHotelPermissions(HOTEL_ID).can("channels.edit");
   const [loading, setLoading] = useState(true);
   const [propertyId, setPropertyId] = useState<string | null>(null);
   const [types, setTypes] = useState<TypeRow[]>([]);
@@ -158,6 +161,7 @@ export default function ChannexSetup() {
   // ke thua gia goc Website + % kenh dang dung (chua co thi ke thua nguyen gia).
   // Chi chay khi bam nut thiet lap; khong tao ket noi kenh OTA nao.
   async function ensurePmsOtaPlans(): Promise<{ newPlans: PlanRow[]; errors: string[] }> {
+    if (!canEdit) return { newPlans: [], errors: ["Thiết lập Channex cần quyền nối kênh (Admin)."] };
     const errors: string[] = [];
     const newPlans: PlanRow[] = [];
     const { data: fresh } = await supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID);
@@ -219,6 +223,7 @@ export default function ChannexSetup() {
   // Buoc A — tao khach san (neu chua co) + loai phong + goi chuan con thieu tren Channex.
   // Tra ve ten cac muc da tao, loi (neu co) va ma khach san hieu luc (moi tao hoac da co).
   async function runSetupCore(extraPlans: PlanRow[] = []): Promise<{ created: string[]; errors: string[]; propertyId: string | null }> {
+    if (!canEdit) return { created: [], errors: ["Thiết lập Channex cần quyền nối kênh (Admin)."], propertyId: null };
     const allMissingPlans = [...missingPlans, ...extraPlans];
     if (propertyId && missingTypes.length === 0 && allMissingPlans.length === 0) {
       return { created: [], errors: [], propertyId };
@@ -288,6 +293,7 @@ export default function ChannexSetup() {
   // Buoc B — tao goi suy ra tu goi OTA (vd goi khong hoan huy) con thieu.
   // Doc lai goi + loai phong moi nhat tu DB (state cu chua cap nhat sau buoc A) de biet dung goi goc da co ma Channex.
   async function runDerivedCore(effPropertyId: string | null): Promise<{ created: string[]; errors: string[] }> {
+    if (!canEdit) return { created: [], errors: ["Thiết lập Channex cần quyền nối kênh (Admin)."] };
     const created: string[] = [];
     const errors: string[] = [];
     if (!effPropertyId) return { created, errors };
@@ -345,6 +351,7 @@ export default function ChannexSetup() {
   // Nut duy nhat: chay buoc A (khach san + loai phong + goi chuan) roi buoc B (goi suy ra tu goi OTA),
   // xong tai lai trang thai va bao 1 cau duy nhat bang tieng Viet doi thuong.
   async function runAllMissing() {
+    if (!canEdit) { setErrors(["Thiết lập/mapping Channex cần quyền nối kênh (Admin)."]); return; }
     if (busy) return;
     setBusy(true);
     setMsg("");
@@ -447,7 +454,7 @@ export default function ChannexSetup() {
           <div className="mt-4 flex items-center gap-3">
             <button
               onClick={runAllMissing}
-              disabled={busy || nothingToDo || orphanMapping}
+              disabled={!canEdit || (busy || nothingToDo || orphanMapping)}
               className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-60"
             >
               {busy ? "Đang tạo trên Channex..." : nothingToDo ? "Đã thiết lập đủ" : "Tạo phần còn thiếu trên Channex"}

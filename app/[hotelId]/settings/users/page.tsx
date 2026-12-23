@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Roles tuy chinh kieu Cloudbeds + gan vai theo toa.
 // PROPPERM2-20261221 — bao ro neu luu quyen xong ma ghi nhat ky loi.
 // PROPPERM1-20261221 — muc Phan quyen tung toa (gan nguoi dung - toa - vai tro).
 // USERS4 — app/[hotelId]/settings/users/page.tsx (Nguoi dung, chi Admin)
@@ -12,40 +13,13 @@ import { supabase } from "@/lib/supabase";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { useToast } from "@/components/Toast";
 import { IconBan, IconCheckCircle, IconEdit, IconPlus, IconTrash, IconUser } from "@/components/icons";
+import { PERMISSION_GROUPS, ADMIN_ONLY_PERMISSIONS, type PermissionKey } from "@/lib/permissions";
+import { clearHotelAccessCache } from "@/lib/current-role";
 
 const inputCls =
   "rounded-lg border border-line px-3 py-2 text-sm text-ink outline-none focus:border-primary";
 
-const ROLES = [
-  { value: "admin", label: "Admin" },
-  { value: "manager", label: "Quản lý tòa" },
-  { value: "staff", label: "Lễ tân" },
-  { value: "housekeeping", label: "Buồng phòng" },
-];
-
-// Moi vai tro 1 cau mo ta bang tieng Viet doi thuong — noi ro lam duoc gi va khong lam duoc gi (hom nay).
-const ROLE_PROMISE: Record<string, string> = {
-  admin: "Toàn quyền: mọi khách sạn, giá, kênh bán, báo cáo, cài đặt, quản lý người dùng. Chỉ nên có 1–2 người.",
-  manager:
-    "Quản lý tòa — hiện dùng chung mức Lễ tân (xem lịch, đặt phòng, check-in/out, thu tiền; không thấy giá kênh, báo cáo và cài đặt). Chờ bảng phân quyền của sếp.",
-  staff: "Lễ tân — xem lịch, đặt phòng, check-in/out, thu tiền; không thấy giá kênh, báo cáo và cài đặt.",
-  housekeeping:
-    "Buồng phòng — hiện dùng chung mức Lễ tân; sau này chỉ thấy báo cáo buồng phòng + trạng thái phòng. Chờ bảng phân quyền của sếp.",
-};
-
-// Bang quyen THUC TE hom nay (chi-doc). Quan ly toa / Le tan / Buong phong deu dung muc Le tan
-// nen 3 cot giong nhau — do la su that hien tai, khong phai loi hien thi.
-const MATRIX: { label: string; caps: Record<string, boolean> }[] = [
-  { label: "Xem Tổng quan & Lịch phòng", caps: { admin: true, manager: true, staff: true, housekeeping: true } },
-  { label: "Tạo / sửa / huỷ đặt phòng", caps: { admin: true, manager: true, staff: true, housekeeping: true } },
-  { label: "Check-in / trả phòng / ghi chú", caps: { admin: true, manager: true, staff: true, housekeeping: true } },
-  { label: "Thu tiền & ghi nhận thanh toán", caps: { admin: true, manager: true, staff: true, housekeeping: true } },
-  { label: "Xem & sửa giá theo kênh", caps: { admin: true, manager: false, staff: false, housekeeping: false } },
-  { label: "Xem báo cáo", caps: { admin: true, manager: false, staff: false, housekeeping: false } },
-  { label: "Cài đặt khách sạn, loại phòng, kênh bán", caps: { admin: true, manager: false, staff: false, housekeeping: false } },
-  { label: "Đổi trạng thái dọn phòng", caps: { admin: true, manager: false, staff: false, housekeeping: false } },
-  { label: "Quản lý người dùng & vai trò", caps: { admin: true, manager: false, staff: false, housekeeping: false } },
-];
+type RoleRow = { id: string; system_key: string | null; name: string; description: string; permissions: string[]; is_system: boolean };
 
 type UserRow = {
   userId: string;
@@ -102,7 +76,6 @@ export default function UsersPage() {
   const [userQuery, setUserQuery] = useState("");
   const [roleFilter, setRoleFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
-  const [compareRoles, setCompareRoles] = useState(false);
 
   // Trang thai cai dat khoa service_role (route tra ve).
   const [setupNeeded, setSetupNeeded] = useState(false);
@@ -126,7 +99,9 @@ export default function UsersPage() {
   const [password, setPassword] = useState("");
   const [showPw, setShowPw] = useState(false);
   const [displayName, setDisplayName] = useState("");
-  const [role, setRole] = useState("staff");
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [newRoleId, setNewRoleId] = useState("");
+  const [newHotelIds, setNewHotelIds] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
   const [showAddForm, setShowAddForm] = useState(false);
 
@@ -143,8 +118,18 @@ export default function UsersPage() {
   const [hotelRoles, setHotelRoles] = useState<Record<string, Record<string, string>>>({});
   const [proppermReady, setProppermReady] = useState(true);
   const [grantDraft, setGrantDraft] = useState<Record<string, Record<string, string>>>({});
+  const [roles, setRoles] = useState<RoleRow[]>([]);
+  const [rolesReady, setRolesReady] = useState(false);
+  const [roleQuery, setRoleQuery] = useState("");
+  const [roleEditor, setRoleEditor] = useState<null | { id: string | null; name: string; description: string; permissions: string[]; systemKey: string | null; isSystem: boolean }>(null);
+  const [permQuery, setPermQuery] = useState("");
+  const [permFilter, setPermFilter] = useState<"all" | "selected" | "unselected">("all");
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [savingRole, setSavingRole] = useState(false);
+  const [assignHotels, setAssignHotels] = useState<Record<string, string[]>>({});
 
   async function load() {
+    clearHotelAccessCache();
     setError("");
     try {
       const {
@@ -162,6 +147,11 @@ export default function UsersPage() {
       setHotelRoles(json.hotelRoles ?? {});
       setGrantDraft(json.hotelRoles ?? {});
       setProppermReady(json.proppermReady !== false);
+      const loadedRoles = (json.roles ?? []) as RoleRow[];
+      setRoles(loadedRoles);
+      setRolesReady(json.rolesReady === true);
+      setNewRoleId((cur) => loadedRoles.some((r) => r.id === cur) ? cur : loadedRoles.find((r) => r.system_key === "fo")?.id ?? "");
+      setNewHotelIds((cur) => cur.length ? cur : (json.hotels ?? []).some((h: {id:string}) => h.id === hotelId) ? [hotelId] : []);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Không tải được danh sách.");
     } finally {
@@ -197,17 +187,18 @@ export default function UsersPage() {
 
   async function createUser() {
     if (!email.trim() || !password || !displayName.trim()) return setError("Nhập đủ email, mật khẩu và tên hiển thị.");
+    if (!isAdmin && (!newRoleId || newHotelIds.length === 0)) return setError("Chọn vai trò và ít nhất một khách sạn cho nhân viên.");
     setError("");
     setCreating(true);
     try {
       await api("/api/admin/users", {
         method: "POST",
-        body: JSON.stringify({ email: email.trim(), password, displayName: displayName.trim(), role }),
+        body: JSON.stringify({ email: email.trim(), password, displayName: displayName.trim(), isAdmin, roleId: newRoleId, hotelIds: newHotelIds }),
       });
       setEmail("");
       setPassword("");
       setDisplayName("");
-      setRole("staff");
+      setIsAdmin(false);
       await load();
       setShowAddForm(false);
     } catch (e) {
@@ -251,6 +242,43 @@ export default function UsersPage() {
     }
   }
 
+  async function saveRole() {
+    if (!roleEditor) return;
+    if (!roleEditor.name.trim()) return setError("Nhập tên vai trò.");
+    setError(""); setSavingRole(true);
+    try {
+      const result = roleEditor.id
+        ? await api("/api/admin/users", { method: "PATCH", body: JSON.stringify({ action: "roleUpdate", roleId: roleEditor.id, name: roleEditor.name.trim(), description: roleEditor.description.trim(), permissions: roleEditor.permissions }) })
+        : await api("/api/admin/users", { method: "POST", body: JSON.stringify({ action: "roleCreate", name: roleEditor.name.trim(), description: roleEditor.description.trim(), permissions: roleEditor.permissions }) });
+      showToast(roleEditor.id ? `Đã sửa vai trò ${roleEditor.name}.` : `Đã tạo vai trò ${roleEditor.name}.`, "success");
+      if (result?.auditWarning) showToast(String(result.auditWarning), "error");
+      setRoleEditor(null);
+      await load();
+    } catch (e) { setError(e instanceof Error ? e.message : "Không lưu được vai trò."); }
+    finally { setSavingRole(false); }
+  }
+  async function deleteRole(r: RoleRow) {
+    if (!(await askConfirm(`Xóa vai trò ${r.name}? Chỉ xóa được khi không còn ai đang dùng vai này.`, "Xóa vai trò"))) return;
+    setError(""); setBusy("role-" + r.id);
+    try {
+      const result = await api("/api/admin/users", { method: "PATCH", body: JSON.stringify({ action: "roleDelete", roleId: r.id }) });
+      showToast(`Đã xóa vai trò ${r.name}.`, "success");
+      if (result?.auditWarning) showToast(String(result.auditWarning), "error");
+      await load();
+    } catch (e) { setError(e instanceof Error ? e.message : "Không xóa được vai trò."); }
+    finally { setBusy(""); }
+  }
+  function togglePermission(key: PermissionKey, checked: boolean) {
+    setRoleEditor((cur) => cur ? { ...cur, permissions: checked ? [...new Set([...cur.permissions, key])] : cur.permissions.filter((x) => x !== key) } : cur);
+  }
+  function toggleGroup(keys: PermissionKey[], checked: boolean) {
+    setRoleEditor((cur) => {
+      if (!cur) return cur;
+      const usable = keys.filter((k) => !(ADMIN_ONLY_PERMISSIONS as string[]).includes(k));
+      return { ...cur, permissions: checked ? [...new Set([...cur.permissions, ...usable])] : cur.permissions.filter((x) => !usable.includes(x as PermissionKey)) };
+    });
+  }
+
   async function deleteUser(u: UserRow) {
     if (!(await askConfirm(`Xóa hẳn tài khoản ${u.email} (${u.displayName || "chưa đặt tên"})? Người này sẽ không đăng nhập được nữa và hành động này không hoàn tác được.`, "Xoá tài khoản"))) return;
     setError("");
@@ -271,7 +299,10 @@ export default function UsersPage() {
   const shownUsers = users.filter((u) => {
     const q = userQuery.trim().toLowerCase();
     if (q && !u.email.toLowerCase().includes(q) && !(u.displayName ?? "").toLowerCase().includes(q)) return false;
-    if (roleFilter !== "all" && u.role !== roleFilter) return false;
+    if (roleFilter === "admin" && u.role !== "admin") return false;
+    if (roleFilter === "staff" && u.role === "admin") return false;
+    if (!["all", "admin", "staff"].includes(roleFilter)
+      && !Object.values(hotelRoles[u.userId] ?? {}).includes(roleFilter)) return false;
     if (statusFilter === "active" && u.banned) return false;
     if (statusFilter === "locked" && !u.banned) return false;
     return true;
@@ -325,11 +356,16 @@ export default function UsersPage() {
             ← Về Cài đặt
           </Link>
           <h1 className="mt-0.5 text-xl font-bold text-ink">Người dùng</h1>
-          <p className="text-sm text-muted">Tạo tài khoản, gán vai trò, khóa/mở khóa và đặt lại mật khẩu cho nhân viên.</p>
+          <p className="text-sm text-muted">Admin toàn quyền mọi tòa. Nhân viên được gán một vai trò riêng cho từng khách sạn; vai trò quyết định họ được làm gì, khách sạn quyết định họ làm ở đâu.</p>
         </div>
         {tab === "users" && !setupNeeded && (
           <button onClick={() => setShowAddForm((v) => !v)} className="cb-btn-primary shrink-0 px-4 py-2 text-sm">
             {showAddForm ? "✕ Đóng" : "＋ Thêm người dùng"}
+          </button>
+        )}
+        {tab === "roles" && !setupNeeded && rolesReady && (
+          <button onClick={() => { setRoleEditor({ id: null, name: "", description: "", permissions: [], systemKey: null, isSystem: false }); setPermQuery(""); setPermFilter("all"); }} className="cb-btn-primary shrink-0 px-4 py-2 text-sm">
+            ＋ Thêm vai trò
           </button>
         )}
       </div>
@@ -425,17 +461,33 @@ export default function UsersPage() {
                 Tên hiển thị *
                 <input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="VD: Lễ tân Ca tối" className={`${inputCls} mt-1 block w-full`} />
               </label>
-              <label className="text-sm text-ink">
-                Vai trò
-                <select value={role} onChange={(e) => setRole(e.target.value)} className={`${inputCls} mt-1 block w-full`}>
-                  {ROLES.map((r) => (
-                    <option key={r.value} value={r.value}>
-                      {r.label}
-                    </option>
-                  ))}
-                </select>
-                <span className="mt-1 block text-xs text-muted">{ROLE_PROMISE[role]}</span>
-              </label>
+              <div className="text-sm text-ink">
+                <label className="flex cursor-pointer items-center gap-2 font-medium">
+                  <input type="checkbox" checked={isAdmin} onChange={(e) => setIsAdmin(e.target.checked)} />
+                  Admin hệ thống — toàn quyền mọi tòa
+                </label>
+                {!isAdmin && (
+                  <>
+                    <label className="mt-3 block">Vai trò mặc định
+                      <select value={newRoleId} onChange={(e) => setNewRoleId(e.target.value)} className={`${inputCls} mt-1 block w-full`}>
+                        <option value="">Chọn vai trò</option>
+                        {roles.filter((r) => r.system_key !== "admin").map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                      </select>
+                      <span className="mt-1 block text-xs text-muted">{roles.find((r) => r.id === newRoleId)?.description}</span>
+                    </label>
+                    <div className="mt-3">Khách sạn được vào *
+                      <div className="mt-1 flex flex-wrap gap-2">
+                        {hotels.map((h) => (
+                          <label key={h.id} className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5">
+                            <input type="checkbox" checked={newHotelIds.includes(h.id)} onChange={(e) => setNewHotelIds((cur) => e.target.checked ? [...cur, h.id] : cur.filter((x) => x !== h.id))} />
+                            {h.name}
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
             <p className="text-xs text-muted">
               Tài khoản tạo xong đăng nhập được ngay, không cần xác nhận email. Ghi mật khẩu ra giấy cho nhân viên — mật khẩu không
@@ -471,10 +523,10 @@ export default function UsersPage() {
                 />
                 <select value={roleFilter} onChange={(e) => setRoleFilter(e.target.value)} className={`${inputCls} px-2 py-1.5`}>
                   <option value="all">Mọi vai trò</option>
-                  {ROLES.map((r) => (
-                    <option key={r.value} value={r.value}>
-                      {r.label}
-                    </option>
+                  <option value="admin">Admin</option>
+                  <option value="staff">Nhân viên</option>
+                  {roles.filter((r) => r.system_key !== "admin").map((r) => (
+                    <option key={r.id} value={r.id}>{r.name}</option>
                   ))}
                 </select>
                 <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className={`${inputCls} px-2 py-1.5`}>
@@ -558,18 +610,19 @@ export default function UsersPage() {
                       </td>
                       <td className="px-3 py-3">
                         <select
-                          value={u.role}
+                          value={u.role === "admin" ? "admin" : "staff"}
                           disabled={u.userId === me || busy !== ""}
-                          onChange={(e) => patchUser(u.userId, { action: "role", role: e.target.value })}
+                          onChange={(e) => patchUser(u.userId, { action: "role", isAdmin: e.target.value === "admin" })}
                           className={`${inputCls} px-2 py-1.5`}
-                          title={u.userId === me ? "Không tự đổi vai trò của chính mình" : "Đổi vai trò ngay trên dòng này"}
+                          title={u.userId === me ? "Không tự đổi quyền Admin của chính mình" : "Admin toàn hệ thống hoặc nhân viên theo tòa"}
                         >
-                          {ROLES.map((r) => (
-                            <option key={r.value} value={r.value}>
-                              {r.label}
-                            </option>
-                          ))}
+                          <option value="admin">Admin</option>
+                          <option value="staff">Nhân viên</option>
                         </select>
+                        <span className="mt-1 block max-w-56 text-xs text-muted">
+                          {u.role === "admin" ? "Mọi khách sạn" : Object.entries(hotelRoles[u.userId] ?? {}).map(([hid, rid]) =>
+                            `${hotels.find((h) => h.id === hid)?.name ?? hid}: ${roles.find((r) => r.id === rid)?.name ?? rid}`).join(" · ") || "Chưa gán tòa"}
+                        </span>
                       </td>
                       <td className="px-3 py-3">
                         {u.banned ? (
@@ -655,7 +708,7 @@ export default function UsersPage() {
             </p>
             {!proppermReady && (
               <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">
-                Chưa chạy SQL 62 nên chưa gán được — chạy file SQL 62 trong Supabase trước.
+                Chưa chạy SQL 68 nên chưa gán vai trò mới được — chạy SQL 68 trong Supabase trước.
               </p>
             )}
             {users.filter((u) => u.role !== "admin").map((u) => (
@@ -685,7 +738,7 @@ export default function UsersPage() {
                             onChange={(e) =>
                               setGrantDraft((prev) => {
                                 const next = { ...(prev[u.userId] ?? {}) };
-                                if (e.target.checked) next[h.id] = u.role === "manager" || u.role === "housekeeping" ? u.role : "staff";
+                                if (e.target.checked) next[h.id] = roles.find((r) => r.system_key === "fo")?.id ?? roles.find((r) => r.system_key !== "admin")?.id ?? "";
                                 else delete next[h.id];
                                 return { ...prev, [u.userId]: next };
                               })
@@ -704,9 +757,9 @@ export default function UsersPage() {
                             }
                             className={`${inputCls} px-1.5 py-1 text-xs`}
                           >
-                            <option value="manager">Quản lý tòa</option>
-                            <option value="staff">Lễ tân</option>
-                            <option value="housekeeping">Buồng phòng</option>
+                            {roles.filter((r) => r.system_key !== "admin").map((r) => (
+                              <option key={r.id} value={r.id}>{r.name}</option>
+                            ))}
                           </select>
                         )}
                       </span>
@@ -742,21 +795,32 @@ export default function UsersPage() {
                     className={`${inputCls} w-48 px-2 py-1.5`}
                   />
                   <select
-                    value={assignRole[u.userId] ?? "staff"}
+                    value={assignRole[u.userId] ?? roles.find((r) => r.system_key === "fo")?.id ?? ""}
                     onChange={(e) => setAssignRole((prev) => ({ ...prev, [u.userId]: e.target.value }))}
                     className={`${inputCls} px-2 py-1.5`}
                   >
-                    {ROLES.map((r) => (
-                      <option key={r.value} value={r.value}>
-                        {r.label}
-                      </option>
+                    <option value="admin">Admin</option>
+                    {roles.filter((r) => r.system_key !== "admin").map((r) => (
+                      <option key={r.id} value={r.id}>{r.name}</option>
                     ))}
                   </select>
+                  {(assignRole[u.userId] ?? "") !== "admin" && hotels.map((h) => (
+                    <label key={h.id} className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-line px-2 py-1.5">
+                      <input type="checkbox" checked={(assignHotels[u.userId] ?? [hotelId]).includes(h.id)}
+                        onChange={(e) => setAssignHotels((prev) => {
+                          const cur = prev[u.userId] ?? [hotelId];
+                          return { ...prev, [u.userId]: e.target.checked ? [...cur, h.id] : cur.filter((x) => x !== h.id) };
+                        })} />
+                      {h.name}
+                    </label>
+                  ))}
                   <button
                     onClick={() =>
                       patchUser(u.userId, {
                         action: "assign",
-                        role: assignRole[u.userId] ?? "staff",
+                        isAdmin: (assignRole[u.userId] ?? "") === "admin",
+                        roleId: assignRole[u.userId] ?? roles.find((r) => r.system_key === "fo")?.id ?? "",
+                        hotelIds: assignHotels[u.userId] ?? [hotelId],
                         displayName: assignName[u.userId] ?? "",
                       })
                     }
@@ -775,69 +839,128 @@ export default function UsersPage() {
       {/* ---------- tab Vai tro ---------- */}
       {tab === "roles" && (
         <div className="space-y-4">
+          {!rolesReady && (
+            <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">
+              Chưa thấy vai trò trong cơ sở dữ liệu — chạy SQL 68 một lần trong Supabase, rồi tải lại trang.
+            </p>
+          )}
           <div className="cb-card overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3">
-              <h2 className="text-base font-bold text-ink">4 vai trò</h2>
-              <button onClick={() => setCompareRoles((v) => !v)} className="cb-btn-ghost px-3 py-1.5 text-sm">
-                {compareRoles ? "Ẩn bảng so sánh" : "So sánh các vai trò"}
-              </button>
+            <div className="flex flex-wrap items-center gap-3 border-b border-line px-5 py-3">
+              <h2 className="text-base font-bold text-ink">Vai trò ({roles.length})</h2>
+              <input value={roleQuery} onChange={(e) => setRoleQuery(e.target.value)} placeholder="Tìm vai trò..." className={`${inputCls} ml-auto w-56 px-3 py-1.5`} />
             </div>
-            {ROLES.map((r) => {
-              const count = users.filter((u) => u.role === r.value).length;
+            {roles.filter((r) => !roleQuery.trim() || r.name.toLowerCase().includes(roleQuery.trim().toLowerCase())).map((r) => {
+              const assigned = Object.values(hotelRoles).reduce((n, grants) => n + Object.values(grants).filter((x) => x === r.id).length, 0);
+              const locked = r.system_key === "admin";
               return (
-                <div
-                  key={r.value}
-                  className="flex flex-wrap items-center gap-3 border-b border-[var(--nui-bg)] px-5 py-3 last:border-b-0"
-                >
-                  <span className="w-36 font-semibold text-ink">{r.label}</span>
-                  <span className="flex-1 text-sm text-muted">{ROLE_PROMISE[r.value]}</span>
-                  <span className="text-sm text-muted">
-                    {setupNeeded ? "—" : `${count} người dùng`}
+                <div key={r.id} className="flex flex-wrap items-center gap-3 border-b border-[var(--nui-bg)] px-5 py-3 last:border-b-0">
+                  <span className="min-w-44">
+                    <span className="font-semibold text-ink">{r.name}</span>
+                    <span className="ml-2 rounded-full bg-[var(--nui-bg)] px-2 py-0.5 text-xs text-muted">{r.is_system ? "Vai mẫu" : "Tùy chỉnh"}</span>
+                    <span className="block text-sm text-muted">{r.description || "Chưa có mô tả."}</span>
+                  </span>
+                  <span className="text-sm text-muted">{r.permissions.length} quyền · {locked ? "mọi tòa" : `${assigned} lượt gán tòa`}</span>
+                  <span className="ml-auto flex gap-2">
+                    <button disabled={locked} title={locked ? "Admin hệ thống luôn toàn quyền" : "Sửa vai trò"}
+                      onClick={() => { setRoleEditor({ id: r.id, name: r.name, description: r.description, permissions: [...r.permissions], systemKey: r.system_key, isSystem: r.is_system }); setPermQuery(""); setPermFilter("all"); }}
+                      className="cb-btn-ghost flex items-center gap-1 px-3 py-1.5 text-xs disabled:opacity-40">
+                      <IconEdit className="h-4 w-4" /> Sửa
+                    </button>
+                    <button disabled={locked || r.is_system || busy !== ""} title={r.is_system ? "Vai mẫu không xóa được" : "Xóa vai tùy chỉnh"}
+                      onClick={() => deleteRole(r)}
+                      className="cb-btn-ghost flex items-center gap-1 px-3 py-1.5 text-xs text-danger disabled:opacity-40">
+                      <IconTrash className="h-4 w-4" /> Xóa
+                    </button>
                   </span>
                 </div>
               );
             })}
-            {compareRoles && (
-              <div className="overflow-x-auto px-5 py-3">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-line text-left text-xs text-muted">
-                      <th className="py-2 pr-3 font-semibold">Quyền</th>
-                      {ROLES.map((r) => (
-                        <th key={r.value} className="px-3 py-2 text-center font-semibold">
-                          {r.label}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {MATRIX.map((row) => (
-                      <tr key={row.label} className="border-b border-[var(--nui-bg)]">
-                        <td className="py-2 pr-3">{row.label}</td>
-                        {ROLES.map((r) => (
-                          <td key={r.value} className="px-3 py-2 text-center">
-                            {row.caps[r.value] ? (
-                              <span className="font-bold text-success">✓</span>
-                            ) : (
-                              <span className="text-muted">—</span>
-                            )}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                <p className="mt-2 text-xs text-muted">
-                  Bảng này chỉ để xem — sửa quyền của 1 vai trò chưa làm ở đây (chờ bảng phân quyền của sếp).
-                </p>
-              </div>
-            )}
+            {roles.length === 0 && <p className="p-5 text-sm text-muted">Chưa tải được vai trò.</p>}
           </div>
+
+          {roleEditor && (
+            <div className="cb-card space-y-4 border-2 border-primary p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-ink">{roleEditor.id ? `Sửa vai trò ${roleEditor.name}` : "Thêm vai trò mới"}</h2>
+                  <p className="text-sm text-muted">Tick quyền người này được làm. Gán vai cho từng khách sạn ở tab Người dùng.</p>
+                </div>
+                <span className="rounded-full bg-primary-soft px-3 py-1 text-sm font-semibold text-primary">{roleEditor.permissions.length} quyền đã chọn</span>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="text-sm text-ink">Tên vai trò *
+                  <input value={roleEditor.name} onChange={(e) => setRoleEditor({ ...roleEditor, name: e.target.value })} placeholder="VD: FO Ca đêm" className={`${inputCls} mt-1 block w-full`} />
+                </label>
+                <label className="text-sm text-ink">Mô tả
+                  <input value={roleEditor.description} onChange={(e) => setRoleEditor({ ...roleEditor, description: e.target.value })} placeholder="Vai này dùng cho ai, làm gì" className={`${inputCls} mt-1 block w-full`} />
+                </label>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input value={permQuery} onChange={(e) => setPermQuery(e.target.value)} placeholder="Tìm quyền..." className={`${inputCls} w-64 px-3 py-1.5`} />
+                {([["all", "Tất cả"], ["selected", "Đã chọn"], ["unselected", "Chưa chọn"]] as const).map(([value, label]) => (
+                  <button key={value} onClick={() => setPermFilter(value)}
+                    className={permFilter === value ? "cb-btn-primary px-3 py-1.5 text-sm" : "cb-btn-ghost px-3 py-1.5 text-sm"}>{label}</button>
+                ))}
+                <button onClick={() => setCollapsedGroups({})} className="cb-btn-ghost px-3 py-1.5 text-sm">Mở tất cả nhóm</button>
+                <button onClick={() => setCollapsedGroups(Object.fromEntries(PERMISSION_GROUPS.map((g) => [g.key, true])))} className="cb-btn-ghost px-3 py-1.5 text-sm">Thu tất cả nhóm</button>
+              </div>
+              <div className="space-y-3">
+                {PERMISSION_GROUPS.map((group) => {
+                  const q = permQuery.trim().toLowerCase();
+                  const visible = group.permissions.filter(([key, label, desc]) => {
+                    const selected = roleEditor.permissions.includes(key);
+                    if (permFilter === "selected" && !selected) return false;
+                    if (permFilter === "unselected" && selected) return false;
+                    return !q || label.toLowerCase().includes(q) || desc.toLowerCase().includes(q) || key.includes(q);
+                  });
+                  if (!visible.length) return null;
+                  const usable = group.permissions.map((x) => x[0]).filter((k) => !(ADMIN_ONLY_PERMISSIONS as string[]).includes(k));
+                  const selectedCount = usable.filter((k) => roleEditor.permissions.includes(k)).length;
+                  const collapsed = !!collapsedGroups[group.key] && !q;
+                  return (
+                    <div key={group.key} className="rounded-xl border border-line">
+                      <div className="flex flex-wrap items-center gap-2 px-4 py-2.5">
+                        <button onClick={() => setCollapsedGroups((cur) => ({ ...cur, [group.key]: !collapsed }))} className="font-semibold text-ink hover:text-primary">
+                          {collapsed ? "▸" : "▾"} {group.label}
+                        </button>
+                        <span className="text-xs text-muted">{selectedCount}/{usable.length} quyền</span>
+                        <label className="ml-auto flex cursor-pointer items-center gap-1.5 text-sm text-muted">
+                          <input type="checkbox" checked={usable.length > 0 && selectedCount === usable.length}
+                            onChange={(e) => toggleGroup(group.permissions.map((x) => x[0]), e.target.checked)} />
+                          Chọn cả nhóm
+                        </label>
+                      </div>
+                      {!collapsed && (
+                        <div className="grid gap-2 border-t border-line p-3 sm:grid-cols-2">
+                          {visible.map(([key, label, desc]) => {
+                            const adminOnly = (ADMIN_ONLY_PERMISSIONS as string[]).includes(key);
+                            return (
+                              <label key={key} className={`flex gap-2 rounded-lg border border-line p-3 text-sm ${adminOnly ? "opacity-60" : "cursor-pointer hover:bg-[var(--nui-bg)]"}`}>
+                                <input type="checkbox" disabled={adminOnly} checked={!adminOnly && roleEditor.permissions.includes(key)}
+                                  onChange={(e) => togglePermission(key, e.target.checked)} className="mt-0.5" />
+                                <span><span className="font-medium text-ink">{label}</span>
+                                  <span className="block text-xs text-muted">{adminOnly ? "Chỉ Admin hệ thống, không cấp cho vai này." : desc}</span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="flex gap-2">
+                <button onClick={saveRole} disabled={savingRole || !roleEditor.name.trim()} className="cb-btn-primary px-5 py-2.5 text-sm disabled:opacity-50">
+                  {savingRole ? "Đang lưu..." : roleEditor.id ? "Lưu vai trò" : "Tạo vai trò"}
+                </button>
+                <button onClick={() => setRoleEditor(null)} className="cb-btn-ghost px-5 py-2.5 text-sm">Hủy</button>
+              </div>
+            </div>
+          )}
           <div className="rounded-xl bg-[var(--nui-bg)] p-4 text-sm text-muted">
-            <b className="text-ink">Bảng này là quyền THỰC TẾ hôm nay.</b> Quản lý tòa và Buồng phòng hiện dùng
-            chung mức Lễ tân vì bảng phân quyền chi tiết chưa chốt với sếp. Khi sếp chốt (ai được xem giá, ai được khóa phòng, ai
-            được xem báo cáo...), chỉ cần sửa chỗ nhận quyền, không cần làm lại trang này — lúc đó cột Quản lý tòa / Buồng phòng
-            sẽ đổi theo bảng mới.
+            <b className="text-ink">Luật không đổi theo vai:</b> còn nợ tại quầy thì không trả phòng được;
+            hủy giao dịch Folio và xóa hẳn đơn/folio chỉ Admin; không có két tiền và không trừ thẻ trong PMS.
           </div>
         </div>
       )}

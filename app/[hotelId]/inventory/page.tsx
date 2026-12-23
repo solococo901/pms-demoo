@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1256-20261223 — Mo phong can availability.block; mo ban/xoa dong ban can availability.stop_sell.
+// AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 // AUDIT1251-20261222 — ca 2 loai chan phong deu tru ton tat ca kenh; mo chan luon day Channex.
 // STOPSYN1-20261219 — list ca dong ban THEO GOI (rate_prices.stop_sell, gom ngay lien tiep cung goi, mo ban duoc) ben canh dong THEO KENH (inventory_blocks), nhan ro 2 loai.
 // INV4 — app/[hotelId]/inventory/page.tsx (Chặn phòng & Đóng bán)
@@ -7,6 +9,7 @@
 // Cap nhat gia hang loat. Du lieu, cach ghi DB, day Channex giu nguyen.
 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { CHANNELS, getChannelName, type InventoryBlock, type Room, type RoomBlock, type RoomType } from "@/lib/mock-data";
@@ -97,6 +100,10 @@ export default function InventoryPage() {
   const { showToast } = useToast();
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canBlock = perms.can("availability.block");
+  const canStopSell = perms.can("availability.stop_sell");
+  const canDeleteRow = (r: ListRow) => r.kind === "room" ? canBlock : canStopSell;
   const router = useRouter();
   const today = todayStr();
   const [rooms, setRooms] = useState<Room[]>([]);
@@ -267,6 +274,7 @@ export default function InventoryPage() {
   }, [rows, tab, fFrom, fTo, fType, fChannel, fStatus, fSearch, roomTypes]);
 
   async function deleteRoomBlock(id: string, silent = false) {
+    if (!canBlock) { showToast("Mở phòng cần quyền chặn phòng (FO trở lên).", "error"); return false; }
     const blk = roomBlocks.find((b) => b.id === id);
     if (blk && !silent) {
       const ok = await askConfirm(`Mở phòng ${blk.roomNumber} (${fmtDate(blk.from)} – ${fmtDate(blk.to)})? Phòng sẽ bán lại như bình thường.`, "Mở phòng");
@@ -283,6 +291,7 @@ export default function InventoryPage() {
   }
 
   async function deleteInvBlock(id: string, silent = false) {
+    if (!canStopSell) { showToast("Mở bán cần FO Supervisor trở lên (availability.stop_sell).", "error"); return false; }
     const blk = invBlocks.find((b) => b.id === id);
     if (blk && !silent) {
       const ok = await askConfirm(`Xoá đóng bán ${blk.scope === "channel" ? getChannelName(blk.channelCode ?? "") : "Tất cả kênh"} × ${roomTypeName(blk.roomTypeId)} (${fmtDate(blk.from)} – ${fmtDate(blk.to)})? Kênh sẽ bán lại loại phòng này trong khoảng ngày đó.`, "Xoá");
@@ -303,6 +312,7 @@ export default function InventoryPage() {
   // STOPSYN1-20261219: mo ban dong theo goi — ghi stop_sell = false dung cac
   // ngay cua dong, giu nguyen gia + han che khac, day Channex, ghi nhat ky.
   async function deletePlanStop(row: ListRow, silent = false) {
+    if (!canStopSell) { showToast("Mở bán cần FO Supervisor trở lên (availability.stop_sell).", "error"); return false; }
     if (!row.planId || !row.dates || row.dates.length === 0) return false;
     if (!silent) {
       const ok = await askConfirm(`Mở bán lại gói ${row.planName ?? ""} (${getChannelName(row.channelCode ?? "")} × ${roomTypeName(row.roomTypeId)}, ${fmtDate(row.from)} – ${fmtDate(row.to)})? Nếu kênh còn đóng bán riêng thì kênh vẫn đóng.`, "Mở bán");
@@ -319,7 +329,7 @@ export default function InventoryPage() {
   }
 
   async function deleteSelected() {
-    const deletable = rows.filter((r) => selected.has(r.key) && !r.managedElsewhere);
+    const deletable = rows.filter((r) => selected.has(r.key) && !r.managedElsewhere && canDeleteRow(r));
     if (deletable.length === 0) { showToast("Không có dòng nào xoá được.", "error"); return; }
     const ok = await askConfirm(`Xoá ${deletable.length} dòng đã chọn? Hành động này không hoàn tác được.`, "Xoá");
     if (!ok) return;
@@ -347,7 +357,7 @@ export default function InventoryPage() {
       return;
     }
     // O trong: sang Lich phong de chan phong (trang nay chi xem + xoa).
-    router.push(`/${HOTEL_ID}/calendar`);
+    if (canBlock) router.push(`/${HOTEL_ID}/calendar`);
   }
 
   if (loading) {
@@ -367,7 +377,7 @@ export default function InventoryPage() {
     );
   }
 
-  const selectable = filtered.filter((r) => !r.managedElsewhere);
+  const selectable = filtered.filter((r) => !r.managedElsewhere && canDeleteRow(r));
   const allSelected = selectable.length > 0 && selectable.every((r) => selected.has(r.key));
 
   return (
@@ -380,8 +390,8 @@ export default function InventoryPage() {
           </p>
         </div>
         <div className="flex gap-2">
-          <Link href={`/${HOTEL_ID}/calendar`} className="cb-btn-ghost px-4 py-2 text-sm">+ Chặn phòng</Link>
-          <Link href={`/${HOTEL_ID}/rates/bulk?tab=restrictions&mode=stop_sell`} className="cb-btn-primary px-4 py-2 text-sm">+ Đóng bán</Link>
+          {canBlock && <Link href={`/${HOTEL_ID}/calendar`} className="cb-btn-ghost px-4 py-2 text-sm">+ Chặn phòng</Link>}
+          {canStopSell && <Link href={`/${HOTEL_ID}/rates/bulk?tab=restrictions&mode=stop_sell`} className="cb-btn-primary px-4 py-2 text-sm">+ Đóng bán</Link>}
         </div>
       </div>
 
@@ -449,7 +459,7 @@ export default function InventoryPage() {
       {selected.size > 0 && (
         <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-line bg-surface px-3 py-2 text-sm">
           <span>Đã chọn <b>{selected.size}</b> dòng</span>
-          <button className="font-medium text-danger hover:underline" onClick={deleteSelected}>Xoá các dòng đã chọn</button>
+          <button disabled={!(canBlock || canStopSell)} className="font-medium text-danger hover:underline" onClick={deleteSelected}>Xoá các dòng đã chọn</button>
           <button className="font-medium text-muted hover:underline" onClick={() => setSelected(new Set())}>Bỏ chọn</button>
         </div>
       )}
@@ -484,7 +494,7 @@ export default function InventoryPage() {
                   <td className="py-2.5 pr-2">
                     <input
                       type="checkbox"
-                      disabled={r.managedElsewhere}
+                      disabled={r.managedElsewhere || !canDeleteRow(r)}
                       checked={selected.has(r.key)}
                       onChange={(e) => {
                         setSelected((prev) => { const next = new Set(prev); if (e.target.checked) next.add(r.key); else next.delete(r.key); return next; });
@@ -507,10 +517,10 @@ export default function InventoryPage() {
                   </td>
                   <td className="py-2.5 pr-3">
                     {r.kind === "room"
-                      ? "Tất cả kênh"
+                      ? "Phòng vật lý — mọi kênh"
                       : r.stopKind === "plan"
                         ? `${getChannelName(r.channelCode ?? "")} · gói ${r.planName ?? ""}`
-                        : (r.scope === "channel" ? getChannelName(r.channelCode ?? "") : "Tất cả kênh")}
+                        : (r.channelCode ? getChannelName(r.channelCode) : "Tất cả kênh")}
                   </td>
                   <td className="py-2.5 pr-3">
                     <div className="whitespace-nowrap">{fmtDate(r.from)} – {fmtDate(r.to)}</div>
@@ -524,7 +534,7 @@ export default function InventoryPage() {
                     {r.managedElsewhere ? (
                       <span className="text-xs text-muted" title="Tắt bằng công tắc ở trang Kênh bán — bật lại công tắc ở đó để mở bán">Quản lý ở Kênh bán</span>
                     ) : (
-                      <button className="font-medium text-danger hover:underline" onClick={() => { if (r.kind === "room") deleteRoomBlock(r.rawId); else if (r.stopKind === "plan") deletePlanStop(r); else deleteInvBlock(r.rawId); }}>{r.kind === "room" ? "Mở phòng" : r.stopKind === "plan" ? "Mở bán" : "Xoá"}</button>
+                      <button disabled={!canDeleteRow(r)} className="font-medium text-danger hover:underline disabled:cursor-not-allowed disabled:opacity-40" onClick={() => { if (r.kind === "room") deleteRoomBlock(r.rawId); else if (r.stopKind === "plan") deletePlanStop(r); else deleteInvBlock(r.rawId); }}>{r.kind === "room" ? "Mở phòng" : r.stopKind === "plan" ? "Mở bán" : "Xoá"}</button>
                     )}
                   </td>
                 </tr>
@@ -616,7 +626,7 @@ export default function InventoryPage() {
           </div>
           <div className="mt-5 flex justify-end gap-2">
             <button className="cb-btn-ghost px-4 py-2 text-sm" onClick={() => setCalBlock(null)}>Đóng</button>
-            <button className="cb-btn-primary px-4 py-2 text-sm" onClick={async () => { const ok = await deleteRoomBlock(calBlock.id); if (ok) setCalBlock(null); }}>Mở phòng</button>
+            <button disabled={!canBlock} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-40" onClick={async () => { const ok = await deleteRoomBlock(calBlock.id); if (ok) setCalBlock(null); }}>Mở phòng</button>
           </div>
         </Modal>
       )}

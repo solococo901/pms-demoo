@@ -1,3 +1,4 @@
+// AUDIT1256-20261223 — kiem quyen Channels theo vai o toa.
 // AUDIT1222-20261221 — kiem dang nhap + quyen toa cho moi route Channex
 // do trinh duyet goi (ack/feed/setup/setup-derived/sync/test/test-booking).
 // Truoc day cac route nay khong kiem gi: ai biet dia chi cung dung duoc
@@ -39,7 +40,7 @@ function fail(error: string, status: number): ChannexAuthResult {
 export async function requireChannexHotel(
   req: Request,
   hotelId: unknown,
-  opts: { requireProperty?: boolean; clientPropertyId?: unknown } = {}
+  opts: { requireProperty?: boolean; clientPropertyId?: unknown; permission?: string } = {}
 ): Promise<ChannexAuthResult> {
   if (!SUPABASE_URL || !ANON_KEY)
     return fail("Máy chủ thiếu cấu hình Supabase (NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_ANON_KEY).", 500);
@@ -69,6 +70,13 @@ export async function requireChannexHotel(
   );
   if (accessErr || canAccess !== true)
     return fail("Bạn chưa được phân quyền vào khách sạn này.", 403);
+  if (opts.permission) {
+    const { data: allowed, error: permErr } = await client.rpc("auth_has_permission", {
+      p_hotel_id: hotelId, p_permission: opts.permission,
+    });
+    if (permErr || allowed !== true)
+      return fail("Vai trò của bạn ở khách sạn này không có quyền thao tác kênh bán này. Kiểm tra đã chạy SQL 68 chưa.", 403);
+  }
   const { data: hotel } = await client
     .from("hotels")
     .select("id, account_id")

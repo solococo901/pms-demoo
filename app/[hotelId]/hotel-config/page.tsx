@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1256-20261223 — Cau hinh van hanh can settings.edit de sua.
 // CURR3-20261218 — tien te dung o chon VND/USD dung chung; nut Luu chung khong ghi de tien te nua.
 // FREEZE3FIX-20261217 — khong cho nhap dau tru (NOMINUS2-20261217: thu go dau tru thi o do + khoa luu toi khi xoa trong o).
 // NEGMONEY1-20261217 — cac o so con lai (phut/tuoi/nam/tang/km/nguong) am thi bao loi + chan luu.
@@ -8,6 +9,7 @@
 // Doi sang token toi gian 2026-11-21.
 
 import { useEffect, useRef, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, parseUnsignedMoney, unsignedDecimalText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import Link from "next/link";
 import { useParams } from "next/navigation";
@@ -82,15 +84,17 @@ const DEFAULT_ALERTS: HotelAlerts = { email: "", lowRoomThreshold: 2, enabled: f
 
 // ---------- named-policy list (payment / cancellation) ----------
 function PolicySection({
-  items, setItems,
+  items, setItems, disabled = false,
 }: {
   items: NamedPolicy[];
   setItems: (f: (p: NamedPolicy[]) => NamedPolicy[]) => void;
+  disabled?: boolean;
 }) {
   const { showToast } = useToast();
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
   function add() {
+    if (disabled) return;
     if (!name.trim()) { showToast("Chưa nhập tên chính sách.", "error"); return; }
     setItems((p) => [
       ...p,
@@ -114,14 +118,14 @@ function PolicySection({
           {items.map((p) => (
             <tr key={p.id} className="border-b border-[var(--nui-bg)]">
               <td className="py-2.5 pr-3">
-                <input
+                <input disabled={disabled}
                   className={`${inputSm} w-full font-medium text-ink`}
                   value={p.name}
                   onChange={(e) => setItems((prev) => prev.map((x) => (x.id === p.id ? { ...x, name: e.target.value } : x)))}
                 />
               </td>
               <td className="py-2.5 pr-3">
-                <input
+                <input disabled={disabled}
                   className={`${inputSm} w-full text-muted`}
                   value={p.description}
                   placeholder="—"
@@ -129,7 +133,7 @@ function PolicySection({
                 />
               </td>
               <td className="py-2.5 pr-3">
-                <button
+                <button disabled={disabled}
                   onClick={() =>
                     setItems((prev) => prev.map((x) => (x.id === p.id ? { ...x, active: !x.active } : x)))
                   }
@@ -140,7 +144,7 @@ function PolicySection({
                 </button>
               </td>
               <td className="py-2.5 text-right">
-                <button
+                <button disabled={disabled}
                   onClick={() => setItems((prev) => prev.filter((x) => x.id !== p.id))}
                   className="font-medium text-danger hover:underline"
                 >
@@ -159,9 +163,9 @@ function PolicySection({
         </tbody>
       </table>
       <div className="mt-4 flex flex-wrap gap-2">
-        <input className={`${inputSm} min-w-52 flex-1`} placeholder="Tên chính sách mới" value={name} onChange={(e) => setName(e.target.value)} />
-        <input className={`${inputSm} min-w-64 flex-[2]`} placeholder="Mô tả ngắn" value={desc} onChange={(e) => setDesc(e.target.value)} />
-        <button onClick={add} className="cb-btn-primary px-4 py-2 text-sm">+ Thêm</button>
+        <input disabled={disabled} className={`${inputSm} min-w-52 flex-1`} placeholder="Tên chính sách mới" value={name} onChange={(e) => setName(e.target.value)} />
+        <input disabled={disabled} className={`${inputSm} min-w-64 flex-[2]`} placeholder="Mô tả ngắn" value={desc} onChange={(e) => setDesc(e.target.value)} />
+        <button disabled={disabled} onClick={add} className="cb-btn-primary px-4 py-2 text-sm">+ Thêm</button>
       </div>
     </div>
   );
@@ -172,6 +176,7 @@ type SubTab = "general" | "pay" | "methods" | "alerts";
 export default function HotelConfigPage() {
   const params = useParams();
   const id = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const canEdit = useHotelPermissions(id).can("settings.edit");
 
   // ----- state: profile (loaded from DB; unedited parts are kept as-is for save) -----
   const [hotel, setHotel] = useState<Hotel>({
@@ -246,6 +251,7 @@ export default function HotelConfigPage() {
 
   // ----- SAVE: gop voi profile goc da nap roi moi ghi (khong xoa key la) -----
   const save = async () => {
+    if (!canEdit) { setSavedMsg("Lỗi: vai của bạn chỉ xem, không có quyền sửa."); return; }
     if (!loadedRef.current) return;
     if (minus.minusAttempt) { setSavedMsg("Lỗi khi lưu: " + NEGATIVE_MONEY_ERROR); return; } // NOMINUS2-20261217
     if (isNegativeMoneyText(vatText) || isNegativeMoneyText(serviceFeeText)) { setSavedMsg("Lỗi khi lưu: " + NEGATIVE_MONEY_ERROR); return; }
@@ -323,31 +329,31 @@ export default function HotelConfigPage() {
             <GroupTitle>Cấu hình email</GroupTitle>
             <div className="mt-3 grid gap-4 sm:grid-cols-2">
               <Field label="Email nhận thông báo đặt phòng *">
-                <input className={inputCls} value={config.notifyEmail} onChange={(e) => setConfig({ ...config, notifyEmail: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={config.notifyEmail} onChange={(e) => setConfig({ ...config, notifyEmail: e.target.value })} />
               </Field>
               <Field label="Email nhận mã truy cập thẻ (OTA)">
-                <input className={inputCls} value={config.cardEmail} onChange={(e) => setConfig({ ...config, cardEmail: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={config.cardEmail} onChange={(e) => setConfig({ ...config, cardEmail: e.target.value })} />
               </Field>
               <Field label="Email đồng gửi (cc)">
-                <input className={inputCls} value={config.ccEmail} onChange={(e) => setConfig({ ...config, ccEmail: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={config.ccEmail} onChange={(e) => setConfig({ ...config, ccEmail: e.target.value })} />
               </Field>
               <Field label="Email đồng gửi (bcc)">
-                <input className={inputCls} value={config.bccEmail} onChange={(e) => setConfig({ ...config, bccEmail: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={config.bccEmail} onChange={(e) => setConfig({ ...config, bccEmail: e.target.value })} />
               </Field>
             </div>
             <div className="mt-3 space-y-2 text-sm">
               <label className="flex items-center gap-2.5">
-                <input type="checkbox" className="h-4 w-4 accent-primary" checked={config.autoCancelUnconfirmed} onChange={(e) => setConfig({ ...config, autoCancelUnconfirmed: e.target.checked })} />
+                <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={config.autoCancelUnconfirmed} onChange={(e) => setConfig({ ...config, autoCancelUnconfirmed: e.target.checked })} />
                 Cho phép huỷ tự động nếu booking không được xác nhận
               </label>
               <label className="flex flex-wrap items-center gap-2.5">
-                <input
+                <input disabled={!canEdit}
                   type="checkbox" className="h-4 w-4 accent-primary"
                   checked={config.autoCancelFailedPaymentMinutes > 0}
                   onChange={(e) => setConfig({ ...config, autoCancelFailedPaymentMinutes: e.target.checked ? 30 : 0 })}
                 />
                 Cho phép huỷ tự động nếu booking thanh toán thất bại, sau
-                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput}
+                <input disabled={!canEdit} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput}
                   type="number" min={0} aria-invalid={config.autoCancelFailedPaymentMinutes < 0} className={`${inputSm} w-20 ${negCls(config.autoCancelFailedPaymentMinutes < 0)}`}
                   value={config.autoCancelFailedPaymentMinutes}
                   onChange={(e) => setConfig({ ...config, autoCancelFailedPaymentMinutes: Number(e.target.value) })}
@@ -366,7 +372,7 @@ export default function HotelConfigPage() {
                 <div className="flex gap-4 pt-1.5 text-sm">
                   {[{ code: "vi", label: "Tiếng Việt" }, { code: "en", label: "English" }].map((l) => (
                     <label key={l.code} className="flex items-center gap-2">
-                      <input
+                      <input disabled={!canEdit}
                         type="checkbox" className="h-4 w-4 accent-primary"
                         checked={config.displayLanguages.includes(l.code)}
                         onChange={(e) =>
@@ -387,7 +393,7 @@ export default function HotelConfigPage() {
                 <div className="flex gap-4 pt-1.5 text-sm">
                   {[{ code: "vi", label: "Tiếng Việt" }, { code: "en", label: "English" }].map((l) => (
                     <label key={l.code} className="flex items-center gap-2">
-                      <input
+                      <input disabled={!canEdit}
                         type="radio" name="primaryLang" className="h-4 w-4 accent-primary"
                         checked={config.primaryLanguage === l.code}
                         onChange={() => setConfig({ ...config, primaryLanguage: l.code })}
@@ -407,7 +413,7 @@ export default function HotelConfigPage() {
                 ].map(({ d, l }) => {
                   const on = config.weekendDays.includes(d);
                   return (
-                    <button
+                    <button disabled={!canEdit}
                       key={d}
                       onClick={() =>
                         setConfig({
@@ -434,14 +440,14 @@ export default function HotelConfigPage() {
                 <CurrencySelector hotelId={id} currency={currency} onChanged={(next) => { setCurrency(next); setConfig((c) => ({ ...c, currency: next })); }} className={inputCls} />
               </Field>
               <Field label="Thuế VAT (%)">
-                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="text" inputMode="decimal" aria-invalid={isNegativeMoneyText(vatText)} className={`${inputCls} ${isNegativeMoneyText(vatText) ? "border-danger focus:border-danger" : ""}`} value={vatText} onChange={(e) => { const t = unsignedDecimalText(e.target.value); setVatText(t); setConfig({ ...config, vatPercent: parseUnsignedMoney(t) }); }} />{isNegativeMoneyText(vatText) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
+                <input disabled={!canEdit} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="text" inputMode="decimal" aria-invalid={isNegativeMoneyText(vatText)} className={`${inputCls} ${isNegativeMoneyText(vatText) ? "border-danger focus:border-danger" : ""}`} value={vatText} onChange={(e) => { const t = unsignedDecimalText(e.target.value); setVatText(t); setConfig({ ...config, vatPercent: parseUnsignedMoney(t) }); }} />{isNegativeMoneyText(vatText) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
               </Field>
               <Field label="Phí dịch vụ (%)">
-                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="text" inputMode="decimal" aria-invalid={isNegativeMoneyText(serviceFeeText)} className={`${inputCls} ${isNegativeMoneyText(serviceFeeText) ? "border-danger focus:border-danger" : ""}`} value={serviceFeeText} onChange={(e) => { const t = unsignedDecimalText(e.target.value); setServiceFeeText(t); setConfig({ ...config, serviceFeePercent: parseUnsignedMoney(t) }); }} />{isNegativeMoneyText(serviceFeeText) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
+                <input disabled={!canEdit} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="text" inputMode="decimal" aria-invalid={isNegativeMoneyText(serviceFeeText)} className={`${inputCls} ${isNegativeMoneyText(serviceFeeText) ? "border-danger focus:border-danger" : ""}`} value={serviceFeeText} onChange={(e) => { const t = unsignedDecimalText(e.target.value); setServiceFeeText(t); setConfig({ ...config, serviceFeePercent: parseUnsignedMoney(t) }); }} />{isNegativeMoneyText(serviceFeeText) && <span className="mt-1 block text-xs font-medium text-danger">{NEGATIVE_MONEY_ERROR}</span>}
               </Field>
               <Field label="Giá hiển thị">
                 <label className="flex items-center gap-2.5 pt-2 text-sm">
-                  <input type="checkbox" className="h-4 w-4 accent-primary" checked={config.pricesIncludeTax} onChange={(e) => setConfig({ ...config, pricesIncludeTax: e.target.checked })} />
+                  <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={config.pricesIncludeTax} onChange={(e) => setConfig({ ...config, pricesIncludeTax: e.target.checked })} />
                   Giá đã bao gồm thuế / phí
                 </label>
               </Field>
@@ -450,24 +456,24 @@ export default function HotelConfigPage() {
             <GroupTitle>Quy định về độ tuổi trẻ em</GroupTitle>
             <div className="mt-3 grid gap-4 sm:grid-cols-2">
               <Field label="Độ tuổi em bé tối đa">
-                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" min={0} aria-invalid={config.infantMaxAge < 0} className={`${inputCls} ${negCls(config.infantMaxAge < 0)}`} value={config.infantMaxAge} onChange={(e) => setConfig({ ...config, infantMaxAge: Number(e.target.value) })} />
+                <input disabled={!canEdit} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" min={0} aria-invalid={config.infantMaxAge < 0} className={`${inputCls} ${negCls(config.infantMaxAge < 0)}`} value={config.infantMaxAge} onChange={(e) => setConfig({ ...config, infantMaxAge: Number(e.target.value) })} />
                 <NegError bad={config.infantMaxAge < 0} />
               </Field>
               <Field label="Độ tuổi trẻ em tối đa">
-                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" min={0} aria-invalid={config.childMaxAge < 0} className={`${inputCls} ${negCls(config.childMaxAge < 0)}`} value={config.childMaxAge} onChange={(e) => setConfig({ ...config, childMaxAge: Number(e.target.value) })} />
+                <input disabled={!canEdit} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" min={0} aria-invalid={config.childMaxAge < 0} className={`${inputCls} ${negCls(config.childMaxAge < 0)}`} value={config.childMaxAge} onChange={(e) => setConfig({ ...config, childMaxAge: Number(e.target.value) })} />
                 <NegError bad={config.childMaxAge < 0} />
               </Field>
             </div>
             <div className="mt-3">
               <Field label="Chính sách trẻ em">
-                <textarea className={inputCls} rows={2} value={config.childPolicy} onChange={(e) => setConfig({ ...config, childPolicy: e.target.value })} />
+                <textarea disabled={!canEdit} className={inputCls} rows={2} value={config.childPolicy} onChange={(e) => setConfig({ ...config, childPolicy: e.target.value })} />
               </Field>
             </div>
 
             <GroupTitle>Thông tin khác</GroupTitle>
             <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               <Field label="Múi giờ khách sạn">
-                <select className={inputCls} value={hotel.timezone ?? "Asia/Ho_Chi_Minh"} onChange={(e) => setHotel({ ...hotel, timezone: e.target.value })}>
+                <select disabled={!canEdit} className={inputCls} value={hotel.timezone ?? "Asia/Ho_Chi_Minh"} onChange={(e) => setHotel({ ...hotel, timezone: e.target.value })}>
                   {[
                     ["Asia/Ho_Chi_Minh", "Việt Nam (UTC+7)"],
                     ["Asia/Bangkok", "Bangkok (UTC+7)"],
@@ -492,50 +498,50 @@ export default function HotelConfigPage() {
                 </select>
               </Field>
               <Field label="Giờ nhận phòng">
-                <input type="time" className={inputCls} value={hotel.checkInTime} onChange={(e) => setHotel({ ...hotel, checkInTime: e.target.value })} />
+                <input disabled={!canEdit} type="time" className={inputCls} value={hotel.checkInTime} onChange={(e) => setHotel({ ...hotel, checkInTime: e.target.value })} />
               </Field>
               <Field label="Giờ trả phòng">
-                <input type="time" className={inputCls} value={hotel.checkOutTime} onChange={(e) => setHotel({ ...hotel, checkOutTime: e.target.value })} />
+                <input disabled={!canEdit} type="time" className={inputCls} value={hotel.checkOutTime} onChange={(e) => setHotel({ ...hotel, checkOutTime: e.target.value })} />
               </Field>
               <Field label="Tổng số phòng (tự đếm)">
                 <input className={inputCls} value={roomCount} disabled />
               </Field>
               <Field label="Năm xây dựng">
-                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" aria-invalid={config.yearBuilt !== 0 && (config.yearBuilt < 1800 || config.yearBuilt > new Date().getFullYear() + 5)} className={`${inputCls} ${negCls(config.yearBuilt !== 0 && (config.yearBuilt < 1800 || config.yearBuilt > new Date().getFullYear() + 5))}`} value={config.yearBuilt || ""} onChange={(e) => setConfig({ ...config, yearBuilt: Number(e.target.value) || 0 })} />
+                <input disabled={!canEdit} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" aria-invalid={config.yearBuilt !== 0 && (config.yearBuilt < 1800 || config.yearBuilt > new Date().getFullYear() + 5)} className={`${inputCls} ${negCls(config.yearBuilt !== 0 && (config.yearBuilt < 1800 || config.yearBuilt > new Date().getFullYear() + 5))}`} value={config.yearBuilt || ""} onChange={(e) => setConfig({ ...config, yearBuilt: Number(e.target.value) || 0 })} />
                 <NegError bad={config.yearBuilt !== 0 && (config.yearBuilt < 1800 || config.yearBuilt > new Date().getFullYear() + 5)} text="Năm xây dựng phải từ 1800 đến nay — để trống nếu chưa biết, không nhập số âm." />
               </Field>
               <Field label="Tổng số tầng">
-                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" aria-invalid={config.floors < 0} className={`${inputCls} ${negCls(config.floors < 0)}`} value={config.floors || ""} onChange={(e) => setConfig({ ...config, floors: Number(e.target.value) || 0 })} />
+                <input disabled={!canEdit} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" aria-invalid={config.floors < 0} className={`${inputCls} ${negCls(config.floors < 0)}`} value={config.floors || ""} onChange={(e) => setConfig({ ...config, floors: Number(e.target.value) || 0 })} />
                 <NegError bad={config.floors < 0} />
               </Field>
               <Field label="Dịch vụ phòng">
-                <select className={inputCls} value={config.roomService ? "yes" : "no"} onChange={(e) => setConfig({ ...config, roomService: e.target.value === "yes" })}>
+                <select disabled={!canEdit} className={inputCls} value={config.roomService ? "yes" : "no"} onChange={(e) => setConfig({ ...config, roomService: e.target.value === "yes" })}>
                   <option value="yes">Có</option>
                   <option value="no">Không</option>
                 </select>
               </Field>
               <Field label="Khoảng cách tới sân bay (km)">
-                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" aria-invalid={config.distanceAirportKm < 0} className={`${inputCls} ${negCls(config.distanceAirportKm < 0)}`} value={config.distanceAirportKm || ""} onChange={(e) => setConfig({ ...config, distanceAirportKm: Number(e.target.value) || 0 })} />
+                <input disabled={!canEdit} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" aria-invalid={config.distanceAirportKm < 0} className={`${inputCls} ${negCls(config.distanceAirportKm < 0)}`} value={config.distanceAirportKm || ""} onChange={(e) => setConfig({ ...config, distanceAirportKm: Number(e.target.value) || 0 })} />
                 <NegError bad={config.distanceAirportKm < 0} />
               </Field>
               <Field label="Thời gian tới sân bay (phút)">
-                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" aria-invalid={config.airportMinutes < 0} className={`${inputCls} ${negCls(config.airportMinutes < 0)}`} value={config.airportMinutes || ""} onChange={(e) => setConfig({ ...config, airportMinutes: Number(e.target.value) || 0 })} />
+                <input disabled={!canEdit} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" aria-invalid={config.airportMinutes < 0} className={`${inputCls} ${negCls(config.airportMinutes < 0)}`} value={config.airportMinutes || ""} onChange={(e) => setConfig({ ...config, airportMinutes: Number(e.target.value) || 0 })} />
                 <NegError bad={config.airportMinutes < 0} />
               </Field>
               <Field label="Khoảng cách tới trung tâm (km)">
-                <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" step="0.1" aria-invalid={config.distanceCenterKm < 0} className={`${inputCls} ${negCls(config.distanceCenterKm < 0)}`} value={config.distanceCenterKm || ""} onChange={(e) => setConfig({ ...config, distanceCenterKm: Number(e.target.value) || 0 })} />
+                <input disabled={!canEdit} onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput} type="number" step="0.1" aria-invalid={config.distanceCenterKm < 0} className={`${inputCls} ${negCls(config.distanceCenterKm < 0)}`} value={config.distanceCenterKm || ""} onChange={(e) => setConfig({ ...config, distanceCenterKm: Number(e.target.value) || 0 })} />
                 <NegError bad={config.distanceCenterKm < 0} />
               </Field>
             </div>
-            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={minus.minusAttempt} />
+            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={!canEdit || minus.minusAttempt} />
           </div>
         )}
 
         {/* ----- payment policies ----- */}
         {sub === "pay" && (
           <div className="mt-5">
-            <PolicySection items={payPolicies} setItems={setPayPolicies} />
-            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={minus.minusAttempt} />
+            <PolicySection items={payPolicies} setItems={setPayPolicies} disabled={!canEdit} />
+            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={!canEdit || minus.minusAttempt} />
           </div>
         )}
 
@@ -561,17 +567,17 @@ export default function HotelConfigPage() {
                 </div>
               </Field>
               <Field label="Nhập email *">
-                <input className={inputCls} value={alerts.email} onChange={(e) => setAlerts({ ...alerts, email: e.target.value })} />
+                <input disabled={!canEdit} className={inputCls} value={alerts.email} onChange={(e) => setAlerts({ ...alerts, email: e.target.value })} />
               </Field>
             </div>
             <GroupTitle>Cảnh báo khi số lượng phòng đạt ngưỡng</GroupTitle>
             <label className="mt-3 flex flex-wrap items-center gap-2.5 text-sm">
-              <input type="checkbox" className="h-4 w-4 accent-primary" checked={alerts.enabled} onChange={(e) => setAlerts({ ...alerts, enabled: e.target.checked })} />
+              <input disabled={!canEdit} type="checkbox" className="h-4 w-4 accent-primary" checked={alerts.enabled} onChange={(e) => setAlerts({ ...alerts, enabled: e.target.checked })} />
               Gửi cảnh báo khi số phòng còn lại của một loại phòng còn
               <input onKeyDown={minus.keyDown} onBeforeInput={minus.beforeInput} onPaste={minus.paste} onDrop={minus.drop} onInput={minusInput}
                 type="number" min={0} aria-invalid={alerts.lowRoomThreshold < 0} className={`${inputSm} w-20 ${negCls(alerts.lowRoomThreshold < 0)}`}
                 value={alerts.lowRoomThreshold}
-                disabled={!alerts.enabled}
+                disabled={!canEdit || (!alerts.enabled)}
                 onChange={(e) => setAlerts({ ...alerts, lowRoomThreshold: Number(e.target.value) })}
               />
               phòng trở xuống
@@ -580,7 +586,7 @@ export default function HotelConfigPage() {
             <p className="mt-3 text-[13px] text-muted">
               Cảnh báo chỉ gửi được khi có email + máy chủ kiểm tra tồn phòng — hiện chỉ lưu cài đặt (làm ở GĐ4).
             </p>
-            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={minus.minusAttempt} />
+            <SaveRow msg={minus.minusAttempt ? `Lỗi: ${NEGATIVE_MONEY_ERROR}` : savedMsg} onSave={save} disabled={!canEdit || minus.minusAttempt} />
           </div>
         )}
       </div>

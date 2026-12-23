@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1258-20261224 — dem da ban/OCC/doanh thu dem dong bo Bao cao chuoi (lib/chain-report): chi confirmed/in_house/checked_out, cat theo khoang ngay, mau so tru Ngung ban HK + ca 2 loai chan.
+// AUDIT1256-20261223 — Bao cao: reports.view van hanh, reports.financial tien, reports.export CSV/in.
 // AUDIT1253-20261222 — doanh thu dem theo gia da chot; con no dung cong thuc Folio.
 // CASE40FIX2-20261215 — khach bo di con no: admin xac nhan, AR khach, phong Chua don; tra phong thuong van chan no tuyet doi.
 // CASE24FIX-20261213 — doanh thu phong Folio tinh 1 lan theo ngay ghi dong.
@@ -9,11 +11,13 @@
 // Loc ngay dung DateRangePicker cua app (hien dd/MM/yyyy) + cac nut chon nhanh: Hom nay, Hom qua, 7/30 ngay qua, Thang nay, Tat ca.
 
 import { useEffect, useMemo, useState } from "react";
+import { useHotelPermissions } from "@/lib/current-role";
 import { CHANNELS, getChannelName, type FolioItem, type Reservation, type ReservationStatus } from "@/lib/mock-data";
 import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
 import { folioExtrasTotal, folioServiceVatTotal, terminalFolioTotals } from "@/lib/booking-rules"; // AUDIT1253-20261222
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
+import { isSoldStatus, nightlyRevenueForDate, nightsBetweenISO, unsellableRoomNumbersOn, type ChainBlock, type ChainRoom } from "@/lib/chain-report"; // AUDIT1258-20261224
 import { currentHotelId } from "@/lib/current-hotel";
 import { useParams } from "next/navigation";
 import { DatePicker, DateRangePicker } from "@/components/DatePicker";
@@ -74,13 +78,18 @@ export default function ReportsPage() {
   // Khach san lay tu URL khi co, khong thi dung khach san da luu theo tab.
   const params = useParams();
   const HOTEL_ID = typeof params.hotelId === "string" ? params.hotelId : currentHotelId();
+  const perms = useHotelPermissions(HOTEL_ID);
+  const canFinancial = perms.can("reports.financial");
+  const canExport = perms.can("reports.export");
+  const fmtMoney = (n: number) => canFinancial ? fmt(n, currency) : "—";
   const [reservations, setReservations] = useState<DbReservation[] | null>(null);
   const [folioItems, setFolioItems] = useState<FolioItem[]>([]); // CASE6FIX-20261213
   const [arEntries, setArEntries] = useState<{ reservationId: string; debtorType: string; amount: number; paidAmount: number; status: string }[]>([]); // CASE40FIX2-20261215
   const [roomsByReservation, setRoomsByReservation] = useState<Record<string, number>>({});
   const [roomsListByReservation, setRoomsListByReservation] = useState<Record<string, string[]>>({});
   const [opsDate, setOpsDate] = useState(() => localToday());
-  const [roomCount, setRoomCount] = useState(0);
+  const [roomsList, setRoomsList] = useState<ChainRoom[]>([]); // AUDIT1258-20261224
+  const [blocksList, setBlocksList] = useState<ChainBlock[]>([]); // AUDIT1258-20261224
   const [error, setError] = useState("");
   const [currency, setCurrency] = useState("VND"); // CURR3-20261218
   const [from, setFrom] = useState("");
@@ -88,17 +97,18 @@ export default function ReportsPage() {
 
   useEffect(() => {
     (async () => {
-      const [hotelRes, res, rr, rooms, folio, ar] = await Promise.all([
+      const [hotelRes, res, rr, rooms, folio, ar, blocks] = await Promise.all([
         supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
         fetchAllPages((from, to) => supabase.from("reservations").select("id, guest_name, guest_phone, channel_code, check_in, check_out, total_amount, paid_amount, status, split_stay_id, split_index, channex_booking_id, payment_collector, group_id, nightly_rates").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("reservation_rooms").select("reservation_id, room_number").order("reservation_id").order("room_number").range(from, to)),
-        supabase.from("rooms").select("id").eq("hotel_id", HOTEL_ID),
+        fetchAllPages((from, to) => supabase.from("rooms").select("number, housekeeping_status").eq("hotel_id", HOTEL_ID).order("number").range(from, to)), // AUDIT1258-20261224
         fetchAllPages((from, to) => supabase.from("folio_items").select("*").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
         fetchAllPages((from, to) => supabase.from("ar_entries").select("reservation_id, debtor_type, amount, paid_amount, status").eq("hotel_id", HOTEL_ID).order("id").range(from, to)),
+        fetchAllPages((from, to) => supabase.from("room_blocks").select("room_number, from_date, to_date, kind").eq("hotel_id", HOTEL_ID).order("id").range(from, to)), // AUDIT1258-20261224
       ]);
       if (hotelRes.data?.currency) setCurrency(hotelRes.data.currency as string);
-      if (res.error || rr.error || rooms.error) {
-        setError(((res.error ?? rr.error ?? rooms.error) as { message?: string } | null)?.message ?? "Không đọc được dữ liệu");
+      if (res.error || rr.error || rooms.error || blocks.error) {
+        setError(((res.error ?? rr.error ?? rooms.error ?? blocks.error) as { message?: string } | null)?.message ?? "Không đọc được dữ liệu");
         return;
       }
       const counts: Record<string, number> = {};
@@ -109,7 +119,8 @@ export default function ReportsPage() {
       }
       setRoomsByReservation(counts);
       setRoomsListByReservation(lists);
-      setRoomCount(rooms.data?.length ?? 0);
+      setRoomsList((rooms.data ?? []).map((r) => ({ hotelId: HOTEL_ID, number: String(r.number), housekeepingStatus: String(r.housekeeping_status ?? "clean") }))); // AUDIT1258-20261224
+      setBlocksList((blocks.data ?? []).map((b) => ({ hotelId: HOTEL_ID, roomNumber: String(b.room_number), fromDate: String(b.from_date), toDate: String(b.to_date), kind: String(b.kind ?? "") }))); // AUDIT1258-20261224
       const list = (res.data ?? []) as DbReservation[];
       setReservations(list);
       setArEntries(((ar.data ?? []) as any[]).map((e) => ({ reservationId: e.reservation_id, debtorType: e.debtor_type, amount: Number(e.amount), paidAmount: Number(e.paid_amount), status: e.status })));
@@ -132,19 +143,17 @@ export default function ReportsPage() {
   // CASE24FIX-20261213: don hop le, doanh thu phong nam o Folio (dem chua o
   // giu tien / ghi tay) khong nam trong total_amount. Don huy/no-show da
   // tinh qua terminalOf nen loai ra de khong trung.
-  const validIds = new Set(valid.map((r) => r.id));
+  const validIds = new Set(valid.filter((r) => isSoldStatus(r.status)).map((r) => r.id)); // AUDIT1258-20261224: doanh thu phong Folio chi cua don da ban
   const roomRevenueItems = folioItems.filter((f) => validIds.has(f.reservationId) && f.kind === "room_revenue" && !f.voided && !f.method);
   const roomRevenueOf = (id: string) => roomRevenueItems.filter((f) => f.reservationId === id).reduce((a, f) => a + f.amount, 0);
   const roomRevenueInRange = (channel?: string) => roomRevenueItems.filter((f) => f.date >= rangeFrom && f.date < rangeTo && (!channel || valid.find((r) => r.id === f.reservationId)?.channel_code === channel)).reduce((a, f) => a + f.amount, 0);
-  const nightsOfRes = (r: DbReservation) => Math.max(1, Math.round((toTime(r.check_out) - toTime(r.check_in)) / DAY_MS));
   const roomsOfRes = (r: DbReservation) => Math.max(1, roomsByReservation[r.id] ?? 0);
   // AUDIT1253: doanh thu 1 dem theo gia da chot tung dem (nightly_rates),
   // khong chia deu total_amount — don Override/mixed-rate khop Folio.
   // Thieu snapshot (don cu) moi chia deu nhu cu.
-  const nightlyRevenueOf = (r: DbReservation, d: string) => {
-    const v = r.nightly_rates?.[d];
-    return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : r.total_amount / nightsOfRes(r);
-  };
+  // AUDIT1258-20261224: dung chung ham doanh thu dem voi /chain.
+  const nightlyRevenueOf = (r: DbReservation, d: string) =>
+    nightlyRevenueForDate({ checkIn: r.check_in, checkOut: r.check_out, totalAmount: r.total_amount, nightlyRates: r.nightly_rates ?? null }, d).amount;
   // AUDIT1253: con phai thu dung cong thuc Folio (tien phong + dich vu +
   // VAT dich vu - da thu - da chuyen), khong chi total_amount.
   const folioDueOf = (r: DbReservation) => {
@@ -160,6 +169,14 @@ export default function ReportsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [valid, rangeFrom, rangeTo]
   );
+
+  // AUDIT1258-20261224: don da ban trong khoang + dem phong cat theo khoang.
+  const rangeSold = useMemo(() => rangeValid.filter((r) => isSoldStatus(r.status)), [rangeValid]);
+  const clippedRoomNightsOf = (r: DbReservation) => {
+    const clipFrom = r.check_in > rangeFrom ? r.check_in : rangeFrom;
+    const clipTo = r.check_out < rangeTo ? r.check_out : rangeTo;
+    return Math.max(nightsBetweenISO(clipFrom, clipTo), 0) * roomsOfRes(r);
+  };
 
   const resetRange = () => {
     if (valid.length === 0) {
@@ -195,25 +212,25 @@ export default function ReportsPage() {
   };
 
   const kpi = useMemo(() => {
-    const revenue = rangeValid.reduce((a, r) => a + r.total_amount, 0) + roomRevenueInRange() + terminalRows.filter((r) => r.check_in >= rangeFrom && r.check_in < rangeTo).reduce((a, r) => a + terminalOf(r).totalDue, 0);
-    const roomNights = rangeValid.reduce((a, r) => a + nightsOfRes(r) * roomsOfRes(r), 0);
-    const collected = rangeValid.reduce((a, r) => a + r.paid_amount, 0);
+    const revenue = rangeSold.reduce((a, r) => a + r.total_amount, 0) + roomRevenueInRange() + terminalRows.filter((r) => r.check_in >= rangeFrom && r.check_in < rangeTo).reduce((a, r) => a + terminalOf(r).totalDue, 0);
+    const roomNights = rangeSold.reduce((a, r) => a + clippedRoomNightsOf(r), 0); // AUDIT1258-20261224
+    const collected = rangeSold.reduce((a, r) => a + r.paid_amount, 0);
     return {
       revenue,
-      orders: rangeValid.length,
+      orders: rangeSold.length,
       roomNights,
       adr: roomNights > 0 ? roundMoney(revenue / roomNights, currency) : 0,
       collected,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rangeValid, roomsByReservation, folioItems, reservations, rangeFrom, rangeTo]);
+  }, [rangeSold, roomsByReservation, folioItems, reservations, rangeFrom, rangeTo]);
 
   const byChannel = useMemo(
     () =>
       CHANNELS.map((c) => {
-        const rows = rangeValid.filter((r) => r.channel_code === c.code);
+        const rows = rangeSold.filter((r) => r.channel_code === c.code); // AUDIT1258-20261224
         const revenue = rows.reduce((a, r) => a + r.total_amount, 0) + roomRevenueInRange(c.code) + terminalRows.filter((r) => r.channel_code === c.code && r.check_in >= rangeFrom && r.check_in < rangeTo).reduce((a, r) => a + terminalOf(r).totalDue, 0);
-        const roomNights = rows.reduce((a, r) => a + nightsOfRes(r) * roomsOfRes(r), 0);
+        const roomNights = rows.reduce((a, r) => a + clippedRoomNightsOf(r), 0); // AUDIT1258-20261224
         const commission = roundMoney((revenue * (COMMISSION[c.code] ?? 0)) / 100, currency);
         return {
           code: c.code,
@@ -230,31 +247,39 @@ export default function ReportsPage() {
         .filter((c) => c.orders > 0)
         .sort((a, b) => b.revenue - a.revenue),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rangeValid, kpi.revenue, roomsByReservation]
+    [rangeSold, kpi.revenue, roomsByReservation, rangeFrom, rangeTo]
   );
 
   const byDay = useMemo(() => {
-    if (rangeValid.length === 0 || roomCount === 0 || !rangeFrom || !rangeTo) return [];
-    const first = rangeValid.reduce((a, r) => (r.check_in < a ? r.check_in : a), rangeValid[0].check_in);
-    const lastCheckout = rangeValid.reduce((a, r) => (r.check_out > a ? r.check_out : a), rangeValid[0].check_out);
-    const start = first < rangeFrom ? rangeFrom : first;
-    const end = lastCheckout < rangeTo ? lastCheckout : rangeTo;
-    const days: { date: string; roomNights: number; revenue: number; occupancy: number }[] = [];
+    if (!rangeFrom || !rangeTo || rangeTo <= rangeFrom) return [];
+    // AUDIT1258-20261224: khoang <=366 dem thi liet ke du moi dem trong
+    // khoang (khop /chain); khoang dai hon (Tat ca) moi cat theo span don.
+    let start = rangeFrom;
+    let end = rangeTo;
+    if (nightsBetweenISO(rangeFrom, rangeTo) > 366) {
+      if (rangeSold.length === 0) return [];
+      const first = rangeSold.reduce((a, r) => (r.check_in < a ? r.check_in : a), rangeSold[0].check_in);
+      const lastCheckout = rangeSold.reduce((a, r) => (r.check_out > a ? r.check_out : a), rangeSold[0].check_out);
+      start = first < rangeFrom ? rangeFrom : first;
+      end = lastCheckout < rangeTo ? lastCheckout : rangeTo;
+    }
+    const days: { date: string; roomNights: number; sellable: number; revenue: number; occupancy: number }[] = [];
     for (let d = start; d < end; d = addDays(d, 1)) {
       let roomNights = 0;
       let revenue = 0;
-      for (const r of rangeValid) {
+      for (const r of rangeSold) {
         if (r.check_in <= d && d < r.check_out) {
           roomNights += roomsOfRes(r);
-          revenue += nightlyRevenueOf(r, d); // AUDIT1253
+          revenue += nightlyRevenueOf(r, d);
         }
       }
       revenue += roomRevenueItems.filter((f) => f.date === d).reduce((a, f) => a + f.amount, 0);
-      days.push({ date: d, roomNights, revenue: roundMoney(revenue, currency), occupancy: (roomNights / roomCount) * 100 });
+      const sellable = Math.max(roomsList.length - unsellableRoomNumbersOn(roomsList, blocksList, d).size, 0);
+      days.push({ date: d, roomNights, sellable, revenue: roundMoney(revenue, currency), occupancy: sellable > 0 ? (roomNights / sellable) * 100 : 0 });
     }
     return days;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rangeValid, roomCount, roomsByReservation, rangeFrom, rangeTo]);
+  }, [rangeSold, roomsList, blocksList, roomsByReservation, rangeFrom, rangeTo]);
 
   const totalCommission = byChannel.reduce((a, c) => a + c.commission, 0);
   const chTotal = byChannel.reduce(
@@ -262,10 +287,11 @@ export default function ReportsPage() {
     { orders: 0, roomNights: 0, revenue: 0, net: 0 }
   );
   const dayTotal = byDay.reduce(
-    (a, d) => ({ roomNights: a.roomNights + d.roomNights, revenue: a.revenue + d.revenue }),
-    { roomNights: 0, revenue: 0 }
+    (a, d) => ({ roomNights: a.roomNights + d.roomNights, sellable: a.sellable + d.sellable, revenue: a.revenue + d.revenue }),
+    { roomNights: 0, sellable: 0, revenue: 0 }
   );
-  const dayAvgOcc = byDay.length > 0 && roomCount > 0 ? (dayTotal.roomNights / (byDay.length * roomCount)) * 100 : 0;
+  // AUDIT1258-20261224: OCC trung binh = tong dem da ban / tong dem ban duoc.
+  const dayAvgOcc = dayTotal.sellable > 0 ? (dayTotal.roomNights / dayTotal.sellable) * 100 : 0;
 
   // Bao cao quan ly: so lieu van hanh trong khoang ngay da chon (don huy /
   // khong den tinh tren TOAN BO don, khong chi don hop le).
@@ -298,6 +324,7 @@ export default function ReportsPage() {
   const statusLabel = (s: string) => STATUS_LABELS[s as ReservationStatus] ?? s;
 
   const downloadCsv = (filename: string, header: string, lines: string[]) => {
+    if (!canExport) return;
     const blob = new Blob(["\ufeff" + [header, ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -307,13 +334,15 @@ export default function ReportsPage() {
     URL.revokeObjectURL(url);
   };
   const exportDayCsv = () => {
+    if (!canExport || !canFinancial) return;
     downloadCsv(
       `doanh-thu-theo-ngay-${rangeFrom}-den-${rangeTo}.csv`,
-      "Ngày,Phòng bán được,Tổng phòng,Công suất %,Doanh thu đêm",
-      byDay.map((d) => `${d.date},${d.roomNights},${roomCount},${d.occupancy.toLocaleString("vi-VN", { maximumFractionDigits: 1 })},${d.revenue}`)
+      "Ngày,Đêm phòng đã bán,Đêm phòng bán được,Công suất %,Doanh thu đêm",
+      byDay.map((d) => `${d.date},${d.roomNights},${d.sellable},${d.occupancy.toLocaleString("vi-VN", { maximumFractionDigits: 1 })},${d.revenue}`)
     );
   };
   const exportOpsCsv = () => {
+    if (!canExport) return;
     const row = (kind: string, r: DbReservation) =>
       [kind, `"${r.guest_name}"`, `"${roomsOf(r)}"`, r.check_in, r.check_out, getChannelName(r.channel_code), statusLabel(r.status), folioDueOf(r), r.paid_amount, balanceOf(r)].join(",");
     downloadCsv(
@@ -348,6 +377,7 @@ export default function ReportsPage() {
     );
   }
 
+  if (!perms.loading && !perms.can("reports.view")) return (<div><h1 className="text-xl font-bold text-ink">Báo cáo</h1><p className="mt-4 rounded-lg bg-warning-soft px-4 py-3 text-sm">Vai của bạn không có quyền xem báo cáo.</p></div>);
   return (
     <div>
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -370,8 +400,8 @@ export default function ReportsPage() {
       <div className="mt-5 grid grid-cols-2 gap-4 lg:grid-cols-4">
         <div className={cardCls}>
           <div className="text-xs text-muted">Tổng doanh thu</div>
-          <div className="mt-1 text-xl font-bold text-ink">{fmt(kpi.revenue, currency)}</div>
-          <div className="text-xs text-muted">{kpi.orders} đơn · hoa hồng kênh −{fmt(totalCommission, currency)}</div>
+          <div className="mt-1 text-xl font-bold text-ink">{fmtMoney(kpi.revenue)}</div>
+          <div className="text-xs text-muted">{kpi.orders} đơn · hoa hồng kênh −{fmtMoney(totalCommission)}</div>
         </div>
         <div className={cardCls}>
           <div className="text-xs text-muted">Đêm phòng đã bán</div>
@@ -380,13 +410,13 @@ export default function ReportsPage() {
         </div>
         <div className={cardCls}>
           <div className="text-xs text-muted">Giá phòng trung bình (ADR)</div>
-          <div className="mt-1 text-xl font-bold text-ink">{fmt(kpi.adr, currency)}</div>
+          <div className="mt-1 text-xl font-bold text-ink">{fmtMoney(kpi.adr)}</div>
           <div className="text-xs text-muted">doanh thu ÷ đêm phòng</div>
         </div>
         <div className={cardCls}>
           <div className="text-xs text-muted">Đã thu thực tế</div>
-          <div className="mt-1 text-xl font-bold text-ink">{fmt(kpi.collected, currency)}</div>
-          <div className="text-xs text-muted">còn phải thu {fmt(kpi.revenue - kpi.collected, currency)}</div>
+          <div className="mt-1 text-xl font-bold text-ink">{fmtMoney(kpi.collected)}</div>
+          <div className="text-xs text-muted">còn phải thu {fmtMoney(kpi.revenue - kpi.collected)}</div>
         </div>
       </div>
 
@@ -401,10 +431,10 @@ export default function ReportsPage() {
           <div className="flex justify-between gap-2"><span className="text-muted">Công suất trung bình</span><b>{mgr.occupancy.toLocaleString("vi-VN", { maximumFractionDigits: 1 })}%</b></div>
           <div className="flex justify-between gap-2"><span className="text-muted">Đơn đã huỷ</span><b>{mgr.cancelled}</b></div>
           <div className="flex justify-between gap-2"><span className="text-muted">Khách không đến</span><b>{mgr.noShow}</b></div>
-          <div className="flex justify-between gap-2"><span className="text-muted">Tiền chưa thu</span><b>{fmt(mgr.outstanding, currency)}</b></div>
-          <div className="flex justify-between gap-2"><span className="text-muted">Nợ khách bỏ đi (AR)</span><b className={guestDebtOpen > 0 ? "text-danger" : ""}>{fmt(guestDebtOpen, currency)}</b></div>
-          <div className="flex justify-between gap-2"><span className="text-muted">Nợ kênh OTA (AR)</span><b>{fmt(channelDebtOpen, currency)}</b></div>
-          <div className="flex justify-between gap-2"><span className="text-muted">Thực nhận sau hoa hồng</span><b>{fmt(mgr.net, currency)}</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Tiền chưa thu</span><b>{fmtMoney(mgr.outstanding)}</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Nợ khách bỏ đi (AR)</span><b className={guestDebtOpen > 0 ? "text-danger" : ""}>{fmtMoney(guestDebtOpen)}</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Nợ kênh OTA (AR)</span><b>{fmtMoney(channelDebtOpen)}</b></div>
+          <div className="flex justify-between gap-2"><span className="text-muted">Thực nhận sau hoa hồng</span><b>{fmtMoney(mgr.net)}</b></div>
         </div>
       </div>
 
@@ -433,7 +463,7 @@ export default function ReportsPage() {
                     <td className={`${tdCls} font-medium`}>{c.name}</td>
                     <td className={tdCls}>{c.orders}</td>
                     <td className={tdCls}>{c.roomNights}</td>
-                    <td className={`${tdCls} font-semibold`}>{fmt(c.revenue, currency)}</td>
+                    <td className={`${tdCls} font-semibold`}>{fmtMoney(c.revenue)}</td>
                     <td className={tdCls}>
                       <div className="flex items-center gap-2">
                         <div className="h-2 w-24 overflow-hidden rounded-full bg-[var(--nui-bg)]">
@@ -442,8 +472,8 @@ export default function ReportsPage() {
                         <span className="text-muted">{c.share.toLocaleString("vi-VN", { maximumFractionDigits: 1 })}%</span>
                       </div>
                     </td>
-                    <td className={tdCls}>{c.commissionPct > 0 ? `${fmt(c.commission, currency)} (${c.commissionPct}%)` : "—"}</td>
-                    <td className={`${tdCls} font-semibold text-success`}>{fmt(c.net, currency)}</td>
+                    <td className={tdCls}>{c.commissionPct > 0 ? `${fmtMoney(c.commission)} (${c.commissionPct}%)` : "—"}</td>
+                    <td className={`${tdCls} font-semibold text-success`}>{fmtMoney(c.net)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -452,10 +482,10 @@ export default function ReportsPage() {
                   <td className={tdCls}>Tổng cộng</td>
                   <td className={tdCls}>{chTotal.orders}</td>
                   <td className={tdCls}>{chTotal.roomNights}</td>
-                  <td className={tdCls}>{fmt(chTotal.revenue, currency)}</td>
+                  <td className={tdCls}>{fmtMoney(chTotal.revenue)}</td>
                   <td className={tdCls}>100%</td>
-                  <td className={tdCls}>{fmt(totalCommission, currency)}</td>
-                  <td className={tdCls}>{fmt(chTotal.net, currency)}</td>
+                  <td className={tdCls}>{fmtMoney(totalCommission)}</td>
+                  <td className={tdCls}>{fmtMoney(chTotal.net)}</td>
                 </tr>
               </tfoot>
             </table>
@@ -470,10 +500,10 @@ export default function ReportsPage() {
           <div className="flex items-center gap-3">
             {byDay.length > 0 && (
               <span className="text-sm text-muted">
-                Tổng {dayTotal.roomNights} đêm · {dayAvgOcc.toLocaleString("vi-VN", { maximumFractionDigits: 1 })}% · {fmt(dayTotal.revenue, currency)}
+                Tổng {dayTotal.roomNights} đêm · {dayAvgOcc.toLocaleString("vi-VN", { maximumFractionDigits: 1 })}% · {fmtMoney(dayTotal.revenue)}
               </span>
             )}
-            <button type="button" onClick={exportDayCsv} disabled={byDay.length === 0} className="cb-btn-ghost px-3 py-1.5 text-sm disabled:opacity-40">Xuất CSV</button>
+            <button type="button" onClick={exportDayCsv} disabled={!canExport || !canFinancial || (byDay.length === 0)} className="cb-btn-ghost px-3 py-1.5 text-sm disabled:opacity-40">Xuất CSV</button>
           </div>
         </div>
         {byDay.length === 0 ? (
@@ -493,16 +523,16 @@ export default function ReportsPage() {
                 {byDay.map((d) => (
                   <tr key={d.date} className="border-t border-[var(--nui-bg)]">
                     <td className={`${tdCls} font-medium`}>{fmtDate(d.date)}</td>
-                    <td className={tdCls}>{d.roomNights} / {roomCount}</td>
+                    <td className={tdCls}>{d.roomNights} / {d.sellable}</td>
                     <td className={tdCls}>
                       <div className="flex items-center gap-2">
                         <div className="h-2 w-24 overflow-hidden rounded-full bg-[var(--nui-bg)]">
-                          <div className="h-full rounded-full bg-success" style={{ width: `${d.occupancy}%` }} />
+                          <div className="h-full rounded-full bg-success" style={{ width: `${Math.min(d.occupancy, 100)}%` }} />
                         </div>
                         <span className="text-muted">{d.occupancy.toLocaleString("vi-VN", { maximumFractionDigits: 1 })}%</span>
                       </div>
                     </td>
-                    <td className={`${tdCls} font-semibold`}>{fmt(d.revenue, currency)}</td>
+                    <td className={`${tdCls} font-semibold`}>{fmtMoney(d.revenue)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -517,8 +547,8 @@ export default function ReportsPage() {
           <h2 className="font-bold text-ink">Khách đến / đi ngày {fmtDate(opsDate)}</h2>
           <div className="flex flex-wrap items-center gap-2">
             <DatePicker value={opsDate} onChange={setOpsDate} />
-            <button type="button" onClick={() => window.print()} className="cb-btn-ghost px-3 py-1.5 text-sm">In danh sách</button>
-            <button type="button" onClick={exportOpsCsv} disabled={arrivalsToday.length + departuresToday.length === 0} className="cb-btn-ghost px-3 py-1.5 text-sm disabled:opacity-40">Xuất CSV</button>
+            <button disabled={!canExport} type="button" onClick={() => window.print()} className="cb-btn-ghost px-3 py-1.5 text-sm">In danh sách</button>
+            <button type="button" onClick={exportOpsCsv} disabled={!canExport || (arrivalsToday.length + departuresToday.length === 0)} className="cb-btn-ghost px-3 py-1.5 text-sm disabled:opacity-40">Xuất CSV</button>
           </div>
         </div>
         {arrivalsToday.length + departuresToday.length === 0 ? (
@@ -551,9 +581,9 @@ export default function ReportsPage() {
                     <td className={tdCls}>{fmtDate(r.check_in)} – {fmtDate(r.check_out)}</td>
                     <td className={tdCls}>{getChannelName(r.channel_code)}</td>
                     <td className={tdCls}>{statusLabel(r.status)}</td>
-                    <td className={tdCls}>{fmt(r.total_amount, currency)}</td>
-                    <td className={tdCls}>{fmt(r.paid_amount, currency)}</td>
-                    <td className={`${tdCls} ${balanceOf(r) > 0 ? "font-semibold text-danger" : ""}`}>{balanceOf(r) > 0 ? `${fmt(balanceOf(r), currency)}` : "—"}</td>
+                    <td className={tdCls}>{fmtMoney(r.total_amount)}</td>
+                    <td className={tdCls}>{fmtMoney(r.paid_amount)}</td>
+                    <td className={`${tdCls} ${balanceOf(r) > 0 ? "font-semibold text-danger" : ""}`}>{balanceOf(r) > 0 ? `${fmtMoney(balanceOf(r))}` : "—"}</td>
                   </tr>
                 ))}
               </tbody>
