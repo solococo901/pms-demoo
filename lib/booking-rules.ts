@@ -1,3 +1,4 @@
+// AUDIT1269-20261224 — gia dem <=0/sai/ngoai san-tran khong ban duoc o tao/sua/gia han (dem cu da chot khong bi chan nguoc).
 // AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 // AUDIT1252-20261222 — Courtesy Hold chi trung khi cung phong; phong khac cung ngay van giu duoc.
 // AUDIT1251-20261222 — chan phong ca 2 loai (Blocked Dates/Phòng hỏng + Out of Service/Tạm đóng) deu tru ton + chan gan/nhan/giu nhu Cloudbeds.
@@ -38,6 +39,7 @@
 
 import {
   addonProductCode,
+  CHANNEL_FORMULA,
   DEFAULT_TAXES,
   defaultProductAssignments,
   extraFeesPerNight,
@@ -62,6 +64,8 @@ import { stayDates } from "@/lib/channex-outbox";
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
 import { formatMoneyExact, roundMoney } from "@/lib/money"; // CURR3-20261218
+import { priceSafetyError, type PriceGuard } from "@/lib/pricing-safety"; // AUDIT1269-20261224
+export type { PriceGuard };
 
 
 // CASE9FIX-20261213 — cot note tung chua ca metadata kenh (ma OTA, don test,
@@ -455,12 +459,28 @@ export function validateStay(
 export type PriceBreakdown = {
   perNight: { date: string; price: number | null }[];
   unpriced: string[];
+  // AUDIT1269: dem CO gia nhung gia khong ban duoc (<=0/NaN/ngoai san-tran),
+  // la tap con cua unpriced. Optional de cac cho dung breakdown tu gia da
+  // chot (split-stay) khong phai khai lai.
+  invalid?: string[];
   roomTotal: number;
   feesTotal: number;
   grandTotal: number;
 };
 
-/** Gia that tung dem + phu thu them khach. Dem chua co gia -> price null, vao danh sach unpriced. */
+// AUDIT1269: 1 dem chi ban duoc khi gia huu han, > 0 va trong san/tran
+// (neu noi goi truyen san/tran cua loai phong). San/tran hong cung chan.
+export function isSellableNightPrice(price: number | undefined, guard?: PriceGuard): price is number {
+  if (price === undefined) return false;
+  if ((guard?.min !== undefined && (!Number.isFinite(guard.min) || guard.min < 0)) ||
+      (guard?.max !== undefined && (!Number.isFinite(guard.max) || guard.max < 0))) return false;
+  return priceSafetyError(price, guard) === null;
+}
+
+/** Gia that tung dem + phu thu them khach. Dem chua co gia hoac gia khong
+ * ban duoc (<=0/NaN/ngoai san-tran) -> price null, vao unpriced (gia sai
+ * con vao invalid) de moi noi kiem tra ban deu chan, ke ca khi dem khac/
+ * phu thu lam tong > 0. */
 export function priceBreakdown(
   plan: RatePlan,
   allPlans: RatePlan[],
@@ -471,30 +491,45 @@ export function priceBreakdown(
   overrides?: Record<string, number>,
   baseRatePeriods?: BaseRatePeriod[],
   currency = "VND",
+  priceGuard?: PriceGuard,
+  exemptPriceDates?: string[],
 ): PriceBreakdown {
   const dates = stayDates(checkIn, checkOut);
+  const exempt = new Set(exemptPriceDates ?? []);
+  const invalid: string[] = [];
   const perNight = dates.map((date) => {
     const price = resolvePlanPrice(plan, date, allPlans, overrides, baseRatePeriods, currency);
-    return { date, price: price === undefined ? null : price };
+    // Dem da chot cua don cu (validateEdit danh dau) giu gia cu trong tong,
+    // khong bi chan nguoc; dem moi khong bao gio nam trong danh sach nay.
+    if (isSellableNightPrice(price, priceGuard) || (price !== undefined && Number.isFinite(price) && exempt.has(date))) return { date, price };
+    if (price !== undefined) invalid.push(date);
+    return { date, price: null };
   });
   const unpriced = perNight.filter((n) => n.price === null).map((n) => n.date);
   const roomTotal = roundMoney(perNight.reduce((s, n) => s + (n.price ?? 0), 0), currency);
   const feesTotal = roundMoney(extraFeesPerNight(plan, adults, children).total * dates.length, currency);
-  return { perNight, unpriced, roomTotal, feesTotal, grandTotal: roundMoney(roomTotal + feesTotal, currency) };
+  return { perNight, unpriced, invalid, roomTotal, feesTotal, grandTotal: roundMoney(roomTotal + feesTotal, currency) };
 }
 
 /** Ap gia tung dem da sua tay cua 1 don len bang gia tinh tu goi.
  * Chi doi nhung dem co trong ban do — dem moi khi gia han/doi ngay
- * van tinh theo gia goi. Gia sua phai la so >= 0, khong thi giu gia goi. */
-export function applyNightlyRates(bd: PriceBreakdown, nightlyRates?: Record<string, number> | null): PriceBreakdown {
+ * van tinh theo gia goi. AUDIT1269: gia sua tay <=0/NaN/ngoai san-tran
+ * la dem khong ban duoc (price null + invalid), khong am tham giu gia
+ * goi de ban tiep voi gia khac gia da nhap. */
+export function applyNightlyRates(bd: PriceBreakdown, nightlyRates?: Record<string, number> | null, priceGuard?: PriceGuard, exemptPriceDates?: string[]): PriceBreakdown {
   if (!nightlyRates) return bd;
+  const exempt = new Set(exemptPriceDates ?? []);
+  const invalid = new Set((bd.invalid ?? []).filter((d) => !exempt.has(d)));
   const perNight = bd.perNight.map((n) => {
+    if (!(n.date in nightlyRates)) return n;
     const edited = nightlyRates[n.date];
-    return { date: n.date, price: typeof edited === "number" && Number.isFinite(edited) && edited >= 0 ? edited : n.price };
+    if (isSellableNightPrice(edited, priceGuard) || (typeof edited === "number" && Number.isFinite(edited) && exempt.has(n.date))) { invalid.delete(n.date); return { date: n.date, price: edited }; }
+    invalid.add(n.date);
+    return { date: n.date, price: null };
   });
   const unpriced = perNight.filter((n) => n.price === null).map((n) => n.date);
   const roomTotal = perNight.reduce((s, n) => s + (n.price ?? 0), 0);
-  return { perNight, unpriced, roomTotal, feesTotal: bd.feesTotal, grandTotal: roomTotal + bd.feesTotal };
+  return { perNight, unpriced, invalid: [...invalid], roomTotal, feesTotal: bd.feesTotal, grandTotal: roomTotal + bd.feesTotal };
 }
 
 // CASE2FIX2-20261213 — don kenh that doi ngay cung so dem: giu nguyen
@@ -670,6 +705,8 @@ export type CreateInput = {
   restrictions?: StayRestrictions;
   existingCheckIn?: string; // ngay den cua don dang sua (neu co) — CTA khong chan ngay den cu
   existingCheckOut?: string; // ngay di cua don dang sua (neu co) — CTD khong chan ngay di cu
+  priceGuard?: PriceGuard; // AUDIT1269: san/tran cua loai phong (noi goi co du lieu thi truyen; thieu thi van chan gia <=0/sai)
+  exemptPriceDates?: string[]; // AUDIT1269: chi validateEdit tu dat — dem da chot cua don cu khong bi chan nguoc gia
   channelCode: string;
   roomNumber?: string; // gan phong ngay (neu co)
   isLongStay?: boolean; // don dai han (tab Dai han luc tao) — phong phai trong 1 ngay truoc khi nhan
@@ -704,16 +741,30 @@ export function validateCreate(
       input.overrides,
       input.baseRatePeriods,
       input.currency,
+      input.priceGuard,
+      input.exemptPriceDates,
     ),
     input.nightlyRates,
+    input.priceGuard,
+    input.exemptPriceDates,
   );
-  if (breakdown.unpriced.length > 0)
+  // AUDIT1269: dem moi thieu gia/gia <=0/sai/ngoai san-tran deu chan, ke
+  // ca khi phu thu/dich vu/dem khac lam tong > 0. Dem da chot cua don cu
+  // (validateEdit danh dau) da duoc priceBreakdown/applyNightlyRates giu
+  // gia cu va khong dua vao unpriced; dem cu ma mat gia han (khong co so
+  // nao de giu) van chan nhu cu.
+  const blockingUnpriced = breakdown.unpriced;
+  if (blockingUnpriced.length > 0) {
+    const blockingInvalid = (breakdown.invalid ?? []).filter((d) => blockingUnpriced.includes(d));
     return {
       ...fail(
-        `Chưa có giá đêm ${breakdown.unpriced.map(fmtDateShort).join(", ")} — nhập giá ở Lịch giá rồi tạo lại đơn.`,
+        blockingInvalid.length > 0
+          ? `Giá đêm ${blockingInvalid.map(fmtDateShort).join(", ")} không bán được (giá phải lớn hơn 0 và nằm trong khoảng giá sàn/trần) — sửa giá ở Lịch giá rồi tạo lại đơn. Muốn ngừng bán hãy dùng Đóng bán, không nhập giá 0.`
+          : `Chưa có giá đêm ${blockingUnpriced.map(fmtDateShort).join(", ")} — nhập giá ở Lịch giá rồi tạo lại đơn.`,
       ),
       breakdown,
     };
+  }
   if (breakdown.grandTotal + (input.extrasTotal ?? 0) <= 0)
     return { ...fail(`Tổng đơn đang là ${formatMoneyExact(0, input.currency)} — kiểm tra lại giá các đêm ở Lịch giá.`), breakdown };
   const stayErr = stayLengthError(input.restrictions, input.plan.id, input.checkIn, nightsBetween(input.checkIn, input.checkOut));
@@ -784,7 +835,17 @@ export function validateEdit(
   // CASE3FIX-20261213: bo snapshot nightly_rates cu khi doi loai/goi/
   // ngay — ke ca khi trang chi tiet/danh sach truyen thang vao day.
   const scoped = editNightlyRatesFor(input.booking, input.roomTypeId, input.plan?.id ?? "", input.checkIn, input.checkOut);
-  const checked = validateCreate({ ...input, data: dataWithoutSelf, isLongStay, existingCheckIn: input.booking.checkIn, existingCheckOut: input.booking.checkOut, nightlyRates: preserved ?? scoped });
+  // AUDIT1269: gia da chot cua don cu khong bi chan nguoc (vd dem khuyen
+  // mai 0 cua kenh, san/tran doi sau khi dat) — nhung chi dung pham vi cu:
+  // don kenh giu tong cung so dem thi ca ky moi la phan bo lai tong cu;
+  // cung loai + cung goi thi chi cac dem cu, dem them van phai co gia ban
+  // duoc. Doi loai/goi thi gia moi kiem tra day du nhu tao moi.
+  const exemptPriceDates = preserved && input.roomTypeId === input.booking.roomTypeId
+    ? stayDates(input.checkIn, input.checkOut)
+    : input.roomTypeId === input.booking.roomTypeId && input.plan?.id === input.booking.ratePlanId
+      ? stayDates(input.booking.checkIn, input.booking.checkOut)
+      : [];
+  const checked = validateCreate({ ...input, data: dataWithoutSelf, isLongStay, existingCheckIn: input.booking.checkIn, existingCheckOut: input.booking.checkOut, nightlyRates: preserved ?? scoped, exemptPriceDates });
   if (!checked.ok) return checked;
   // CASE20FIX-20261213: doi ngay/gia han ma giu loai phong thi phong
   // vat ly da gan van o lai don — ton loai con phong khac khong du,
@@ -826,15 +887,21 @@ export function channelNightChangeError(booking: Reservation, newCheckIn: string
   return fail(`Đơn này của ${label} — đổi số đêm (từ ${oldNights} đêm thành ${newNights} đêm) phải làm trên ${label}: khách request trên ${label}, không được thì lễ tân hỗ trợ request. Đổi ở đây rồi lần kéo đơn mới về, ${label} sẽ đè lại ngày cũ.`);
 }
 
-/** Goi chuan cua 1 kenh + 1 loai phong. Co mealPlan thi uu tien cung bua an (khong am tham ha goi an sang xuong chi phong); khong co thi uu tien chi phong nhu cu. */
+/** Goi chuan cua 1 kenh + 1 loai phong — ban dung chung duy nhat (AUDIT1269
+ * thong nhat voi cach chon o Lich gia/bulk/wizard: goi suy ra chuan la goi
+ * theo cong thuc % cua kenh). Co mealPlan thi uu tien cung bua an truoc
+ * (khong am tham ha goi an sang xuong chi phong); khong co thi chi phong. */
 export function standardPlanFor(allPlans: RatePlan[], channelCode: string, roomTypeId: string, mealPlan?: RatePlan["mealPlan"]): RatePlan | undefined {
   const list = allPlans.filter((p) => p.channelCode === channelCode && p.roomTypeId === roomTypeId);
   const meal = mealPlan ?? "room_only";
+  const channelFormula = CHANNEL_FORMULA[channelCode];
   return (
     list.find((p) => !p.derivedFromId && (p.mealPlan ?? "room_only") === meal) ??
+    list.find((p) => p.derivedFromId && p.formulaId === channelFormula && (p.mealPlan ?? "room_only") === meal) ??
     list.find((p) => (p.mealPlan ?? "room_only") === meal) ??
     list.find((p) => !p.derivedFromId && p.mealPlan === "room_only") ??
     list.find((p) => !p.derivedFromId) ??
+    list.find((p) => p.derivedFromId && p.formulaId === channelFormula) ??
     list.find((p) => p.derivedFromId) ??
     list[0]
   );
@@ -908,7 +975,7 @@ export function validateExtend(
   channelCode: string,
   baseRatePeriods?: BaseRatePeriod[],
   restrictions?: StayRestrictions,
-  opts?: { all?: Reservation[]; currency?: string; targetRoomNumbers?: string[] },
+  opts?: { all?: Reservation[]; currency?: string; targetRoomNumbers?: string[]; priceGuard?: PriceGuard },
 ): RuleResult & { addedTotal?: number; blockers?: Reservation[]; alternateRooms?: Room[] } {
   if (!["pending", "confirmed", "in_house"].includes(booking.status))
     return fail("Chỉ gia hạn được đơn đang chờ, đã xác nhận hoặc đang ở.");
@@ -933,10 +1000,14 @@ export function validateExtend(
     overrides,
     baseRatePeriods,
     opts?.currency,
+    opts?.priceGuard,
   );
+  // AUDIT1269: dem them thieu gia/gia <=0/sai/ngoai san-tran deu chan.
   if (breakdown.unpriced.length > 0)
     return fail(
-      `Chưa có giá đêm ${breakdown.unpriced.map(fmtDateShort).join(", ")} — nhập giá ở Lịch giá rồi gia hạn.`,
+      (breakdown.invalid ?? []).length > 0
+        ? `Giá đêm ${(breakdown.invalid ?? []).map(fmtDateShort).join(", ")} không bán được (giá phải lớn hơn 0 và nằm trong khoảng giá sàn/trần) — sửa giá ở Lịch giá rồi gia hạn. Muốn ngừng bán hãy dùng Đóng bán, không nhập giá 0.`
+        : `Chưa có giá đêm ${breakdown.unpriced.map(fmtDateShort).join(", ")} — nhập giá ở Lịch giá rồi gia hạn.`,
     );
   // Min/max stay tinh tren ca ky o (tu ngay den doan dau), khong rieng doan cuoi.
   const stayStart = nb.segments[0]?.checkIn ?? booking.checkIn;

@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1269-20261224 — luu % tu xep 550 ngay, chan gia kenh <=0/san-tran, xac nhan lech >30%, nhac phu gia goc.
 // AUDIT1257-20261223 — vai chi xem (Ke toan/FO): banner giai thich + nut Xac nhan disabled co ly do, khong de o % disabled im lang.
 // AUDIT1256-20261223 — Cach tinh gia kenh/% can rates.plans (Quan ly toa/Admin); FO/Supervisor chi xem.
 // REG40FIX-20261216 — go -100 khong bi bien thanh +100; % <=-100 chan luu.
@@ -25,6 +26,8 @@ import { CHANNELS, getFormula, applyFormula } from "@/lib/mock-data";
 import { queueChannexDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
 import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
+import ConfirmDialog from "@/components/ConfirmDialog"; // AUDIT1269-20261224
+import { PRICE_HORIZON_DAYS, baseCoverage, horizonDates, needsPriceDeviationConfirm, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1269-20261224
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 // Website dung dau, roi cac kenh OTA.
@@ -34,7 +37,7 @@ const PRICE_CHANNELS = [
 ];
 const QUICK_PCTS = [5, 10, 15, -10];
 
-type RoomType = { id: string; name: string; code?: string | null };
+type RoomType = { id: string; name: string; code?: string | null; minPrice?: number; maxPrice?: number }; // AUDIT1269-20261224: san/tran de chan gia kenh
 type Plan = { id: string; channelCode: string; roomTypeId: string; formulaId?: string | null; derivedFromId?: string | null };
 type Period = { id: string; roomTypeId: string; from: string; to: string; price: number };
 // Che do tinh gia cua 1 cap (kenh x loai phong).
@@ -109,6 +112,7 @@ export default function OtaPage() {
   const [tabType, setTabType] = useState("");
   const [pctText, setPctText] = useState<{ key: string; text: string } | null>(null); // REG40FIX-20261216
   const [currency, setCurrency] = useState("VND"); // CURR3-20261218
+  const [confirmReq, setConfirmReq] = useState<{ message: string; onConfirm: () => void } | null>(null); // AUDIT1269-20261224
 
   const dirty = useMemo(() => JSON.stringify(drafts) !== JSON.stringify(saved), [drafts, saved]);
   const changedCount = useMemo(
@@ -141,7 +145,7 @@ export default function OtaPage() {
     setErr("");
     const [hotelRes, tRes, plRes, pRes] = await Promise.all([
       supabase.from("hotels").select("currency").eq("id", HOTEL_ID).maybeSingle(),
-      supabase.from("room_types").select("id, name, code").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID).order("name"),
+      supabase.from("room_types").select("id, name, code, min_price, max_price").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID).order("name"),
       supabase.from("rate_plans").select("id, channel_code, room_type_id, formula_id, derived_from_id").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID),
       supabase.from("base_rate_periods").select("id, room_type_id, from_date, to_date, price").eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID).order("from_date"),
     ]);
@@ -149,7 +153,8 @@ export default function OtaPage() {
     if (tRes.error) { setErr("Không tải được loại phòng: " + tRes.error.message); setLoading(false); return; }
     if (plRes.error) { setErr("Không tải được gói giá: " + plRes.error.message); setLoading(false); return; }
     if (pRes.error) { setErr("Không tải được giai đoạn giá gốc: " + pRes.error.message); setLoading(false); return; }
-    const typeList = (tRes.data ?? []) as RoomType[];
+    const typeList = ((tRes.data ?? []) as { id: string; name: string; code: string | null; min_price: number | null; max_price: number | null }[])
+      .map((r) => ({ id: r.id, name: r.name, code: r.code, minPrice: r.min_price ?? undefined, maxPrice: r.max_price ?? undefined })); // AUDIT1269-20261224
     const planList = ((plRes.data ?? []) as { id: string; channel_code: string; room_type_id: string; formula_id: string | null; derived_from_id: string | null }[]).map((r) => ({
       id: r.id, channelCode: r.channel_code, roomTypeId: r.room_type_id, formulaId: r.formula_id, derivedFromId: r.derived_from_id,
     }));
@@ -247,7 +252,7 @@ export default function OtaPage() {
     return { cleared, kept, error: clearError };
   }
 
-  async function confirmSave() {
+  async function confirmSave(confirmedDeviation = false) {
     if (!canPlans) { setErr("Sửa cách tính giá kênh cần Quản lý tòa/Admin (rates.plans)."); return; }
     if (!dirty || saving) return;
     setSaving(true);
@@ -263,6 +268,37 @@ export default function OtaPage() {
         setSaving(false);
         return;
       }
+    }
+    // AUDIT1269-20261224: gia kenh sau % phai >0 va trong san/tran o moi giai doan tu hom nay; lech >30% phai xac nhan.
+    const deviations: string[] = [];
+    for (const t of types) {
+      const d = drafts[t.id]; const sv = saved[t.id];
+      if (!d || JSON.stringify(d) === JSON.stringify(sv)) continue;
+      const futurePeriods = periods.filter((pd) => pd.roomTypeId === t.id && pd.to >= todayStr() && pd.price > 0);
+      const samples = futurePeriods.length > 0 ? futurePeriods : (basePriceOn(periods, t.id, viewDate) > 0 ? [{ id: "", roomTypeId: t.id, from: viewDate, to: viewDate, price: basePriceOn(periods, t.id, viewDate) }] : []);
+      let worst: { from: string; oldPrice: number; newPrice: number; pct: number } | null = null;
+      for (const pd of samples) {
+        const newPrice = channelPrice(pd.price, d.mode, d.pct, currency);
+        const safety = priceSafetyError(newPrice, { min: t.minPrice, max: t.maxPrice });
+        if (safety) {
+          setErr(`${chName} — "${t.name}" từ ${fmtDate(pd.from)}: giá kênh ${fmt(newPrice, currency)} ${currency}. ${safety}`);
+          setSaving(false); return;
+        }
+        const oldPrice = channelPrice(pd.price, sv?.mode ?? "inherit", sv?.pct ?? 0, currency);
+        if (needsPriceDeviationConfirm(oldPrice, newPrice)) {
+          const pct = priceDeviationPct(oldPrice, newPrice) ?? 0;
+          if (!worst || pct > worst.pct) worst = { from: pd.from, oldPrice, newPrice, pct };
+        }
+      }
+      if (worst) deviations.push(`"${t.name}" (${chName}) từ ${fmtDate(worst.from)}: ${fmt(worst.oldPrice, currency)} -> ${fmt(worst.newPrice, currency)} ${currency} (lệch ${Math.round(worst.pct)}%)`);
+    }
+    if (!confirmedDeviation && deviations.length > 0) {
+      setSaving(false);
+      setConfirmReq({
+        message: `Giá kênh lệch hơn 30% so với cách tính cũ:\n${deviations.join("\n")}\n\nVẫn lưu và xếp hàng đồng bộ ${PRICE_HORIZON_DAYS} ngày tới?`,
+        onConfirm: () => { setConfirmReq(null); void confirmSave(true); },
+      });
+      return;
     }
     let changed = 0;
     for (const t of types) {
@@ -302,6 +338,18 @@ export default function OtaPage() {
       kept = res.kept;
       clearError = res.error;
     }
+    // AUDIT1269-20261224: MOI luu % (khong chi khi tick xoa sua tay) tu xep hang 550 ngay cua loai phong vua doi.
+    const horizon = horizonDates(todayStr());
+    if (changedTypeIds.length > 0) queueChannexDates(horizon, HOTEL_ID, { roomTypeIds: changedTypeIds });
+    // AUDIT1269-20261224: audit actor do writeAuditLog tu ghi; details du cu/moi + pham vi xep hang.
+    for (const tid of changedTypeIds) {
+      const d = drafts[tid]; const sv = saved[tid];
+      await writeAuditLog({
+        hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: tid,
+        summary: `Đổi cách tính ${chName} cho ${types.find((t) => t.id === tid)?.name ?? tid}: ${sv?.mode === "pct" ? `${sv.pct}%` : "kế thừa"} -> ${d.mode === "pct" ? `${d.pct}%` : "kế thừa giá gốc"}; xếp hàng ${PRICE_HORIZON_DAYS} ngày`,
+        details: { roomTypeId: tid, channel, old: sv ?? null, next: d, horizonDays: PRICE_HORIZON_DAYS, queuedFrom: horizon[0], queuedTo: horizon[horizon.length - 1], clearOverrides, clearedOverrides: cleared, keptRestrictionDays: kept, clearOverridesError: clearError },
+      });
+    }
     setSaved({ ...drafts });
     // Kenh nay da luu xong — xoa ban nhap cua no.
     setStash((prev) => {
@@ -312,7 +360,7 @@ export default function OtaPage() {
     setSaving(false);
     setClearOverrides(false);
     if (clearError) setErr(clearError);
-    let toast = `Đã lưu cách tính giá của ${chName} cho ${changed} loại phòng.`;
+    let toast = `Đã lưu cách tính giá của ${chName} cho ${changed} loại phòng. Đã xếp hàng đồng bộ ${PRICE_HORIZON_DAYS} ngày tới.`;
     if (clearOverrides) {
       if (clearError) toast += " Xoá giá sửa tay chưa xong — xem lỗi ở trên.";
       else {
@@ -339,6 +387,7 @@ export default function OtaPage() {
   const pctInputError = activeDraft.mode !== "pct" ? "" : pctInputText.trim() === "" || pctInputText.trim() === "-" || pctInputText.trim() === "-." ? "Nhập % hợp lệ." : !Number.isFinite(Number(pctInputText)) ? "Nhập % là số." : Number(pctInputText) <= -100 ? "% phải lớn hơn -100% (nếu không giá kênh sẽ bằng 0 hoặc âm)." : "";
   const setActivePct = (pct: number) => { if (!activeType) return; setPctText({ key: pctKey, text: String(pct) }); setDraft(activeType.id, { pct }); };
   const activeList = activeType ? periods.filter((p) => p.roomTypeId === activeType.id).sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0)) : [];
+  const coverage = types.map((t) => ({ type: t, ...baseCoverage(periods, t.id, todayStr()) })); // AUDIT1269-20261224
 
   if (loading) {
     return (
@@ -360,7 +409,7 @@ export default function OtaPage() {
         </div>
         <div className="flex flex-col items-end gap-1.5">
           <button
-            onClick={confirmSave}
+            onClick={() => void confirmSave()}
             disabled={!canPlans || (!dirty || saving || !!pctInputError)}
             className="cb-btn-primary px-5 py-2.5 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50"
             title={plansReadOnly ? "Chỉ xem giá kênh — sửa %/cách tính cần Quản lý tòa/Admin (rates.plans)" : pctInputError || (dirty ? "Lưu cách tính giá đã đổi vào cơ sở dữ liệu" : "Chưa có thay đổi nào để lưu")}
@@ -395,6 +444,16 @@ export default function OtaPage() {
         </div>
       )}
 
+      {coverage.some((c) => !c.ok) && (
+        <div className="mt-4 rounded-xl border border-warning/40 bg-warning-soft px-4 py-3 text-sm text-ink">
+          <b>Nhắc phủ giá gốc {PRICE_HORIZON_DAYS} ngày tới:</b>
+          <ul className="mt-1 list-disc pl-5">
+            {coverage.filter((c) => !c.ok).map((c) => (
+              <li key={c.type.id}>{c.type.name}: đã phủ {c.coveredDays}/{PRICE_HORIZON_DAYS} ngày{c.coveredUntil ? ` (tới ${fmtDate(c.coveredUntil)})` : " (chưa có giá từ hôm nay)"} — còn thiếu {c.missingDays} ngày, bổ sung ở trang Giá gốc tới {fmtDate(c.horizonEnd)}.</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {/* Chon kenh: Website dung dau */}
       <div className="mt-5 flex flex-wrap items-center gap-2">
         {PRICE_CHANNELS.map((c) => {
@@ -566,6 +625,7 @@ export default function OtaPage() {
         </>
       ) : null}
 
+      {confirmReq && <ConfirmDialog message={confirmReq.message} confirmLabel="Vẫn lưu" onConfirm={confirmReq.onConfirm} onCancel={() => setConfirmReq(null)} />}
       <p className="mt-4 text-xs text-[var(--cb-muted)]">
         Thay đổi chỉ lưu khi bấm <b>Xác nhận</b>. Đổi cách tính ở đây đổi cho đúng loại phòng đó ở đúng kênh đang chọn — các loại phòng và kênh khác không bị ảnh hưởng. Ngày ngoài giai đoạn giá gốc thì giá gốc là 0 nên giá kênh cũng là 0. Giá sửa tay từng ngày (ở Lịch giá) luôn thắng cách tính này.
       </p>

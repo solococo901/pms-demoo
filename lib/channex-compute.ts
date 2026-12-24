@@ -1,3 +1,4 @@
+// AUDIT1269-20261224 — gia thieu/sai/ngoai san-tran thi stop_sell, van gui ton + restrictions; loi tai moi bang deu nem, phan trang het.
 // AUDIT1251-20261222 — ton Channex tru ca Blocked Dates lan Out of Service.
 // CHANCERT5-20261221 — dedupe theo nen da gui tich luy tung truong + nhan sending ket.
 // CHANCERT4-20261221 — gop tung truong moi khoa, khong mat luu cu; dedupe tung truong da gui.
@@ -30,9 +31,20 @@ import { supabase } from "@/lib/supabase";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
-import { resolvePlanPrice, type BaseRatePeriod, type RatePlan } from "@/lib/mock-data";
+import { applyFormula, getFormula, resolvePlanPrice, type BaseRatePeriod, type RatePlan } from "@/lib/mock-data";
+import { priceSafetyError, type PriceGuard } from "@/lib/pricing-safety";
 
 const OTA_CHANNELS = ["booking_com", "expedia", "airbnb", "agoda"];
+
+// AUDIT1269: gia ban duoc tren Channex phai co that, huu han, > 0 va nam
+// trong san/tran cua loai phong. San/tran hong (NaN/am) cung coi la khong
+// ban duoc — dong ban con hon gui gia sai len kenh.
+export function isChannexSellablePrice(price: number | undefined, guard?: PriceGuard): price is number {
+  if (price === undefined) return false;
+  if ((guard?.min !== undefined && (!Number.isFinite(guard.min) || guard.min < 0)) ||
+      (guard?.max !== undefined && (!Number.isFinite(guard.max) || guard.max < 0))) return false;
+  return priceSafetyError(price, guard) === null;
+}
 
 export const isoDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; // CHANPART1: gio dia phuong, khong cat UTC (2h sang VN = hom qua UTC)
 export const addDaysStr = (s: string, n: number) => {
@@ -172,8 +184,8 @@ export async function computeChannexValues(
 
   const [typesRes, roomsRes, resRes, rrRes, blocksRes, invRes, plansRes, baseRes, hotelRes, holdsRes] =
     await Promise.all([
-      client.from("room_types").select("id, channex_id, active").eq("hotel_id", hotelId),
-      client.from("rooms").select("number, room_type_id, housekeeping_status").eq("hotel_id", hotelId),
+      fetchAllPages((from, to) => client.from("room_types").select("id, channex_id, active, min_price, max_price").eq("hotel_id", hotelId).order("id").range(from, to)),
+      fetchAllPages((from, to) => client.from("rooms").select("number, room_type_id, housekeeping_status").eq("hotel_id", hotelId).order("number").order("room_type_id").range(from, to)),
       fetchAllPages((from, to) => client
         .from("reservations")
         .select("id, room_type_id, check_in, check_out, status, split_stay_id, split_index")
@@ -193,20 +205,29 @@ export async function computeChannexValues(
         .eq("hotel_id", hotelId)
         .order("id")
         .range(from, to)),
-      client.from("rate_plans").select("*").eq("hotel_id", hotelId),
-      client.from("base_rate_periods").select("*").eq("hotel_id", hotelId),
+      fetchAllPages((from, to) => client.from("rate_plans").select("*").eq("hotel_id", hotelId).order("id").range(from, to)),
+      fetchAllPages((from, to) => client.from("base_rate_periods").select("*").eq("hotel_id", hotelId).order("id").range(from, to)),
       client.from("hotels").select("currency").eq("id", hotelId).single(),
       fetchAllPages((from, to) => client.from("room_holds").select("room_number, from_date, to_date, status, expires_at").eq("hotel_id", hotelId).order("id").range(from, to)),
     ]);
-  const loadErr = typesRes.error ?? roomsRes.error ?? resRes.error ?? plansRes.error ?? baseRes.error ?? holdsRes.error;
-  if (loadErr) throw new Error((loadErr as { message: string }).message);
+  // AUDIT1269: loi tai BAT KY bang nao cung nem — du lieu mot phan (thieu
+  // chan phong/dong ban/gia/tien te) ma van tinh tiep se gui ton/gia sai.
+  const loadErr = typesRes.error ?? roomsRes.error ?? resRes.error ?? rrRes.error ?? blocksRes.error ?? invRes.error ?? plansRes.error ?? baseRes.error ?? hotelRes.error ?? holdsRes.error;
+  if (loadErr) throw new Error((loadErr as { message?: string }).message ?? String(loadErr));
   // Tien te de lam tron gia theo % gui len Channex: VND tron nghin, USD giu
   // 2 so le. Khong doc duoc thi mac dinh VND (giong cu); Test Property mac dinh USD.
   const currency = hotelRes.data?.currency ?? (hotelId === "test-property" ? "USD" : "VND");
 
-  const types = (typesRes.data ?? []).filter((t) => t.channex_id);
-  // Loai phong tat ban (active = false) thi ngung ban: ton 0.
-  const typeActive = new Map(types.map((t) => [t.id, t.active !== false]));
+  const typeRows = typesRes.data ?? [];
+  const types = typeRows.filter((t) => t.channex_id);
+  // Loai phong tat ban (active = false) thi ngung ban: ton 0. Xet tren MOI
+  // loai phong (ke ca chua map Channex) de goi cua loai tat ban van dong ban.
+  const typeActive = new Map(typeRows.map((t) => [t.id, t.active !== false]));
+  // AUDIT1269: san/tran gia theo loai phong (room_types.min_price/max_price).
+  const priceGuardByType = new Map<string, PriceGuard>(typeRows.map((t) => [t.id, {
+    min: t.min_price == null ? undefined : Number(t.min_price),
+    max: t.max_price == null ? undefined : Number(t.max_price),
+  }]));
   const rooms = roomsRes.data ?? [];
   const typeByRoom = new Map(rooms.map((r) => [r.number, r.room_type_id]));
   const roomsByRes = new Map<string, string[]>();
@@ -235,6 +256,7 @@ export async function computeChannexValues(
       "flexible") as RatePlan["cancellationPolicy"],
     derivedFromId: p.derived_from_id ?? undefined,
     formulaId: p.formula_id ?? undefined,
+    mealPlan: (p.meal_plan ?? undefined) as RatePlan["mealPlan"],
     prices: {},
   }));
   const overrides: Record<string, number> = {};
@@ -258,9 +280,12 @@ export async function computeChannexValues(
       const plan = planObjs.find((x) => x.id === pr.rate_plan_id);
       if (!plan) continue;
       // Gia NULL = dong chi co han che, khong khoa gia — khong dua vao overrides / plan.prices.
+      // Gia co ma sai (0/am/NaN) van giu nguyen de AUDIT1269 dong ban dung
+      // dem do, khong am tham roi ve gia goc de ban tiep.
       if (pr.price != null) {
-        if (plan.derivedFromId) overrides[`${pr.rate_plan_id}|${pr.date}`] = pr.price;
-        else plan.prices[pr.date] = pr.price;
+        const storedPrice = Number(pr.price);
+        if (plan.derivedFromId) overrides[`${pr.rate_plan_id}|${pr.date}`] = storedPrice;
+        else plan.prices[pr.date] = storedPrice;
       }
       rowMap.set(`${pr.rate_plan_id}|${pr.date}`, {
         minStay: pr.min_stay,
@@ -333,6 +358,23 @@ export async function computeChannexValues(
   }
 
   // ----- rates & restrictions per OTA plan -----
+  // AUDIT1269: gia Channex thuc ban cua goi suy ra tren Channex = gia goi
+  // cha tren Channex cong cong thuc, khong phai gia PMS tu tinh tu gia goc
+  // (cha sua tay 140 thi con +20% ban 168 du PMS tinh 120). Ca hai gia
+  // (PMS + Channex suy ra) deu phai ban duoc moi mo ban.
+  const channexEffectivePrice = (planRow: (typeof planRows)[number], date: string, seen = new Set<string>()): number | undefined => {
+    if (seen.has(planRow.id)) return undefined;
+    seen.add(planRow.id);
+    const obj = planObjs.find((x) => x.id === planRow.id);
+    if (!obj) return undefined;
+    const own = resolvePlanPrice(obj, date, planObjs, overrides, basePeriods, currency);
+    const par = planRow.derived_from_id ? planRows.find((x) => x.id === planRow.derived_from_id) : undefined;
+    if (!par || !OTA_CHANNELS.includes(par.channel_code) || !par.channex_id) return own;
+    const parentPrice = channexEffectivePrice(par, date, seen);
+    if (parentPrice === undefined || !Number.isFinite(parentPrice)) return undefined;
+    const formula = getFormula(planRow.formula_id ?? undefined);
+    return formula ? applyFormula(parentPrice, formula, currency) : parentPrice;
+  };
   const restrictions: RestrictionValue[] = [];
   for (const p of planRows) {
     // CHANPART2b: hai lan luu sat nhau (sua gia 1 goi + dong ban 1 loai
@@ -349,11 +391,18 @@ export async function computeChannexValues(
     const channexDerivesPrice = !!parent && OTA_CHANNELS.includes(parent.channel_code) && !!parent.channex_id;
     for (const date of uniqueDates) {
       const v: RestrictionValue = { rate_plan_id: channexId, date };
-      if (!channexDerivesPrice) {
-        const price = resolvePlanPrice(planObj, date, planObjs, overrides, basePeriods, currency);
-        if (price != null && price > 0) {
-          v.rate = price.toFixed(2);
-        }
+      // AUDIT1269: tinh gia hieu luc cho MOI goi OTA ke ca goi Channex tu
+      // suy gia — gia thieu/sai/ngoai san-tran thi dong ban dem do (duoi),
+      // khong gui gia sai; ton + restrictions van gui nhu cu. Goi suy ra
+      // tren Channex gia dung van khong gui rate (Channex tu suy, giu nguyen
+      // payload chung nhan), chi them stop_sell khi gia khong ban duoc.
+      const price = resolvePlanPrice(planObj, date, planObjs, overrides, basePeriods, currency);
+      const guard = priceGuardByType.get(p.room_type_id);
+      const priceOk = priceGuardByType.has(p.room_type_id) &&
+        isChannexSellablePrice(price, guard) &&
+        isChannexSellablePrice(channexEffectivePrice(p, date), guard);
+      if (!channexDerivesPrice && priceOk) {
+        v.rate = price.toFixed(2);
       }
       const row = rowMap.get(`${p.id}|${date}`);
       // CHANPART1: luon gui ro min/max ke ca khi da xoa — thieu truong thi
@@ -375,7 +424,7 @@ export async function computeChannexValues(
       // toi duoc Channex, nhat la ngay khong co gia (vd Twin gia goc = 0).
       // Dot dong bo chi gom ngay vua doi (hang doi) hoac cua so dang chon
       // (dong bo tay) nen gui du khong lam tang dang ke so luong.
-      v.stop_sell = !!(row?.stopSell || blocked || typeActive.get(p.room_type_id) === false);
+      v.stop_sell = !!(!priceOk || row?.stopSell || blocked || typeActive.get(p.room_type_id) === false);
       v.closed_to_arrival = !!row?.cta;
       v.closed_to_departure = !!row?.ctd;
       restrictions.push(v);

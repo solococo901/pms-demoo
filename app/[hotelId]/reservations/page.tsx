@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1269-20261224 — an toan gia dong bo: chan gia sai, tu xep hang Channex, xac nhan lech/ghi de.
 // AUDIT1265-20261224 — panel chi tiet dung chung BookingDrawer nhu Dashboard, hanh dong cu giu qua callback/extraContent.
 // AUDIT1264-20261224 — danh sach/panel dung chung lib/reservation-data voi dashboard + chi tiet.
 // AUDIT1256-20261223 — danh sach/panel don theo quyen toa.
@@ -1086,7 +1087,7 @@ export default function ReservationsPage() {
     const useAltRoom = !!targetRoomNumber && !detail.roomNumbers.includes(targetRoomNumber);
     const savePlan = useAltRoom ? extAltPlan : extPlan;
     if (!savePlan) return setExtError("Chưa có gói giá Lễ tân cho loại phòng này — không tính được tiền đêm thêm khi chuyển phòng.");
-    const check = validateExtend(fresh.data, freshDetail, extCheckOut, savePlan, catalog.ratePlans, priceOverrides, detail.channelCode, baseRatePeriods, effectiveRestrictions, { currency, ...(targetRoomNumber ? { targetRoomNumbers: [targetRoomNumber] } : {}) }); // AUDIT1256
+    const check = validateExtend(fresh.data, freshDetail, extCheckOut, savePlan, catalog.ratePlans, priceOverrides, detail.channelCode, baseRatePeriods, effectiveRestrictions, { currency, priceGuard: (() => { const t = catalog.roomTypes.find((x) => x.id === savePlan.roomTypeId); return { min: t?.priceFloor, max: t?.priceCeiling }; })(), ...(targetRoomNumber ? { targetRoomNumbers: [targetRoomNumber] } : {}) }); // AUDIT1269
     if (!check.ok) {
       setExtBlockers(check.blockers ?? []);
       setExtAltRooms((check.alternateRooms ?? []).map((r) => r.number)); // CASE28FIX-20261214
@@ -1216,7 +1217,7 @@ export default function ReservationsPage() {
       ...availData,
       reservations: availData.reservations.map((r) => (r.id === b.id ? moved : r)),
     };
-    const check = validateExtend(newAvail, detail, extCheckOut, extPlan, catalog.ratePlans, priceOverrides, detail.channelCode, baseRatePeriods, effectiveRestrictions, { currency }); // AUDIT1256
+    const check = validateExtend(newAvail, detail, extCheckOut, extPlan, catalog.ratePlans, priceOverrides, detail.channelCode, baseRatePeriods, effectiveRestrictions, { currency, priceGuard: (() => { const t = catalog.roomTypes.find((x) => x.id === extPlan.roomTypeId); return { min: t?.priceFloor, max: t?.priceCeiling }; })() }); // AUDIT1269
     if (!check.ok) {
       setExtBlockers(check.blockers ?? []);
       setExtError(check.error ?? "Không gia hạn được.");

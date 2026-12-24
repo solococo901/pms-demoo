@@ -1,3 +1,4 @@
+// AUDIT1269-20261224 — an toan gia dong bo: chan gia sai, tu xep hang Channex, xac nhan lech/ghi de.
 // AUDIT1256-20261223 — create/edit_rate/assign/folio.charge/email/restriction/past theo quyen toa.
 // AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 // AUDIT1253-20261222 — dong bo tien moi man hinh lien doi (quy tac Vos 2026-12-22).
@@ -659,6 +660,7 @@ export default function NewReservationWizard({
       isLongStay: isLongStayTab,
       extrasTotal: addOnsTotal + addOnsVat,
       currency,
+      priceGuard: { min: t?.priceFloor, max: t?.priceCeiling }, // AUDIT1269
       today: canPastDates && checkIn < todayStr ? checkIn : todayStr, // AUDIT1256 past_dates
     };
   }

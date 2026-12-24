@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1269-20261224 — an toan gia dong bo: chan gia sai, tu xep hang Channex, xac nhan lech/ghi de.
+// AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 // AUDIT1230-20261222 — o ngay dung DatePicker dung chung thay o date mac dinh trinh duyet.
 // AUDIT1227-20261222 — dem chua co gia chi liet ke 5 dem dau + so dem con lai.
 // AUDIT1226-20261221 — don tren 14 dem: gop thang thu gon mac dinh, bam moi mo tung dem (mau AUDIT1225).
@@ -49,7 +51,7 @@ import { NEGATIVE_MONEY_ERROR, useMinusAttempt } from "@/lib/money-input"; // NO
 import Link from "next/link";
 import { DEFAULT_PAYMENT_METHODS, DEFAULT_TAXES, extraFeesPerNight, resolvePlanPrice, splitGuestName, type BaseRatePeriod, type InventoryBlock, type PaymentMethod, type RatePlan, type Reservation, type Room, type RoomBlock, type RoomHold, type RoomType, type SourceTaxAssignment, type TaxFee } from "@/lib/mock-data";
 import { formatMoney } from "@/lib/money";
-import { arrivalError, stopSellError, buildRoomTaxSnapshot, defaultRoomTaxSnapshot, departureError, isHoldLive, loadTaxTables, phoneError, roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
+import { arrivalError, stopSellError, inventoryStopSellError, buildRoomTaxSnapshot, defaultRoomTaxSnapshot, departureError, isHoldLive, loadTaxTables, phoneError, roomsLeftRange, validateCreate, type StayRestrictions } from "@/lib/booking-rules";
 import { supabase } from "@/lib/supabase";
 import { fetchAllPages } from "@/lib/paged-query";
 import { currentHotelId } from "@/lib/current-hotel";
@@ -523,6 +525,7 @@ export default function BookingPage() {
       baseRatePeriods: freshBasePeriods,
       restrictions: freshRestrictions,
       currency,
+      priceGuard: { min: planType.priceFloor, max: planType.priceCeiling }, // AUDIT1269
       channelCode: "website",
       today: todayStr,
     });
@@ -680,7 +683,7 @@ export default function BookingPage() {
                     const unpriced = nightsList.filter((d) => resolvePlanPrice(p, d, plansDb, priceOverrides, basePeriodsDb, currency) === undefined);
                     const tooManyGuests = guests > type.maxOccupancy;
                     const noGuest = !Number.isFinite(guests) || guests < 1; // CASE5FIX-20261213
-                    const blockErr = stopSellError(restrictionsDb, p.id, checkIn, checkOut) ?? arrivalError(restrictionsDb, p.id, checkIn) ?? departureError(restrictionsDb, p.id, checkOut);
+                    const blockErr = inventoryStopSellError(invBlocksDb, "website", p.roomTypeId, checkIn, checkOut) ?? stopSellError(restrictionsDb, p.id, checkIn, checkOut) ?? arrivalError(restrictionsDb, p.id, checkIn) ?? departureError(restrictionsDb, p.id, checkOut);
                     const disabled = left <= 0 || nights === 0 || unpriced.length > 0 || tooManyGuests || noGuest || !!blockErr || minus.minusAttempt; // CASE5FIX-20261213 + NOMINUS2
                     return (
                       <div key={p.id} className="flex items-center justify-between rounded-lg border border-[var(--cb-bg)] px-4 py-3">

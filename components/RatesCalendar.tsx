@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1269-20261224 — bo trang thai/nut day Channex gay hieu nham (tu xep hang); doi % xep hang 550 ngay; chan gia <=0/duoi san/tren tran + xac nhan lech >30% moi duong sua gia; ra soat/xoa gia sua tay; lich su gia co nguoi lam tu audit_logs.
 // AUDIT1257-20261223 — vai chi xem gia (Ke toan/FO): o gia/o ton khong con cursor-pointer+hover nhu bam duoc roi im lang; banner chi-xem + bam vao toast giai thich quyen can co.
 // AUDIT1257-20261223 — FO Supervisor: han che tren o da co gia giu nguyen gia thi duoc; doi/xoa gia can rates.edit.
 // AUDIT1256-20261223 — Lich gia: sua gia rates.edit, %/tao goi rates.plans, dong ban/han che availability.stop_sell, day Channex channels.sync.
@@ -49,6 +50,8 @@ import { availabilityBreakdown, type AvailabilityBreakdown } from "@/lib/booking
 import { DatePicker, DateRangePicker } from "@/components/DatePicker";
 import { IconEdit, IconZap } from "@/components/icons";
 import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, moneyInputText, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
+import ConfirmDialog from "@/components/ConfirmDialog"; // AUDIT1269-20261224
+import { PRICE_DEVIATION_CONFIRM_PCT, PRICE_HORIZON_DAYS, horizonDates, needsPriceDeviationConfirm, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1269-20261224
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -74,6 +77,9 @@ type Restriction = { stopSell?: boolean; minStay?: number; maxStay?: number; cta
 type CellKey = string; // `${planId}|${date}`
 const keyOf = (planId: string, date: string): CellKey => `${planId}|${date}`;
 type MainTab = "byType" | "byChannel";
+// AUDIT1269-20261224: 1 nhom gia sua tay lien tuc cung goi + cung gia de ra soat/xoa.
+type OverrideGroup = { key: string; planId: string; channelCode: string; roomTypeId: string; planName: string; from: string; to: string; dates: string[]; price: number; autoMin?: number; autoMax?: number };
+type PriceHistoryEntry = { id: string; time: string; actor: string; text: string };
 
 const inputCls = "rounded-lg border border-line px-2 py-2 text-ink outline-none focus:border-primary";
 const WEEKEND_DAYS: number[] = getHotelData("cityhouse-mark").config?.weekendDays ?? [0, 6];
@@ -86,7 +92,6 @@ export default function RatesCalendar() {
   const canRatesEdit = perms.can("rates.edit");
   const canPlans = perms.can("rates.plans");
   const canStopSell = perms.can("availability.stop_sell");
-  const canSync = perms.can("channels.sync");
   const canBlock = perms.can("availability.block");
 
   const [mainTab, setMainTab] = useState<MainTab>("byType");
@@ -117,7 +122,14 @@ export default function RatesCalendar() {
   // FIN1 — tien te doc tu hotels.currency (khong gan cung "VND").
   const [currency, setCurrency] = useState("VND");
   const fmt = (n: number) => fmtPrice(n, currency); // CURR3-20261218
-  const [dirtyChannels, setDirtyChannels] = useState<Set<string>>(new Set());
+  // AUDIT1269-20261224: xac nhan lech gia + ra soat gia sua tay + lich su gia co nguoi lam.
+  const [deviationConfirm, setDeviationConfirm] = useState<{ message: string } | null>(null);
+  const deviationResolveRef = useRef<((ok: boolean) => void) | null>(null);
+  const [showOverrides, setShowOverrides] = useState(false);
+  const [deletingOverride, setDeletingOverride] = useState<string | null>(null);
+  const [historyDb, setHistoryDb] = useState<PriceHistoryEntry[] | null>(null); // null = chua doc duoc audit_logs -> dung lich su phien
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [sessionActor, setSessionActor] = useState("Bạn (phiên này)");
   const [dbError, setDbError] = useState("");
 
   // Sua gia truc tiep trong o.
@@ -167,7 +179,7 @@ export default function RatesCalendar() {
   const explainPlansReadOnly = () =>
     showToast("Vai của bạn chỉ xem giá ở tòa này. Tạo gói/đổi % kênh cần Quản lý tòa/Admin (rates.plans).", "error");
   const [justSaved, setJustSaved] = useState<Set<string>>(new Set());
-  const [changeLog, setChangeLog] = useState<{ time: string; text: string }[]>([]);
+  const [changeLog, setChangeLog] = useState<{ time: string; actor: string; text: string }[]>([]);
   const [showLog, setShowLog] = useState(false);
   const [showLegend, setShowLegend] = useState(false);
 
@@ -193,6 +205,38 @@ export default function RatesCalendar() {
     setStartDate(s);
   }, []);
 
+  // AUDIT1269-20261224: ten nguoi dang dang nhap (cho lich su phien khi khong doc duoc audit_logs).
+  useEffect(() => {
+    (async () => {
+      const { data } = await supabase.auth.getUser();
+      const user = data.user;
+      if (!user) return;
+      const { data: profile } = await supabase.from("user_profiles").select("display_name").eq("user_id", user.id).maybeSingle();
+      setSessionActor(profile?.display_name ?? user.email ?? "Bạn (phiên này)");
+    })();
+  }, []);
+
+  // AUDIT1269-20261224: lich su gia lay tu audit_logs (price_updated) de hien nguoi lam;
+  // doc loi (vd vai khong co quyen doc nhat ky) thi giu historyDb = null -> hien lich su phien nay.
+  async function loadPriceHistory() {
+    setHistoryLoading(true);
+    const { data, error } = await supabase
+      .from("audit_logs")
+      .select("id, actor_name, summary, created_at")
+      .eq("hotel_id", HOTEL_ID)
+      .eq("action", "price_updated")
+      .order("created_at", { ascending: false })
+      .limit(50);
+    setHistoryLoading(false);
+    if (error) { setHistoryDb(null); return; }
+    setHistoryDb((data ?? []).map((l: any) => {
+      const d = new Date(l.created_at);
+      const time = Number.isNaN(d.getTime()) ? String(l.created_at ?? "") : d.toLocaleString("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+      return { id: String(l.id), time, actor: l.actor_name ?? "—", text: l.summary ?? "" };
+    }));
+  }
+  useEffect(() => { void loadPriceHistory(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Ton = phong ban duoc tru don dang giu (phong hong tru, phong tam dong khong tru).
   const availabilityByType = useMemo(() => {
     const map: Record<string, AvailabilityBreakdown[]> = {};
@@ -203,14 +247,25 @@ export default function RatesCalendar() {
   const roomsLeftByType = useMemo(() => Object.fromEntries(Object.entries(availabilityByType).map(([id, rows]) => [id, rows.map((x) => x.left)])), [availabilityByType]);
   const availabilityTitle = (x?: AvailabilityBreakdown) => x ? `Bán được ${x.sellable} · đã gán ${x.assignedUsed} · chưa gán ${x.unassignedUsed}${x.held ? ` · giữ phòng ${x.held}` : ""}${x.overbooked ? ` · THỪA ${x.overbooked} đơn (đơn chưa gán vẫn giữ tồn; Channex nhận tồn 0, bán thêm bị chặn)` : ""}` : undefined;
 
-  function markDirty(code: string) {
-    setDirtyChannels((prev) => new Set(prev).add(code));
-  }
-
   function logChange(text: string) {
     const now = new Date();
     const time = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-    setChangeLog((prev) => [{ time, text }, ...prev].slice(0, 20));
+    setChangeLog((prev) => [{ time, actor: sessionActor, text }, ...prev].slice(0, 20));
+  }
+
+  // AUDIT1269-20261224: hop xac nhan lech gia dung chung moi duong sua gia (tra ve Promise de cho nguoi dung quyet).
+  function askDeviationConfirm(message: string): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      deviationResolveRef.current?.(false);
+      deviationResolveRef.current = resolve;
+      setDeviationConfirm({ message });
+    });
+  }
+  function answerDeviation(ok: boolean) {
+    const resolve = deviationResolveRef.current;
+    deviationResolveRef.current = null;
+    setDeviationConfirm(null);
+    resolve?.(ok);
   }
 
   function flashSaved(keys: string[]) {
@@ -405,6 +460,128 @@ export default function RatesCalendar() {
     return resolvePlanPrice(plan, date, plans, overrides, basePeriods, currency);
   }
 
+  // AUDIT1269-20261224: gia tu tinh (khong sua tay) cua 1 goi/ngay — dung chung cho dau ▲, popup va man ra soat.
+  function autoPriceForPlan(plan: RatePlan, date: string): number | undefined {
+    if (plan.derivedFromId) return resolvePlanPrice(plan, date, plans, {}, basePeriods, currency);
+    const base = baseRatePrice(plan.roomTypeId, date);
+    if (base === undefined) return undefined;
+    const f = getFormula(plan.formulaId);
+    return f ? applyFormula(base, f, currency) : base;
+  }
+  // Gia sua tay: goi suy ra co dong override; goi goc co gia da luu khac gia tu tinh.
+  function isManualOverride(plan: RatePlan, date: string): boolean {
+    if (plan.derivedFromId) return overrides[keyOf(plan.id, date)] !== undefined;
+    const stored = storedPrices[keyOf(plan.id, date)];
+    return stored !== undefined && stored !== null && stored !== autoPriceForPlan(plan, date);
+  }
+
+  // AUDIT1269-20261224: khoang gia an toan (san/tran) cua loai phong + thong bao chan de hieu.
+  function guardForType(roomTypeId: string) {
+    const t = roomTypesDb.find((x) => x.id === roomTypeId);
+    return { min: t?.priceFloor, max: t?.priceCeiling };
+  }
+  function safetyMessage(price: number, roomTypeId: string): string | null {
+    const guard = guardForType(roomTypeId);
+    const err = priceSafetyError(price, guard);
+    if (!err) return null;
+    if (!Number.isFinite(price) || price <= 0) return err;
+    const typeName = roomTypesDb.find((t) => t.id === roomTypeId)?.name ?? roomTypeId;
+    if (guard.min !== undefined && price < guard.min)
+      return `Giá ${fmt(price)} ${currency} thấp hơn giá sàn ${fmt(guard.min)} ${currency} của ${typeName} — không lưu được. Muốn bán rẻ hơn hãy chỉnh giá sàn ở trang Giá gốc trước.`;
+    return `Giá ${fmt(price)} ${currency} cao hơn giá trần ${fmt(guard.max ?? price)} ${currency} của ${typeName} — không lưu được. Muốn bán cao hơn hãy chỉnh giá trần ở trang Giá gốc trước.`;
+  }
+  // Kiem tra gia kenh theo % moi tren tron 550 ngay toi: chan <=0/duoi san/tren tran,
+  // lech hon nguong so voi gia hien tai (o sua tay giu nguyen, khong tinh) thi can xac nhan.
+  // extraRoomTypeId: loai phong sap tao goi moi (chua co goi) — so lech voi gia goc.
+  function validateChannelPct(channelCode: string, pct: number, extraRoomTypeId?: string): { error: string | null; deviation: string | null } {
+    const chName = CHANNELS.find((c) => c.code === channelCode)?.name ?? channelCode;
+    const formulaId = pct > 0 ? `f-plus${pct}` : pct < 0 ? `f-minus${-pct}` : undefined;
+    const dates = horizonDates(todayStr);
+    const targets: { plan: RatePlan; hypo: RatePlan; isNew: boolean }[] = roomTypesDb
+      .map((t) => standardPlanFor(channelCode, t.id))
+      .filter((x): x is RatePlan => !!x && !!x.derivedFromId)
+      .map((plan) => ({ plan, hypo: { ...plan, formulaId }, isNew: false }));
+    if (extraRoomTypeId && !targets.some((x) => x.plan.roomTypeId === extraRoomTypeId)) {
+      const hypo: RatePlan = { id: "__new_plan__", channelCode, roomTypeId: extraRoomTypeId, name: chName, cancellationPolicy: "flexible", mealPlan: "room_only", prices: {}, derivedFromId: "__base__", formulaId };
+      targets.push({ plan: hypo, hypo, isNew: true });
+    }
+    let devCount = 0;
+    let worst: { pct: number; typeName: string; date: string; oldPrice: number; newPrice: number } | null = null;
+    for (const { plan, hypo, isNew } of targets) {
+      const typeName = roomTypesDb.find((t) => t.id === plan.roomTypeId)?.name ?? plan.roomTypeId;
+      for (const date of dates) {
+        if (!isNew && overrides[keyOf(plan.id, date)] !== undefined) continue; // gia sua tay khong doi theo %
+        const newPrice = resolvePlanPrice(hypo, date, plans, {}, basePeriods, currency);
+        if (newPrice === undefined) continue;
+        const err = safetyMessage(newPrice, plan.roomTypeId);
+        if (err) return { error: `${typeName} ngày ${date.split("-").reverse().join("/")}: giá ${chName} theo % mới là ${fmt(newPrice)} ${currency}. ${err}`, deviation: null };
+        const oldPrice = isNew ? baseRatePrice(plan.roomTypeId, date) : priceForCell(plan, date);
+        if (oldPrice !== undefined && needsPriceDeviationConfirm(oldPrice, newPrice)) {
+          devCount++;
+          const d = priceDeviationPct(oldPrice, newPrice) ?? 0;
+          if (!worst || d > worst.pct) worst = { pct: d, typeName, date, oldPrice, newPrice };
+        }
+      }
+    }
+    const deviation = worst
+      ? `Giá ${chName} sẽ lệch hơn ${PRICE_DEVIATION_CONFIRM_PCT}% so với ${extraRoomTypeId && targets.some((x) => x.isNew) ? "giá hiện tại/giá gốc" : "giá hiện tại"} ở ${devCount} ngày trong ${PRICE_HORIZON_DAYS} ngày tới (lệch nhất ${worst.pct.toFixed(1)}%: ${worst.typeName} ngày ${worst.date.split("-").reverse().join("/")} ${fmt(worst.oldPrice)} → ${fmt(worst.newPrice)} ${currency}). Vẫn áp dụng % này?`
+      : null;
+    return { error: null, deviation };
+  }
+
+  // AUDIT1269-20261224: toan bo gia sua tay (goi suy ra: overrides; goi goc: gia da luu khac gia goc
+  // theo giai doan) gom theo khoang ngay lien tuc cung gia de ra soat/xoa, ke ca ngay ngoai khung dang xem.
+  const overrideGroups = useMemo<OverrideGroup[]>(() => {
+    const cells: { plan: RatePlan; date: string; price: number }[] = [];
+    const baseOn = (roomTypeId: string, date: string) => basePeriods.find((x) => x.roomTypeId === roomTypeId && x.from <= date && date <= x.to)?.price;
+    for (const plan of plans) {
+      if (plan.derivedFromId) {
+        for (const [k, price] of Object.entries(overrides)) {
+          const [pid, date] = k.split("|");
+          if (pid === plan.id && date) cells.push({ plan, date, price });
+        }
+      } else {
+        for (const [k, price] of Object.entries(storedPrices)) {
+          if (price === null) continue;
+          const [pid, date] = k.split("|");
+          if (pid !== plan.id || !date) continue;
+          const base = baseOn(plan.roomTypeId, date);
+          const f = getFormula(plan.formulaId);
+          const auto = base === undefined ? undefined : f ? applyFormula(base, f, currency) : base;
+          if (price === auto) continue;
+          cells.push({ plan, date, price });
+        }
+      }
+    }
+    cells.sort((a, b) => a.plan.channelCode.localeCompare(b.plan.channelCode) || a.plan.roomTypeId.localeCompare(b.plan.roomTypeId) || a.plan.id.localeCompare(b.plan.id) || a.date.localeCompare(b.date));
+    const groups: OverrideGroup[] = [];
+    for (const cell of cells) {
+      const last = groups[groups.length - 1];
+      if (last && last.planId === cell.plan.id && last.price === cell.price && addDays(last.to, 1) === cell.date) {
+        last.to = cell.date;
+        last.dates.push(cell.date);
+      } else {
+        groups.push({ key: `${cell.plan.id}|${cell.date}|${cell.price}`, planId: cell.plan.id, channelCode: cell.plan.channelCode, roomTypeId: cell.plan.roomTypeId, planName: cell.plan.publicName ?? cell.plan.name, from: cell.date, to: cell.date, dates: [cell.date], price: cell.price });
+      }
+    }
+    for (const g of groups) {
+      const plan = plans.find((x) => x.id === g.planId);
+      const autos = g.dates
+        .map((d) => {
+          if (!plan) return undefined;
+          if (plan.derivedFromId) return resolvePlanPrice(plan, d, plans, {}, basePeriods, currency);
+          const base = baseOn(g.roomTypeId, d);
+          if (base === undefined) return undefined;
+          const f = getFormula(plan.formulaId);
+          return f ? applyFormula(base, f, currency) : base;
+        })
+        .filter((v): v is number => v !== undefined);
+      if (autos.length > 0) { g.autoMin = Math.min(...autos); g.autoMax = Math.max(...autos); }
+    }
+    return groups;
+  }, [plans, overrides, storedPrices, basePeriods, currency]);
+  const overrideCellCount = overrideGroups.reduce((sum, g) => sum + g.dates.length, 0);
+
   // Ten hien thi cho log gia: ten loai phong + ten kenh + ngay dd/MM/yyyy.
   function priceLogLabel(plan: RatePlan, date: string) {
     return {
@@ -421,9 +598,12 @@ export default function RatesCalendar() {
     if (!canRatesEdit && price !== (storedPrices[keyOf(planId, date)] ?? null)) return false;
     if (restr && Object.keys(restr).length > 0 && !canStopSell) return false;
     const r = restr ?? restrictions[keyOf(planId, date)] ?? {};
-    // NOMINUS2-20261217: chan cuoi truoc khi ghi DB + day Channex.
-    if ((price !== null && price < 0) || (r.minStay !== undefined && r.minStay < 1) || (r.maxStay !== undefined && r.maxStay < 1) || (r.minStay !== undefined && r.maxStay !== undefined && r.maxStay < r.minStay)) {
-      setDbError("Không lưu được: giá không được âm, số đêm tối thiểu/tối đa phải từ 1 trở lên và tối đa không nhỏ hơn tối thiểu.");
+    // NOMINUS2-20261217 + AUDIT1269-20261224: chan cuoi truoc khi ghi DB + xep hang Channex.
+    // Chi chan gia khi gia THAY DOI: sua han che giu nguyen gia da luu van duoc (AUDIT1257).
+    const planForGuard = plans.find((x) => x.id === planId);
+    const priceSafety = price !== null && price !== (storedPrices[keyOf(planId, date)] ?? null) && planForGuard ? safetyMessage(price, planForGuard.roomTypeId) : null;
+    if (priceSafety || (r.minStay !== undefined && r.minStay < 1) || (r.maxStay !== undefined && r.maxStay < 1) || (r.minStay !== undefined && r.maxStay !== undefined && r.maxStay < r.minStay)) {
+      setDbError(priceSafety ?? "Không lưu được: số đêm tối thiểu/tối đa phải từ 1 trở lên và tối đa không nhỏ hơn tối thiểu.");
       return false;
     }
     const { error } = await supabase.from("rate_prices").upsert({
@@ -447,14 +627,15 @@ export default function RatesCalendar() {
 
   async function setPrice(planId: string, date: string, price: number): Promise<boolean> { // CURR2-20261218
     if (!canRatesEdit) return false;
-    if (price < 0) { setDbError(NEGATIVE_MONEY_ERROR); return false; } // NOMINUS2-20261217
     const plan = plans.find((p) => p.id === planId);
     if (!plan) return false;
+    // AUDIT1269-20261224: chan <=0/duoi san/tren tran truoc khi doi hien thi (ke ca hoan tac ve gia cu vi pham khoang an toan).
+    const safety = safetyMessage(price, plan.roomTypeId);
+    if (safety) { setDbError(safety); return false; }
     const oldPrice = priceForCell(plan, date);
     // Goi suy ra: gia nhap tay la override — ghi vao bang overrides, khong ghi vao plan.prices.
     if (plan.derivedFromId) setOverrides((prev) => ({ ...prev, [keyOf(planId, date)]: price }));
     else setPlans((prev) => prev.map((p) => (p.id === planId ? { ...p, prices: { ...p.prices, [date]: price } } : p)));
-    markDirty(plan.channelCode);
     const saved = await persistCell(planId, date, price);
     if (saved && oldPrice !== price) {
       const { chName, typeName, dateShort } = priceLogLabel(plan, date);
@@ -494,7 +675,6 @@ export default function RatesCalendar() {
         return { ...p, prices: next };
       }));
     }
-    markDirty(plan.channelCode);
     // AUDIT1222: o con han che (dong ban/min/max/CTA/CTD) thi chi xoa gia
     // (price = NULL, giu nguyen han che) — xoa ca dong se mat luon han che.
     // Khong han che moi xoa dong nhu cu.
@@ -542,7 +722,6 @@ export default function RatesCalendar() {
     setRestrictions((prev) => ({ ...prev, [keyOf(planId, date)]: merged }));
     const plan = plans.find((p) => p.id === planId);
     if (plan) {
-      markDirty(plan.channelCode);
       // Luu han che RIENG, khong khoa gia: giu nguyen gia da luu (neu co),
       // neu chua co dong nao thi ghi price = NULL (gia van tinh theo gia goc + %).
       const k = keyOf(planId, date);
@@ -552,23 +731,8 @@ export default function RatesCalendar() {
     }
   }
 
-  function pushToChannex(code: string) {
-    if (!canSync) return;
-    // Day thay doi vao hang doi Channex ngay de gui di trong vai giay.
-    queueChannexDates(days, HOTEL_ID, { ratePlanIds: plans.filter((p) => p.channelCode === code).map((p) => p.id) });
-    setDirtyChannels((prev) => {
-      const next = new Set(prev);
-      next.delete(code);
-      return next;
-    });
-  }
-
-  function pushAllToChannex() {
-    if (!canSync) return;
-    queueChannexDates(days, HOTEL_ID);
-    setDirtyChannels(new Set());
-    showToast("Đã đẩy thay đổi lên Channex — đang đồng bộ.");
-  }
+  // AUDIT1269-20261224: khong con nut day tay — moi thay doi da tu xep hang Channex ngay khi luu
+  // (queueChannexDates o tung duong luu), trang thai "chua day" cu gay hieu nham la phai bam them.
 
   // STOPSYN1-20261219: 2 cap dong ban tach bach nhu Cloudbeds — theo GOI
   // (rate_prices.stop_sell cua goi chuan kenh x loai) va theo KENH
@@ -657,8 +821,6 @@ export default function RatesCalendar() {
     if (error) { setDbError("Lưu đóng bán không thành công: " + error.message); return; }
     setInvBlocks((prev) => [...prev, nb]);
     queueChannexDates(rangeDates(nb.from, nb.to), HOTEL_ID, { roomTypeIds: [nb.roomTypeId] });
-    if (nb.scope === "channel" && nb.channelCode) markDirty(nb.channelCode);
-    else CHANNELS.filter((c) => c.type === "ota").forEach((c) => markDirty(c.code));
     writeAuditLog({ hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "stop_sell_set", entityType: "inventory_block", entityId: nb.id, summary: `Đóng bán theo kênh ${nb.scope === "channel" ? (CHANNELS.find((c) => c.code === nb.channelCode)?.name ?? nb.channelCode) : "Tất cả kênh"} × ${roomTypesDb.find((t) => t.id === nb.roomTypeId)?.name ?? nb.roomTypeId} · ${nb.from} → ${nb.to}`, details: { scope: nb.scope, channelCode: nb.channelCode ?? null, roomTypeId: nb.roomTypeId, from: nb.from, to: nb.to } }); // STOPSYN1-20261219
     setIbReason("");
   }
@@ -749,6 +911,7 @@ export default function RatesCalendar() {
 
   // Luu o dang sua: bao ro gia cu -> gia moi + nut Hoan tac (tranh bam nham luu sai gia).
   async function commitEdit(moveNext: boolean) { // CURR2-20261218
+    if (deviationResolveRef.current) return; // AUDIT1269: dang cho xac nhan lech gia, blur khi bam hop thoai khong kich hoat lai
     if (!canRatesEdit) { setEditing(null); return; }
     if (!editing) return;
     if (cellMinus.minusAttempt) { setEditError(NEGATIVE_MONEY_ERROR); return; } // NOMINUS2-20261217: khong luu so duong sau dau tru
@@ -759,15 +922,15 @@ export default function RatesCalendar() {
     const oldHad = plan
       ? plan.derivedFromId
         ? overrides[keyOf(plan.id, editing.date)] !== undefined
-        : plan.prices[editing.date] !== undefined
+        : storedPrices[keyOf(plan.id, editing.date)] !== undefined && storedPrices[keyOf(plan.id, editing.date)] !== null
       : false;
     const chName = plan ? CHANNELS.find((c) => c.code === plan.channelCode)?.name ?? plan.channelCode : "";
     const typeName = plan ? roomTypesDb.find((t) => t.id === plan.roomTypeId)?.name ?? plan.roomTypeId : "";
-    const restoreOld = () => {
-      if (!plan) return;
-      if (oldHad && oldPrice !== undefined) setPrice(plan.id, editing.date, oldPrice);
-      else clearPrice(plan.id, editing.date);
-      flashSaved([keyOf(plan.id, editing.date)]);
+    const restoreOld = async () => {
+      if (!plan) return false;
+      const ok = oldHad && oldPrice !== undefined ? await setPrice(plan.id, editing.date, oldPrice) : (clearPrice(plan.id, editing.date), true);
+      if (ok) flashSaved([keyOf(plan.id, editing.date)]);
+      return ok;
     };
     if (raw === "") {
       if (plan) clearPrice(plan.id, editing.date);
@@ -776,7 +939,7 @@ export default function RatesCalendar() {
         showToast(
           `Đã xoá giá ${chName} · ${typeName} · ${editing.date}${oldPrice !== undefined ? ` (giá cũ ${fmt(oldPrice)})` : ""}.`,
           "success",
-          () => { restoreOld(); showToast("Đã hoàn tác."); }
+          () => { void restoreOld().then((ok) => showToast(ok ? "Đã hoàn tác." : "Không hoàn tác được — xem lỗi ở trên.", ok ? "success" : "error")); }
         );
       }
     } else if (isNegativeMoneyText(raw) || !/^\d+(\.\d{1,2})?$/.test(v)) { // CURR1-20261218
@@ -784,7 +947,15 @@ export default function RatesCalendar() {
       return;
     } else {
       if (plan) {
-        const saved = await setPrice(plan.id, editing.date, Number(v));
+        // AUDIT1269-20261224: chan <=0/duoi san/tren tran; lech >30% thi hoi xac nhan, huy thi giu o sua.
+        const newPrice = Number(v);
+        const safety = safetyMessage(newPrice, plan.roomTypeId);
+        if (safety) { setEditError(safety); return; }
+        if (oldPrice !== undefined && needsPriceDeviationConfirm(oldPrice, newPrice)) {
+          const ok = await askDeviationConfirm(`Giá ${chName} · ${typeName} ngày ${editing.date.split("-").reverse().join("/")} lệch ${(priceDeviationPct(oldPrice, newPrice) ?? 0).toFixed(1)}% so với giá hiện tại (${fmt(oldPrice)} → ${fmt(newPrice)} ${currency}), hơn ngưỡng ${PRICE_DEVIATION_CONFIRM_PCT}%. Vẫn lưu giá này?`);
+          if (!ok) { setEditError("Đã huỷ lưu giá lệch lớn — giá cũ giữ nguyên."); return; }
+        }
+        const saved = await setPrice(plan.id, editing.date, newPrice);
         if (!saved) { // CURR2-20261218: khong bao thanh cong gia, giu o sua de luu lai
           setEditError("Lưu giá không thành công — xem lỗi ở trên rồi lưu lại.");
           showToast("Lưu giá không thành công — giá chưa vào database.", "error");
@@ -793,9 +964,9 @@ export default function RatesCalendar() {
         flashSaved([keyOf(editing.planId, editing.date)]);
         if (!moveNext) {
           showToast(
-            `Đã sửa giá ${chName} · ${typeName} · ${editing.date}: ${oldPrice !== undefined ? fmt(oldPrice) : "—"} → ${fmt(Number(v))}.`,
+            `Đã sửa giá ${chName} · ${typeName} · ${editing.date}: ${oldPrice !== undefined ? fmt(oldPrice) : "—"} → ${fmt(newPrice)}.`,
             "success",
-            () => { restoreOld(); showToast("Đã hoàn tác."); }
+            () => { void restoreOld().then((ok) => showToast(ok ? "Đã hoàn tác." : "Không hoàn tác được — giá cũ ngoài khoảng giá an toàn, xem lỗi ở trên.", ok ? "success" : "error")); }
           );
         }
       }
@@ -906,7 +1077,6 @@ export default function RatesCalendar() {
     }
     setQuSaving(false);
     if (dbErr) { setDbError("Xoá giá riêng không thành công: " + dbErr.message); return; }
-    markDirty(plan.channelCode);
     queueChannexDates(dates, HOTEL_ID, { ratePlanIds: [plan.id] });
     flashSaved(dates.map((d) => keyOf(plan.id, d)));
     writeAuditLog({
@@ -917,6 +1087,75 @@ export default function RatesCalendar() {
     logChange(`Xoá giá riêng ${typeName} · ${chName} · ${rangeLabel} — ${backLabel}`);
     showToast(`Đã xoá giá riêng ${typeName} · ${chName} · ${rangeLabel} — ${backLabel}.`);
     closeQuickUpdate();
+  }
+
+  // AUDIT1269-20261224: xoa 1 nhom gia sua tay tu man ra soat — giu nguyen han che tung ngay,
+  // xep hang Channex dung goi + dung cac ngay do.
+  async function deleteOverrideGroup(group: OverrideGroup) {
+    if (!canRatesEdit || deletingOverride) return;
+    const plan = plans.find((x) => x.id === group.planId);
+    if (!plan) return;
+    const { chName, typeName } = priceLogLabel(plan, group.from);
+    const dShort = (d: string) => d.split("-").reverse().join("/");
+    const rangeLabel = group.from === group.to ? dShort(group.from) : `${dShort(group.from)} → ${dShort(group.to)}`;
+    const backLabel = plan.derivedFromId ? "về giá tự tính" : "về giá gốc";
+    setDeletingOverride(group.key);
+    const cleanDates = group.dates.filter((d) => {
+      const r = restrictions[keyOf(plan.id, d)] ?? {};
+      return !r.stopSell && r.minStay == null && r.maxStay == null && !r.cta && !r.ctd;
+    });
+    const restrDates = group.dates.filter((d) => !cleanDates.includes(d));
+    let dbErr: { message: string } | null = null;
+    if (restrDates.length > 0) {
+      const rows = restrDates.map((d) => {
+        const r = restrictions[keyOf(plan.id, d)] ?? {};
+        return { rate_plan_id: plan.id, date: d, price: null, min_stay: r.minStay ?? null, max_stay: r.maxStay ?? null, stop_sell: !!r.stopSell, cta: !!r.cta, ctd: !!r.ctd };
+      });
+      const res = await supabase.from("rate_prices").upsert(rows);
+      if (res.error) dbErr = res.error;
+    }
+    if (!dbErr && cleanDates.length > 0) {
+      const res = await supabase.from("rate_prices").delete().eq("rate_plan_id", plan.id).in("date", cleanDates);
+      if (res.error) dbErr = res.error;
+    }
+    setDeletingOverride(null);
+    if (dbErr) { setDbError("Xoá giá sửa tay không thành công: " + dbErr.message); return; }
+    if (plan.derivedFromId) {
+      setOverrides((prev) => {
+        const next = { ...prev };
+        group.dates.forEach((d) => { delete next[keyOf(plan.id, d)]; });
+        return next;
+      });
+    } else {
+      setPlans((prev) => prev.map((x) => {
+        if (x.id !== plan.id) return x;
+        const next = { ...x.prices };
+        group.dates.forEach((d) => {
+          const bp = baseRatePrice(x.roomTypeId, d);
+          if (bp !== undefined) next[d] = bp;
+          else delete next[d];
+        });
+        return { ...x, prices: next };
+      }));
+    }
+    setStoredPrices((prev) => {
+      const next = { ...prev };
+      group.dates.forEach((d) => {
+        const rr = restrictions[keyOf(plan.id, d)] ?? {};
+        if (rr.stopSell || rr.minStay != null || rr.maxStay != null || rr.cta || rr.ctd) next[keyOf(plan.id, d)] = null;
+        else delete next[keyOf(plan.id, d)];
+      });
+      return next;
+    });
+    queueChannexDates(group.dates, HOTEL_ID, { ratePlanIds: [plan.id] });
+    flashSaved(group.dates.map((d) => keyOf(plan.id, d)));
+    writeAuditLog({
+      hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: plan.id,
+      summary: `Xoá giá sửa tay ${typeName} · ${chName} · ${rangeLabel} (${group.dates.length} ngày, giá sửa tay ${fmt(group.price)}) — ${backLabel}`,
+      details: { planId: plan.id, from: group.from, to: group.to, days: group.dates.length, oldPrice: group.price, newPrice: null, channelCode: plan.channelCode, roomTypeId: plan.roomTypeId },
+    });
+    logChange(`Xoá giá sửa tay ${typeName} · ${chName} · ${rangeLabel} — ${backLabel}`);
+    showToast(`Đã xoá giá sửa tay ${typeName} · ${chName} · ${rangeLabel} — ${backLabel}.`);
   }
 
   function openMarkup(channelCode: string, currentPct: number) {
@@ -959,8 +1198,16 @@ export default function RatesCalendar() {
     if (pctError) { setCreatorError(pctError); return; }
     const chName = CHANNELS.find((c) => c.code === creator.channelCode)?.name ?? creator.channelCode;
     const typeName = roomTypesDb.find((t) => t.id === creator.roomTypeId)?.name ?? creator.roomTypeId;
+    // AUDIT1269-20261224: gia kenh sap tao cung phai qua san/tran + xac nhan lech (550 ngay).
+    const validation = validateChannelPct(creator.channelCode, pct, creator.roomTypeId);
+    if (validation.error) { setCreatorError(validation.error); return; }
     setCreatorSaving(true);
     setCreatorError("");
+    if (validation.deviation && !(await askDeviationConfirm(validation.deviation))) {
+      setCreatorSaving(false);
+      setCreatorError("Đã huỷ tạo giá lệch lớn — chưa tạo gói giá nào.");
+      return;
+    }
     if (pct !== channelCurrentPct(creator.channelCode)) {
       const ok = await setChannelMarkup(creator.channelCode, pct);
       if (!ok && plans.some((x) => x.channelCode === creator.channelCode && !!x.derivedFromId)) {
@@ -975,7 +1222,9 @@ export default function RatesCalendar() {
     if (!plan) { setCreatorError("Không tạo được giá cho kênh — thử lại sau."); return; }
     const base = standardPlanFor("website", creator.roomTypeId)?.prices[creator.date];
     const preview = base !== undefined ? fmt(applyFormula(base, { id: "pv", name: "", kind: "percent", value: pct }, currency)) : "—";
-    showToast(`Đã tạo giá ${chName} cho ${typeName} — giá tự tính ${preview}.`);
+    // AUDIT1269-20261224: goi moi chua co o nao duoc luu rieng — xep hang tron 550 ngay cho dung goi nay.
+    queueChannexDates(horizonDates(todayStr), HOTEL_ID, { ratePlanIds: [plan.id] });
+    showToast(`Đã tạo giá ${chName} cho ${typeName} — giá tự tính ${preview}, đang gửi Channex ${PRICE_HORIZON_DAYS} ngày tới.`);
     closeCreator();
   }
 
@@ -986,7 +1235,15 @@ export default function RatesCalendar() {
     const pctError = markupErrorText(v);
     if (pctError) { setMarkupError(pctError); return; }
     if (v === markup.currentPct) return;
+    // AUDIT1269-20261224: chan san/tran/<=0 tren 550 ngay; lech >30% thi hoi xac nhan truoc khi doi %.
+    const validation = validateChannelPct(markup.channelCode, v);
+    if (validation.error) { setMarkupError(validation.error); return; }
     setMarkupSaving(true);
+    if (validation.deviation && !(await askDeviationConfirm(validation.deviation))) {
+      setMarkupSaving(false);
+      setMarkupError("Đã huỷ đổi % lệch lớn — % kênh giữ nguyên.");
+      return;
+    }
     const ok = await setChannelMarkup(markup.channelCode, v);
     setMarkupSaving(false);
     if (ok) closeMarkup();
@@ -1016,17 +1273,18 @@ export default function RatesCalendar() {
       // Anh cu cho hoan tac + mo ta gia cu (1 muc gia duy nhat thi hien so, khac nhau thi ghi "nhieu muc gia").
       const snap = new Map<string, { price: number | undefined; had: boolean }>();
       dates.forEach((d) => {
-        const had = plan.derivedFromId ? overrides[keyOf(plan.id, d)] !== undefined : plan.prices[d] !== undefined;
+        const had = plan.derivedFromId ? overrides[keyOf(plan.id, d)] !== undefined : storedPrices[keyOf(plan.id, d)] !== undefined && storedPrices[keyOf(plan.id, d)] !== null;
         snap.set(d, { price: priceForCell(plan, d), had });
       });
       const oldPrices = [...new Set([...snap.values()].map((c) => c.price))];
       const oldDesc = oldPrices.length === 1 ? (oldPrices[0] !== undefined ? fmt(oldPrices[0]) : "—") : "nhiều mức giá";
-      const restoreSnap = () => {
-        snap.forEach((cell, d) => {
-          if (cell.had && cell.price !== undefined) setPrice(plan.id, d, cell.price);
+      const restoreSnap = async () => {
+        let allOk = true;
+        for (const [d, cell] of snap) {
+          if (cell.had && cell.price !== undefined) { if (!(await setPrice(plan.id, d, cell.price))) allOk = false; }
           else clearPrice(plan.id, d);
-        });
-        showToast("Đã hoàn tác.");
+        }
+        showToast(allOk ? "Đã hoàn tác." : "Hoàn tác chưa trọn — một số giá cũ ngoài khoảng giá an toàn, xem lỗi ở trên.", allOk ? "success" : "error");
       };
       if (v === "") {
         // Xoá giá trong khoảng (goi suy ra thi ve lai gia tu tinh).
@@ -1075,7 +1333,6 @@ export default function RatesCalendar() {
           dates.forEach((d) => { const rr = restrictions[keyOf(plan.id, d)] ?? {}; if (rr.stopSell || rr.minStay != null || rr.maxStay != null || rr.cta || rr.ctd) next[keyOf(plan.id, d)] = null; else delete next[keyOf(plan.id, d)]; }); // AUDIT1222
           return next;
         });
-        markDirty(plan.channelCode);
         queueChannexDates(dates, HOTEL_ID, { ratePlanIds: [plan.id] });
         flashSaved(dates.map((d) => keyOf(plan.id, d)));
         writeAuditLog({
@@ -1089,7 +1346,17 @@ export default function RatesCalendar() {
         return;
       }
       const price = Number(v);
-      if (!Number.isFinite(price) || price < 0) { setQuError("Chỉ nhập số tiền (không âm)."); setQuSaving(false); return; }
+      // AUDIT1269-20261224: chan <=0/duoi san/tren tran; lech >30% o bat ki ngay nao thi hoi xac nhan.
+      const safety = safetyMessage(price, plan.roomTypeId);
+      if (safety) { setQuError(safety); setQuSaving(false); return; }
+      const devEntries = dates
+        .map((d) => ({ date: d, oldPrice: snap.get(d)?.price }))
+        .filter((x): x is { date: string; oldPrice: number } => x.oldPrice !== undefined && needsPriceDeviationConfirm(x.oldPrice, price));
+      if (devEntries.length > 0) {
+        const worst = devEntries.reduce((a, b) => ((priceDeviationPct(a.oldPrice, price) ?? 0) >= (priceDeviationPct(b.oldPrice, price) ?? 0) ? a : b));
+        const ok = await askDeviationConfirm(`Giá ${chName} · ${typeName} lệch hơn ${PRICE_DEVIATION_CONFIRM_PCT}% so với giá hiện tại ở ${devEntries.length}/${dates.length} ngày (lệch nhất ${(priceDeviationPct(worst.oldPrice, price) ?? 0).toFixed(1)}%: ngày ${worst.date.split("-").reverse().join("/")} ${fmt(worst.oldPrice)} → ${fmt(price)} ${currency}). Vẫn lưu giá này cho ${rangeLabel}?`);
+        if (!ok) { setQuError("Đã huỷ lưu giá lệch lớn — giá cũ giữ nguyên."); setQuSaving(false); return; }
+      }
       if (plan.derivedFromId) {
         setOverrides((prev) => {
           const next = { ...prev };
@@ -1116,7 +1383,6 @@ export default function RatesCalendar() {
         dates.forEach((d) => { next[keyOf(plan.id, d)] = price; });
         return next;
       });
-      markDirty(plan.channelCode);
       queueChannexDates(dates, HOTEL_ID, { ratePlanIds: [plan.id] });
       flashSaved(dates.map((d) => keyOf(plan.id, d)));
       writeAuditLog({
@@ -1277,7 +1543,6 @@ export default function RatesCalendar() {
 
   // ---------- toolbar + modals ----------
   function Toolbar() {
-    const dirtyCount = dirtyChannels.size;
     const selCh = CHANNELS.find((c) => c.code === selectedChannel);
     const selPct = selectedChannel === "website" || selectedChannel === "all" ? undefined : channelCurrentPct(selectedChannel);
     return (
@@ -1310,14 +1575,8 @@ export default function RatesCalendar() {
           </span>
           <DatePicker value={startDate} onChange={(v) => v && setStartDate(v)} />
           <span className="ml-auto flex items-center gap-2">
-            {dirtyCount > 0 ? (
-              <>
-                <span className="text-sm text-warning">● {dirtyCount} kênh có thay đổi chưa đẩy lên Channex</span>
-                <button disabled={!canSync} onClick={pushAllToChannex} title={canSync ? "Đẩy thay đổi giá/tồn lên Channex" : "Đẩy Channex cần quyền channels.sync (FO Supervisor trở lên)"} className="cb-btn-primary px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-50">Đẩy lên Channex ngay</button>
-              </>
-            ) : (
-              <span className="text-sm text-success">● Đã đồng bộ Channex</span>
-            )}
+            {/* AUDIT1269-20261224: thay doi tu xep hang Channex khi luu — khong con trang thai/nut day tay gay hieu nham. */}
+            <span className="text-sm text-muted" title="Mỗi lần lưu giá/hạn chế/đóng bán, thay đổi tự vào hàng đợi gửi Channex; xem trạng thái gửi ở trang Kênh bán.">● Thay đổi tự xếp hàng gửi Channex</span>
             {canStopSell && <Link href={`/${HOTEL_ID}/rates/bulk?tab=restrictions&mode=stop_sell&channel=${selectedChannel === "all" ? "website" : selectedChannel}&from=${startDate}&to=${addDays(startDate, WINDOW - 1)}`} className="cb-btn-ghost px-3 py-2 text-sm">Đóng bán</Link>}
             {(canRatesEdit || canStopSell || canBlock) && <Link href={`/${HOTEL_ID}/rates/bulk?channel=${selectedChannel === "all" ? "website" : selectedChannel}&from=${startDate}&to=${addDays(startDate, WINDOW - 1)}`} className="cb-btn-primary inline-flex items-center gap-1.5 px-3 py-2 text-sm">
               <IconZap className="h-4 w-4" /> Cập nhật hàng loạt
@@ -1429,7 +1688,7 @@ export default function RatesCalendar() {
               <div className="absolute right-0 top-full z-40 mt-1 w-72 rounded-xl border border-line bg-surface p-3 text-xs text-ink shadow-card">
                 <div className="mb-2 text-sm font-semibold">Chú thích</div>
                 <p className="py-0.5"><span className="font-semibold">★ Hàng Website</span> — giá bán trên website (có thể cộng % riêng so với giá gốc); các kênh khác tính từ giá gốc + % riêng của từng kênh.</p>
-                <p className="py-0.5"><span className="font-semibold">▲ đen ở góc ô</span> — giá sửa tay (chỉ kênh đó); bấm ô rồi bấm “Xoá giá riêng” để về lại giá tự tính.</p>
+                <p className="py-0.5"><span className="font-semibold">▲ đen ở góc ô</span> — giá sửa tay (chỉ kênh đó); bấm ▲ hoặc ô rồi bấm “Xoá giá riêng” để về lại giá tự tính, hoặc bấm nút “Giá sửa tay” để rà soát/xoá toàn bộ.</p>
                 <p className="py-0.5"><span className="font-semibold text-muted">Hàng xám + chip %</span> — giá tự tính từ giá gốc, bấm ô để sửa tay.</p>
                 <p className="py-0.5"><span className="font-semibold text-primary">— Đặt giá —</span> — kênh chưa có giá, bấm để tạo giá cho kênh đó.</p>
                 <p className="py-0.5"><span className="rounded bg-danger-soft px-1 font-semibold text-danger">Ô cam</span> — đang ngừng bán ngày đó.</p>
@@ -1440,25 +1699,109 @@ export default function RatesCalendar() {
               </div>
             )}
           </div>
+          {/* AUDIT1269-20261224: ra soat toan bo gia sua tay + lich su gia co nguoi lam. */}
+          <button onClick={() => setShowOverrides(true)} className="cb-btn-ghost px-3 py-2 text-sm" title="Xem toàn bộ giá sửa tay đang áp dụng (kể cả ngày ngoài khung đang xem) và xoá về giá tự tính/giá gốc">
+            Giá sửa tay{overrideCellCount > 0 ? ` (${overrideCellCount})` : ""}
+          </button>
           <div className="relative">
-            <button onClick={() => setShowLog((v) => !v)} className="cb-btn-ghost px-3 py-2 text-sm" title="Lịch sử thay đổi giá và hạn chế">
-              Lịch sử {changeLog.length > 0 ? `(${changeLog.length})` : ""}
+            <button onClick={() => { if (!showLog) void loadPriceHistory(); setShowLog((v) => !v); }} className="cb-btn-ghost px-3 py-2 text-sm" title="Lịch sử thay đổi giá — ai sửa, sửa gì, lúc nào">
+              Lịch sử {(historyDb?.length ?? changeLog.length) > 0 ? `(${historyDb?.length ?? changeLog.length})` : ""}
             </button>
             {showLog && (
-              <div className="absolute right-0 top-full z-40 mt-1 w-96 max-w-[90vw] rounded-xl border border-line bg-surface p-3 text-xs text-ink shadow-card">
-                <div className="mb-2 text-sm font-semibold">Lịch sử thay đổi</div>
-                {changeLog.length === 0 ? (
-                  <p className="text-muted">Chưa có thay đổi nào trong phiên này.</p>
+              <div className="absolute right-0 top-full z-40 mt-1 max-h-[70vh] w-[28rem] max-w-[90vw] overflow-y-auto rounded-xl border border-line bg-surface p-3 text-xs text-ink shadow-card">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold">Lịch sử thay đổi giá</span>
+                  <button onClick={() => void loadPriceHistory()} disabled={historyLoading} className="cb-btn-ghost px-2 py-1 text-xs disabled:opacity-50">{historyLoading ? "Đang tải..." : "Tải lại"}</button>
+                </div>
+                {historyDb !== null ? (
+                  historyDb.length === 0 ? (
+                    <p className="text-muted">Chưa có thay đổi giá nào được ghi trong nhật ký của tòa này.</p>
+                  ) : (
+                    historyDb.map((e) => (
+                      <p key={e.id} className="border-t border-[var(--nui-bg)] py-1.5 first:border-t-0">
+                        <span className="font-semibold text-muted">{e.time}</span> · <span className="font-semibold text-ink">{e.actor}</span> — {e.text}
+                      </p>
+                    ))
+                  )
                 ) : (
-                  changeLog.map((e, i) => (
-                    <p key={i} className="border-t border-[var(--nui-bg)] py-1.5 first:border-t-0">
-                      <span className="font-semibold text-muted">{e.time}</span> — {e.text}
-                    </p>
-                  ))
+                  <>
+                    <p className="mb-1 text-muted">Không đọc được nhật ký hệ thống — đang hiện thay đổi trong phiên này.</p>
+                    {changeLog.length === 0 ? (
+                      <p className="text-muted">Chưa có thay đổi nào trong phiên này.</p>
+                    ) : (
+                      changeLog.map((e, i) => (
+                        <p key={i} className="border-t border-[var(--nui-bg)] py-1.5 first:border-t-0">
+                          <span className="font-semibold text-muted">{e.time}</span> · <span className="font-semibold text-ink">{e.actor}</span> — {e.text}
+                        </p>
+                      ))
+                    )}
+                  </>
                 )}
               </div>
             )}
           </div>
+        </div>
+      </div>
+    );
+  }
+
+  // AUDIT1269-20261224: man ra soat gia sua tay — xem het ke ca ngay ngoai khung, xoa tung nhom.
+  function OverridesModal() {
+    if (!showOverrides) return null;
+    const dShort = (d: string) => d.split("-").reverse().join("/");
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-transparent p-4" onClick={() => setShowOverrides(false)}>
+        <div className="my-8 max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-surface p-5 shadow-card" onClick={(e) => e.stopPropagation()}>
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-base font-bold text-ink">Giá sửa tay đang áp dụng ({overrideCellCount} ngày)</div>
+              <p className="mt-1 text-xs text-muted">Các ô giá này không đi theo giá gốc/% kênh nữa. Xoá một dòng để các ngày đó về lại giá tự tính (kênh suy ra) hoặc giá gốc theo giai đoạn (Website); hạn chế đóng bán/min-stay/CTA/CTD của từng ngày vẫn giữ nguyên.</p>
+              {!canRatesEdit && <p className="mt-1 text-xs font-medium text-warning">Vai của bạn chỉ xem — xoá giá sửa tay cần Quản lý tòa/Admin (rates.edit).</p>}
+            </div>
+            <button onClick={() => setShowOverrides(false)} aria-label="Đóng màn rà soát giá sửa tay" className="rounded-lg px-2 py-1 text-lg font-bold text-muted hover:bg-primary-soft">✕</button>
+          </div>
+          {overrideGroups.length === 0 ? (
+            <p className="mt-4 rounded-lg bg-primary-soft px-3 py-2 text-sm text-ink">Không có giá sửa tay nào — mọi ô giá đang đi theo giá gốc/% kênh.</p>
+          ) : (
+            <table className="mt-4 w-full text-sm text-ink">
+              <thead>
+                <tr className="text-left text-xs text-muted">
+                  <th className="py-1 pr-3">Loại phòng · Kênh</th>
+                  <th className="py-1 pr-3">Khoảng ngày</th>
+                  <th className="py-1 pr-3 text-right">Giá sửa tay</th>
+                  <th className="py-1 pr-3 text-right">Giá tự tính/gốc</th>
+                  <th className="py-1"></th>
+                </tr>
+              </thead>
+              <tbody>
+                {overrideGroups.map((g) => {
+                  const chName = CHANNELS.find((c) => c.code === g.channelCode)?.name ?? g.channelCode;
+                  const typeName = roomTypesDb.find((t) => t.id === g.roomTypeId)?.name ?? g.roomTypeId;
+                  const rangeLabel = g.from === g.to ? dShort(g.from) : `${dShort(g.from)} → ${dShort(g.to)}`;
+                  const autoLabel = g.autoMin === undefined ? "—" : g.autoMin === g.autoMax ? fmt(g.autoMin) : `${fmt(g.autoMin)} – ${fmt(g.autoMax ?? g.autoMin)}`;
+                  return (
+                    <tr key={g.key} className="border-t border-[var(--nui-bg)]">
+                      <td className="py-2 pr-3 font-medium">{typeName} · {chName}{g.planName && g.planName !== chName ? <span className="text-muted"> ({g.planName})</span> : null}</td>
+                      <td className="py-2 pr-3">{rangeLabel} <span className="text-muted">({g.dates.length} ngày)</span></td>
+                      <td className="py-2 pr-3 text-right font-semibold tabular-nums">{fmt(g.price)}</td>
+                      <td className="py-2 pr-3 text-right tabular-nums text-muted">{autoLabel}</td>
+                      <td className="py-2 text-right">
+                        <button
+                          disabled={!canRatesEdit || deletingOverride !== null}
+                          onClick={() => void deleteOverrideGroup(g)}
+                          aria-label={`Xoá giá sửa tay ${typeName} ${chName} ${rangeLabel}, về giá tự tính hoặc giá gốc`}
+                          title={canRatesEdit ? "Xoá giá sửa tay của các ngày này" : "Xoá giá sửa tay cần Quản lý tòa/Admin (rates.edit)"}
+                          className="font-semibold text-danger disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {deletingOverride === g.key ? "Đang xoá..." : "Xoá"}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
     );
@@ -1634,8 +1977,11 @@ export default function RatesCalendar() {
         hasChange = /^\d+$/.test(quMinStay.trim()) && ms >= 1 && quDates.some((d) => (restrictions[keyOf(plan.id, d)]?.minStay ?? 1) !== ms);
       }
     }
+    // AUDIT1269-20261224: gia <=0/duoi san/tren tran hien loi ngay + khoa nut Cap nhat.
+    const quPriceNum = quPrice === "" ? undefined : Number(parsePriceInput(quPrice, currency));
+    const quSafetyError = quKind === "price" && quPriceNum !== undefined && Number.isFinite(quPriceNum) ? safetyMessage(quPriceNum, plan.roomTypeId) : null;
     // NOMINUS2-20261217: gia am / so dem am-0 hien loi ngay + khoa nut Cap nhat.
-    const quInvalid = (quKind === "price" ? isNegativeMoneyText(quPrice) : quKind === "min_stay" ? !(/^\d+$/.test(quMinStay.trim()) && Number(quMinStay) >= 1) : false) || quickMinus.minusAttempt; // NOMINUS2-20261217
+    const quInvalid = (quKind === "price" ? isNegativeMoneyText(quPrice) : quKind === "min_stay" ? !(/^\d+$/.test(quMinStay.trim()) && Number(quMinStay) >= 1) : false) || quickMinus.minusAttempt || !!quSafetyError; // NOMINUS2-20261217
     const quDisabled = (quKind === "price" ? !canRatesEdit : !canStopSell) || quSaving || quToEff < quFromEff || !hasChange || quInvalid;
     // So ngay dang ngung ban trong khoang — de hien goi y o tab Ngung ban.
     const stoppedCount = quDates.filter((d) => { const c = closedOn(plan.channelCode, plan.roomTypeId, d); return !!c.ib || c.plan; }).length; // STOPSYN1-20261219
@@ -1649,8 +1995,10 @@ export default function RatesCalendar() {
     const hasOverrideInRange = isDerivedPlan && quDates.length > 0 && quDates.some((d) => overrides[keyOf(plan.id, d)] !== undefined);
     // Goi goc (Website): gia sua tay la gia da luu khac gia goc theo giai doan (hoac co gia ma khong co giai doan nao).
     const basePriceOnDate = !isDerivedPlan ? baseRatePrice(plan.roomTypeId, quick.date) : undefined;
-    const isBaseOverride = !isDerivedPlan && plan.prices[quick.date] !== undefined && plan.prices[quick.date] !== basePriceOnDate;
-    const hasBaseOverrideInRange = !isDerivedPlan && quDates.length > 0 && quDates.some((d) => plan.prices[d] !== undefined && plan.prices[d] !== baseRatePrice(plan.roomTypeId, d));
+    const isBaseOverride = !isDerivedPlan && isManualOverride(plan, quick.date);
+    const hasBaseOverrideInRange = !isDerivedPlan && quDates.length > 0 && quDates.some((d) => isManualOverride(plan, d));
+    const guard = guardForType(plan.roomTypeId); // AUDIT1269-20261224
+    const quDeviationPct = quKind === "price" && quPriceNum !== undefined && currentShownPrice !== undefined ? priceDeviationPct(currentShownPrice, quPriceNum) : null;
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-transparent p-4" onClick={closeQuickUpdate}>
         <div className="w-full max-w-md rounded-xl bg-surface p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
@@ -1776,6 +2124,13 @@ export default function RatesCalendar() {
                 ↩ Xoá giá riêng — {isDerivedPlan ? "về giá tự tính" : "về giá gốc"} ({quDates.length} ngày)
               </button>
             )}
+            {quKind === "price" && (guard.min !== undefined || guard.max !== undefined) && (
+              <p className="text-right text-xs text-muted">Khoảng giá an toàn của {typeName}: {guard.min !== undefined ? `sàn ${fmt(guard.min)}` : "không có sàn"} · {guard.max !== undefined ? `trần ${fmt(guard.max)}` : "không có trần"} {currency}. Giá phải lớn hơn 0 — muốn ngừng bán hãy dùng tab Ngừng bán.</p>
+            )}
+            {quKind === "price" && quSafetyError && <p className="text-sm font-medium text-danger">{quSafetyError}</p>}
+            {quKind === "price" && !quSafetyError && quDeviationPct !== null && quDeviationPct > PRICE_DEVIATION_CONFIRM_PCT && (
+              <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs font-medium text-ink">Giá mới lệch {quDeviationPct.toFixed(1)}% so với giá hiện tại của ngày {quick.date.split("-").reverse().join("/")} — bấm Cập nhật hệ thống sẽ hỏi xác nhận trước khi lưu.</p>
+            )}
             </div>
             {quInvalid && <p className="text-sm font-medium text-danger">{quKind === "price" || quickMinus.minusAttempt ? NEGATIVE_MONEY_ERROR : "Số đêm tối thiểu phải là số nguyên từ 1 trở lên — không được nhập số âm."}</p>}
             {quError && <p className="text-sm font-medium text-danger">{quError}</p>}
@@ -1813,6 +2168,7 @@ export default function RatesCalendar() {
     const previewNow = previewBase
       ? applyFormula(previewBase.price, { id: "now", name: "", kind: "percent", value: markup.currentPct }, currency)
       : undefined;
+    const pctValidation = hasChange ? validateChannelPct(markup.channelCode, newPct) : null; // AUDIT1269-20261224
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-transparent p-4" onClick={closeMarkup}>
         <div className="w-full max-w-md rounded-xl bg-surface p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
@@ -1852,12 +2208,14 @@ export default function RatesCalendar() {
                 {previewNow !== undefined && <> (hiện tại {fmt(previewNow)} với {signedPct(markup.currentPct)})</>}.
               </div>
             )}
-            <p className="text-xs text-muted">Đổi % xong, giá của kênh này tính lại ngay theo % mới cho mọi loại phòng và mọi ngày, rồi gửi lên Channex.</p>
+            {pctValidation?.error && <p className="rounded-lg bg-danger-soft px-3 py-2 text-xs font-medium text-danger">{pctValidation.error}</p>}
+            {pctValidation?.deviation && <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs font-medium text-ink">{pctValidation.deviation} Bấm Xác nhận hệ thống sẽ hỏi lại trước khi áp dụng.</p>}
+            <p className="text-xs text-muted">Đổi % xong, giá của kênh này tính lại ngay theo % mới cho mọi loại phòng và gửi Channex trọn {PRICE_HORIZON_DAYS} ngày tới (ô giá sửa tay giữ nguyên). Giá theo % mới dưới giá sàn/trên giá trần hoặc bằng 0 sẽ bị chặn.</p>
             {(pctError || markupError) && <p className="text-sm font-medium text-danger">{pctError || markupError}</p>}
           </div>
           <div className="mt-5 flex gap-3">
             <button onClick={closeMarkup} className="cb-btn-ghost flex-1 px-4 py-2 text-sm">Huỷ bỏ</button>
-            <button onClick={() => void applyMarkup()} disabled={!canPlans || (mkDisabled)} className="cb-btn-primary flex-1 px-4 py-2 text-sm disabled:opacity-50">{markupSaving ? "Đang lưu..." : "Xác nhận"}</button>
+            <button onClick={() => void applyMarkup()} disabled={!canPlans || mkDisabled || !!pctValidation?.error} className="cb-btn-primary flex-1 px-4 py-2 text-sm disabled:opacity-50">{markupSaving ? "Đang lưu..." : "Xác nhận"}</button>
           </div>
         </div>
       </div>
@@ -1890,7 +2248,8 @@ export default function RatesCalendar() {
         ? previewBase.price
         : undefined;
     const noBase = !webPlan || !previewBase;
-    const canCreate = !creatorSaving && !noBase && (!isOta || pctOk);
+    const pctValidation = pctOk ? validateChannelPct(creator.channelCode, pct, creator.roomTypeId) : null; // AUDIT1269-20261224
+    const canCreate = !creatorSaving && !noBase && (!isOta || pctOk) && !pctValidation?.error;
     const dateShort = creator.date.split("-").reverse().join("/");
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-transparent p-4" onClick={closeCreator}>
@@ -1940,7 +2299,9 @@ export default function RatesCalendar() {
             {noBase && (
               <p className="text-sm font-medium text-danger">Chưa có giá gốc cho {typeName} — nhập giá gốc ở hàng Website trước rồi mới tạo giá cho kênh.</p>
             )}
-            {isOta && <p className="text-xs text-muted">Đổi % ở đây sẽ đổi cho mọi loại phòng của kênh {chName}.</p>}
+            {pctValidation?.error && <p className="rounded-lg bg-danger-soft px-3 py-2 text-xs font-medium text-danger">{pctValidation.error}</p>}
+            {pctValidation?.deviation && <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs font-medium text-ink">{pctValidation.deviation} Bấm Tạo giá hệ thống sẽ hỏi lại trước khi áp dụng.</p>}
+            {isOta && <p className="text-xs text-muted">Đổi % ở đây sẽ đổi cho mọi loại phòng của kênh {chName} và gửi Channex trọn {PRICE_HORIZON_DAYS} ngày tới. Giá theo % dưới giá sàn/trên giá trần hoặc bằng 0 sẽ bị chặn.</p>}
             {(isOta && pctError) || creatorError ? <p className="text-sm font-medium text-danger">{isOta && pctError ? pctError : creatorError}</p> : null}
           </div>
           <div className="mt-5 flex gap-3">
@@ -1971,10 +2332,8 @@ export default function RatesCalendar() {
     const r = plan ? restrictions[keyOf(plan.id, date)] : undefined;
     const isEditing = !!plan && editing?.planId === plan.id && editing?.date === date;
     const price = plan ? priceForCell(plan, date) : undefined;
-    // Gia sua tay: goi suy ra thi co dong trong overrides; goi goc thi gia da luu khac gia goc theo giai doan.
-    const isOverride = !!plan && (plan.derivedFromId
-      ? overrides[keyOf(plan.id, date)] !== undefined
-      : plan.prices[date] !== undefined && plan.prices[date] !== baseRatePrice(plan.roomTypeId, date));
+    // Gia sua tay: dinh nghia dung chung isManualOverride (khop popup + man ra soat).
+    const isOverride = !!plan && isManualOverride(plan, date);
     const derivedPct = plan?.derivedFromId ? getFormula(plan.formulaId)?.value : undefined;
     const ib = inventoryBlockOn(invBlocks, channelCode, typeId, date);
     const webPlan = channelCode === "website" ? undefined : standardPlanFor("website", typeId);
@@ -1993,6 +2352,8 @@ export default function RatesCalendar() {
 
     if (isEditing && plan) {
       const hasValue = plan.derivedFromId ? isOverride : plan.prices[date] !== undefined;
+      const editNum = editValue.trim() === "" ? undefined : Number(parsePriceInput(editValue, currency));
+      const editSafety = editNum !== undefined && Number.isFinite(editNum) ? safetyMessage(editNum, plan.roomTypeId) : null; // AUDIT1269-20261224
       return (
         <div key={date} className="border-b border-l border-[var(--nui-bg)] bg-surface px-1 py-1 text-center outline outline-2 -outline-offset-2 outline-primary">
           <input disabled={!canRatesEdit} onPaste={cellMinus.paste} onBeforeInput={cellMinus.beforeInput} onDrop={cellMinus.drop} onInput={cellMinus.input}
@@ -2008,11 +2369,11 @@ export default function RatesCalendar() {
               else if (e.key === "Escape") cancelEdit();
               else if (e.key === "Tab") { e.preventDefault(); commitEdit(true); }
             }}
-            aria-invalid={!!editError || cellMinus.minusAttempt || isNegativeMoneyText(editValue)}
-            className={`w-full rounded-md border px-1 py-1 text-center text-sm font-semibold tabular-nums text-ink outline-none ${editError || cellMinus.minusAttempt || isNegativeMoneyText(editValue) ? "border-danger" : "border-primary"}`}
+            aria-invalid={!!editError || !!editSafety || cellMinus.minusAttempt || isNegativeMoneyText(editValue)}
+            className={`w-full rounded-md border px-1 py-1 text-center text-sm font-semibold tabular-nums text-ink outline-none ${editError || editSafety || cellMinus.minusAttempt || isNegativeMoneyText(editValue) ? "border-danger" : "border-primary"}`}
           />
           {price !== undefined && <div className="mt-0.5 text-[10px] text-muted">Giá cũ: {fmt(price)}</div>}
-          {(editError || cellMinus.minusAttempt || isNegativeMoneyText(editValue)) && <div className="mt-0.5 text-[10px] font-medium text-danger">{editError || NEGATIVE_MONEY_ERROR}</div>}
+          {(editError || editSafety || cellMinus.minusAttempt || isNegativeMoneyText(editValue)) && <div className="mt-0.5 text-[10px] font-medium text-danger">{editError || editSafety || NEGATIVE_MONEY_ERROR}</div>}
           {hasValue && (
             <button disabled={!canRatesEdit}
               onMouseDown={(e) => e.preventDefault()}
@@ -2045,8 +2406,16 @@ export default function RatesCalendar() {
               : undefined
         }
       >
-        {isOverride && !ib && !r?.stopSell && (
-          <span className="absolute right-1 top-1 text-[9px] leading-none text-ink" title="Giá sửa tay">▲</span>
+        {isOverride && plan && (
+          <button
+            type="button"
+            onClick={(e) => { e.stopPropagation(); void openQuickUpdate(channelCode, typeId, date); }}
+            aria-label={`Giá sửa tay ${price !== undefined ? fmt(price) : ""} ${currency} ngày ${date.split("-").reverse().join("/")} — bấm để xem, sửa hoặc xoá về giá tự tính`}
+            className="absolute right-0.5 top-0.5 rounded px-0.5 text-[9px] leading-none text-ink hover:bg-primary-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+            title="Giá sửa tay — bấm để xem, sửa hoặc xoá về giá tự tính"
+          >
+            ▲
+          </button>
         )}
         {ib ? (
           <div className="text-[11px] font-semibold text-muted">
@@ -2091,6 +2460,9 @@ export default function RatesCalendar() {
     if (targets.length === 0) return false;
     const oldPct = getFormula(targets[0].formulaId)?.value ?? 0;
     if (oldPct === pct) return true;
+    // AUDIT1269-20261224: chan cuoi san/tran/<=0 tren 550 ngay (xac nhan lech da hoi o noi goi).
+    const validation = validateChannelPct(channelCode, pct);
+    if (validation.error) { setDbError(validation.error); return false; }
     const ids = targets.map((p) => p.id);
     const { error } = await supabase.from("rate_plans").update({ formula_id: formulaId ?? null }).in("id", ids);
     if (error) {
@@ -2098,8 +2470,8 @@ export default function RatesCalendar() {
       return false;
     }
     setPlans((prev) => prev.map((p) => (ids.includes(p.id) ? { ...p, formulaId } : p)));
-    markDirty(channelCode);
-    queueChannexDates(days, HOTEL_ID, { ratePlanIds: ids });
+    // AUDIT1269-20261224: doi % anh huong moi ngay tuong lai — xep hang tron 550 ngay, khong chi 14 ngay dang xem.
+    queueChannexDates(horizonDates(todayStr), HOTEL_ID, { ratePlanIds: ids });
     const chName = CHANNELS.find((c) => c.code === channelCode)?.name ?? channelCode;
     await writeAuditLog({
       hotelId: HOTEL_ID,
@@ -2111,7 +2483,7 @@ export default function RatesCalendar() {
       details: { channelCode, oldPct, newPct: pct },
     });
     logChange(`Đổi % cộng thêm kênh ${chName}: ${oldPct}% → ${pct}%`);
-    showToast(`Đã đổi % cộng thêm kênh ${chName} thành ${pct}% — giá kênh đã tính lại, đang gửi lên Channex.`);
+    showToast(`Đã đổi % cộng thêm kênh ${chName} thành ${pct}% — giá kênh đã tính lại, đang gửi Channex ${PRICE_HORIZON_DAYS} ngày tới.`);
     return true;
   }
 
@@ -2137,7 +2509,6 @@ export default function RatesCalendar() {
                 {formulaPct !== undefined ? signedPct(formulaPct) : "±0%"}
               </button>
             )}
-            {dirtyChannels.has(channelCode) && <span className="text-warning" title="Có thay đổi chưa đẩy lên Channex">●</span>}
           </div>
         </div>
         {days.map((date) => renderPriceCell(plan, date, channelCode, typeId))}
@@ -2371,7 +2742,6 @@ export default function RatesCalendar() {
               {pct !== undefined ? signedPct(pct) : "±0%"}
             </button>
           )}
-          {dirtyChannels.has(channelCode) && <span className="text-warning" title="Có thay đổi chưa đẩy lên Channex">●</span>}
           {!isBase && (
             <span className="text-xs text-muted">
               Giá tự tính từ giá gốc {pct !== undefined ? signedPct(pct) : "±0%"}{pricingReadOnly ? " — vai của bạn chỉ xem." : " — bấm ô để đặt giá riêng."}
@@ -2473,10 +2843,19 @@ export default function RatesCalendar() {
       )}
 
       {InvModal()}
+      {OverridesModal()}
       {RestrictionPopover()}
       {QuickUpdateModal()}
       {MarkupModal()}
       {CreateRateModal()}
+      {deviationConfirm && (
+        <ConfirmDialog
+          message={deviationConfirm.message}
+          confirmLabel="Vẫn lưu"
+          onConfirm={() => answerDeviation(true)}
+          onCancel={() => answerDeviation(false)}
+        />
+      )}
     </div>
   );
 }

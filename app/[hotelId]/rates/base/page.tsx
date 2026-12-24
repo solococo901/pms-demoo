@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1269-20261224 — luu/xoa gia goc tu xep 550 ngay, chan gia <=0/san-tran, xac nhan lech >30%, nhac phu gia, ra soat gia sua tay.
 // AUDIT1257-20261223 — vai chi xem (Ke toan/FO): banner giai thich + nut Xac nhan disabled co ly do, khong de o gia disabled im lang.
 // AUDIT1256-20261223 — Gia goc/giai doan/gia san-tran can rates.plans (Quan ly toa/Admin); FO/Supervisor chi xem.
 // NOMINUS3-20261217 — thu nhap dau tru o gia goc/gia san-tran thi o do + khoa luu toi khi xoa trong o.
@@ -24,6 +25,8 @@ import { resolvePlanPrice, type RatePlan } from "@/lib/mock-data";
 import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
 import { DatePicker } from "@/components/DatePicker";
+import ConfirmDialog from "@/components/ConfirmDialog"; // AUDIT1269-20261224
+import { PRICE_HORIZON_DAYS, baseCoverage, horizonDates, needsPriceDeviationConfirm, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1269-20261224
 import { formatMoney } from "@/lib/money";
 import { NEGATIVE_MONEY_ERROR, formatMoneyInput, isNegativeMoneyText, moneyInputText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS3-20261217
 
@@ -31,6 +34,8 @@ const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
 type RoomType = { id: string; name: string; code?: string | null; minPrice?: number; maxPrice?: number };
 type Period = { id: string; roomTypeId: string; from: string; to: string; price: number };
+// AUDIT1269-20261224: gia sua tay (rate_prices.price khac null) dang thang cong thuc.
+type OverrideRow = { planId: string; date: string; price: number; minStay: number | null; maxStay: number | null; stopSell: boolean | null; cta: boolean | null; ctd: boolean | null };
 
 const p2 = (n: number) => String(n).padStart(2, "0");
 const todayStr = () => {
@@ -54,6 +59,7 @@ const fmtDate = (s: string) => {
   const [y, m, d] = s.split("-");
   return `${d}/${m}`;
 };
+const fmtDateFull = (s: string) => { const [y, m, d] = s.split("-"); return `${d}/${m}/${y}`; }; // AUDIT1269-20261224
 // Gia goc cua 1 loai phong vao 1 ngay: giai doan nao chua ngay do thi lay
 // gia cua no, khong co giai doan nao thi mac dinh la 0.
 const priceOn = (periods: Period[], roomTypeId: string, date: string) => {
@@ -80,6 +86,9 @@ export default function BaseRatePage() {
   const { showToast } = useToast();
   const [err, setErr] = useState("");
   const [plans, setPlans] = useState<RatePlan[]>([]);
+  const [overrides, setOverrides] = useState<OverrideRow[]>([]); // AUDIT1269-20261224
+  const [deletingOverride, setDeletingOverride] = useState(""); // AUDIT1269-20261224
+  const [confirmReq, setConfirmReq] = useState<{ message: string; onConfirm: () => void } | null>(null); // AUDIT1269-20261224
   // Khoang gia an toan theo tung loai phong (room_types.min_price/max_price).
   const [guards, setGuards] = useState<Record<string, { min?: number; max?: number }>>({});
   const [guardTexts, setGuardTexts] = useState<Record<string, { min?: string; max?: string }>>({}); // NOMINUS3-20261217: text gia san/tran dang go (khong co dau tru)
@@ -152,7 +161,7 @@ export default function BaseRatePage() {
     setPeriods(list);
     setSaved(list);
     setDeletedIds([]);
-    setPlans(((plRes.data ?? []) as { id: string; channel_code: string; room_type_id: string; name: string; cancellation_policy: string; public_name: string | null; meal_plan: string | null; base_occupancy: number | null; extra_adult_fee: number | null; extra_child_fee: number | null; derived_from_id: string | null; formula_id: string | null }[]).map((row) => ({
+    const planList = ((plRes.data ?? []) as { id: string; channel_code: string; room_type_id: string; name: string; cancellation_policy: string; public_name: string | null; meal_plan: string | null; base_occupancy: number | null; extra_adult_fee: number | null; extra_child_fee: number | null; derived_from_id: string | null; formula_id: string | null }[]).map((row) => ({
       id: row.id,
       channelCode: row.channel_code,
       roomTypeId: row.room_type_id,
@@ -166,7 +175,25 @@ export default function BaseRatePage() {
       extraChildFee: row.extra_child_fee ?? undefined,
       derivedFromId: row.derived_from_id ?? undefined,
       formulaId: row.formula_id ?? undefined,
-    })));
+    }));
+    setPlans(planList);
+    // AUDIT1269-20261224: nap gia sua tay tu hom nay de ra soat/xoa ve cong thuc (phan trang 1000).
+    const overrideRows: OverrideRow[] = [];
+    let overrideError: string | null = null;
+    if (planList.length > 0) {
+      for (let from = 0; ; from += 1000) {
+        const { data: page, error } = await supabase.from("rate_prices")
+          .select("rate_plan_id, date, price, min_stay, max_stay, stop_sell, cta, ctd")
+          .in("rate_plan_id", planList.map((pl) => pl.id)).gte("date", todayStr()).not("price", "is", null)
+          .order("date").order("rate_plan_id").range(from, from + 999);
+        if (error) { overrideError = error.message; break; }
+        overrideRows.push(...((page ?? []) as { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null; stop_sell: boolean | null; cta: boolean | null; ctd: boolean | null }[])
+          .map((r) => ({ planId: r.rate_plan_id, date: r.date, price: Number(r.price), minStay: r.min_stay, maxStay: r.max_stay, stopSell: r.stop_sell, cta: r.cta, ctd: r.ctd })));
+        if (!page || page.length < 1000) break;
+      }
+    }
+    setOverrides(overrideRows);
+    if (overrideError) setErr("Không tải được danh sách giá sửa tay: " + overrideError);
     if (!silent) setLoading(false);
   }
 
@@ -186,7 +213,8 @@ export default function BaseRatePage() {
     if (addTo < addFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
     const price = Number(parsePriceInput(addPrice, currency));
     if (addMinus.minusAttempt || isNegativeMoneyText(addPrice)) { setErr(NEGATIVE_MONEY_ERROR); return; } // NOMINUS3-20261217
-    if (!addPrice || price < 0) { setErr("Nhập giá cho giai đoạn (số tiền, tối thiểu 0)."); return; }
+    const addSafety = !addPrice ? "Nhập giá cho giai đoạn." : priceSafetyError(price, guards[typeId]); // AUDIT1269-20261224: chan <=0 + san/tran
+    if (addSafety) { setErr(addSafety); return; }
     // Chan giai doan trung nhau cua cung loai phong.
     const overlap = periods.some((p) => p.roomTypeId === typeId && !(addTo < p.from || addFrom > p.to));
     if (overlap) { setErr("Giai đoạn này trùng với 1 giai đoạn đã có của loại phòng này."); return; }
@@ -214,7 +242,8 @@ export default function BaseRatePage() {
     if (editTo < editFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
     const price = Number(parsePriceInput(editPrice, currency));
     if (editMinus.minusAttempt || isNegativeMoneyText(editPrice)) { setErr(NEGATIVE_MONEY_ERROR); return; } // NOMINUS3-20261217
-    if (!editPrice || price < 0) { setErr("Nhập giá cho giai đoạn (số tiền, tối thiểu 0)."); return; }
+    const editSafety = !editPrice ? "Nhập giá cho giai đoạn." : priceSafetyError(price, guards[typeId]); // AUDIT1269-20261224: chan <=0 + san/tran
+    if (editSafety) { setErr(editSafety); return; }
     // Chan trung ngay voi giai doan KHAC cua cung loai phong (tru chinh no).
     const overlap = periods.some((p) => p.roomTypeId === typeId && p.id !== editId && !(editTo < p.from || editFrom > p.to));
     if (overlap) { setErr("Giai đoạn này trùng với 1 giai đoạn đã có của loại phòng này."); return; }
@@ -290,7 +319,7 @@ export default function BaseRatePage() {
         }
         if (clearError) break;
         const toDelete: string[] = [];
-        const toUpdate: { rate_plan_id: string; date: string; price: number; min_stay: number | null; max_stay: number | null; stop_sell: boolean; cta: boolean; ctd: boolean }[] = [];
+        const toUpdate: { rate_plan_id: string; date: string; price: number | null; min_stay: number | null; max_stay: number | null; stop_sell: boolean; cta: boolean; ctd: boolean }[] = []; // AUDIT1269-20261224
         for (const row of rows) {
           if (!inRange(row.date)) continue;
           const hasRestriction = row.min_stay != null || row.max_stay != null || !!row.stop_sell || !!row.cta || !!row.ctd;
@@ -299,7 +328,8 @@ export default function BaseRatePage() {
           } else {
             // Cot price NOT NULL nen khong xoa duoc dong co han che — ghi de
             // gia thanh gia tu tinh moi (gia goc + %), giu nguyen han che.
-            const newPrice = resolvePlanPrice(plan, row.date, plans, undefined, periods, currency) ?? 0;
+            const formulaPrice = resolvePlanPrice(plan, row.date, plans, undefined, periods, currency);
+            const newPrice = formulaPrice !== undefined && formulaPrice > 0 ? formulaPrice : null; // AUDIT1269-20261224: khong ghi gia 0, de null tinh lai
             toUpdate.push({ rate_plan_id: row.rate_plan_id, date: row.date, price: newPrice, min_stay: row.min_stay, max_stay: row.max_stay, stop_sell: !!row.stop_sell, cta: !!row.cta, ctd: !!row.ctd });
           }
         }
@@ -338,7 +368,39 @@ export default function BaseRatePage() {
     return { cleared, kept, error: clearError };
   }
 
-  async function confirmSave() {
+  // AUDIT1269-20261224: xoa 1 gia sua tay -> ngay do ve gia cong thuc (giu han che neu co).
+  function askDeleteOverride(row: OverrideRow) {
+    if (!canPlans) { setErr("Xoá giá sửa tay cần Quản lý tòa/Admin (rates.plans)."); return; }
+    const plan = plans.find((pl) => pl.id === row.planId);
+    const formula = plan ? resolvePlanPrice(plan, row.date, plans, undefined, saved, currency) : undefined;
+    setConfirmReq({
+      message: `Xoá giá sửa tay ${fmt(row.price)} ${currency} của ${plan?.name ?? row.planId} (${plan?.channelCode ?? ""}) ngày ${fmtDateFull(row.date)}?\nNgày này sẽ về giá công thức${formula !== undefined ? ` ${fmt(formula)} ${currency}` : " (chưa có giá gốc cho ngày này)"} và được xếp hàng đồng bộ Channex.`,
+      onConfirm: () => { setConfirmReq(null); void deleteOverride(row); },
+    });
+  }
+  async function deleteOverride(row: OverrideRow) {
+    if (!canPlans || deletingOverride) return;
+    const plan = plans.find((pl) => pl.id === row.planId);
+    const formula = plan ? resolvePlanPrice(plan, row.date, plans, undefined, saved, currency) : undefined;
+    const hasRestriction = row.minStay != null || row.maxStay != null || !!row.stopSell || !!row.cta || !!row.ctd;
+    setDeletingOverride(`${row.planId}|${row.date}`);
+    setErr("");
+    const { error } = hasRestriction
+      ? await supabase.from("rate_prices").upsert({ rate_plan_id: row.planId, date: row.date, price: null, min_stay: row.minStay, max_stay: row.maxStay, stop_sell: !!row.stopSell, cta: !!row.cta, ctd: !!row.ctd }, { onConflict: "rate_plan_id,date" })
+      : await supabase.from("rate_prices").delete().eq("rate_plan_id", row.planId).eq("date", row.date);
+    setDeletingOverride("");
+    if (error) { setErr("Không xoá được giá sửa tay: " + error.message); return; }
+    setOverrides((prev) => prev.filter((x) => !(x.planId === row.planId && x.date === row.date)));
+    queueChannexDates([row.date], HOTEL_ID, plan ? { roomTypeIds: [plan.roomTypeId] } : undefined);
+    await writeAuditLog({
+      hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: plan?.roomTypeId ?? row.planId,
+      summary: `Xoá giá sửa tay ${plan?.name ?? row.planId} ngày ${fmtDateFull(row.date)}: ${fmt(row.price)} -> ${formula !== undefined ? fmt(formula) : "chưa có giá gốc"} ${currency} (về công thức)`,
+      details: { roomTypeId: plan?.roomTypeId ?? null, ratePlanId: row.planId, channel: plan?.channelCode ?? null, date: row.date, overridePrice: row.price, formulaPrice: formula ?? null, keptRestriction: hasRestriction, queuedDates: [row.date] },
+    });
+    showToast(`Đã xoá giá sửa tay ngày ${fmtDateFull(row.date)} — ngày này về giá công thức.`);
+  }
+
+  async function confirmSave(confirmedDeviation = false) {
     if (!canPlans) { setErr("Sửa giá gốc cần Quản lý tòa/Admin (rates.plans)."); return; }
     // Cho phep chay rieng khi chi tick o "Ap dung cho ca cac ngay da sua
     // tay" ma khong sua giai doan nao (truoc day nut Xac nhan mo vi dirty
@@ -359,6 +421,21 @@ export default function BaseRatePage() {
         return;
       }
     }
+    // AUDIT1269-20261224: san/tran <=0 va moi gia giai doan <=0/ngoai san-tran deu chan truoc khi luu.
+    for (const tid of Object.keys(guards)) {
+      const g = guards[tid];
+      if ((g.min !== undefined && g.min <= 0) || (g.max !== undefined && g.max <= 0)) {
+        setErr(`Giá sàn/giá trần của loại "${types.find((t) => t.id === tid)?.name ?? tid}" phải lớn hơn 0 (hoặc để trống nếu không giới hạn).`);
+        setSaving(false); return;
+      }
+    }
+    for (const p of periods) {
+      const safety = priceSafetyError(p.price, guards[p.roomTypeId]);
+      if (safety) {
+        setErr(`"${types.find((t) => t.id === p.roomTypeId)?.name ?? p.roomTypeId}" ${fmtDate(p.from)} – ${fmtDate(p.to)}: ${safety} Giá hiện tại ${fmt(p.price)} ${currency}.`);
+        setSaving(false); return;
+      }
+    }
     const changedGuardIds = Object.keys(guards).filter((tid) => JSON.stringify(guards[tid]) !== JSON.stringify(savedGuards[tid]));
     for (const tid of changedGuardIds) {
       const g = guards[tid];
@@ -373,6 +450,35 @@ export default function BaseRatePage() {
     // Giai doan da luu nhung bi sua (doi ngay/gia) — doi chieu voi ban da luu.
     const edited = periods.filter((p) => !p.id.startsWith("tmp-") && saved.some((s) => s.id === p.id && (s.from !== p.from || s.to !== p.to || s.price !== p.price)));
     const editedOld = saved.filter((s) => edited.some((p) => p.id === s.id));
+    // AUDIT1269-20261224: lech >30% so gia cu (sua giai doan, them giai doan de len gia cu, doi san/tran) phai xac nhan rieng.
+    if (!confirmedDeviation) {
+      const deviations: string[] = [];
+      for (const p of edited) {
+        const old = saved.find((x) => x.id === p.id);
+        if (old && needsPriceDeviationConfirm(old.price, p.price))
+          deviations.push(`"${types.find((t) => t.id === p.roomTypeId)?.name ?? p.roomTypeId}" ${fmtDate(p.from)} – ${fmtDate(p.to)}: ${fmt(old.price)} -> ${fmt(p.price)} ${currency} (lệch ${Math.round(priceDeviationPct(old.price, p.price) ?? 0)}%)`);
+      }
+      for (const p of news) {
+        const oldPrice = priceOn(saved, p.roomTypeId, p.from);
+        if (oldPrice > 0 && needsPriceDeviationConfirm(oldPrice, p.price))
+          deviations.push(`"${types.find((t) => t.id === p.roomTypeId)?.name ?? p.roomTypeId}" giai đoạn mới ${fmtDate(p.from)} – ${fmtDate(p.to)}: ${fmt(oldPrice)} -> ${fmt(p.price)} ${currency} (lệch ${Math.round(priceDeviationPct(oldPrice, p.price) ?? 0)}%)`);
+      }
+      for (const tid of changedGuardIds) {
+        const oldG = savedGuards[tid] ?? {}; const newG = guards[tid];
+        if (oldG.min !== undefined && newG.min !== undefined && needsPriceDeviationConfirm(oldG.min, newG.min))
+          deviations.push(`Giá sàn "${types.find((t) => t.id === tid)?.name ?? tid}": ${fmt(oldG.min)} -> ${fmt(newG.min)} ${currency}`);
+        if (oldG.max !== undefined && newG.max !== undefined && needsPriceDeviationConfirm(oldG.max, newG.max))
+          deviations.push(`Giá trần "${types.find((t) => t.id === tid)?.name ?? tid}": ${fmt(oldG.max)} -> ${fmt(newG.max)} ${currency}`);
+      }
+      if (deviations.length > 0) {
+        setSaving(false);
+        setConfirmReq({
+          message: `Giá lệch hơn 30% so với giá cũ:\n${deviations.join("\n")}\n\nVẫn lưu và xếp hàng đồng bộ ${PRICE_HORIZON_DAYS} ngày tới?`,
+          onConfirm: () => { setConfirmReq(null); void confirmSave(true); },
+        });
+        return;
+      }
+    }
     if (deletedIds.length > 0) {
       const { error } = await supabase.from("base_rate_periods").delete().in("id", deletedIds).eq("hotel_id", HOTEL_ID).eq("account_id", ACCOUNT_ID);
       if (error) { setErr("Không xoá được giai đoạn: " + error.message); setSaving(false); return; }
@@ -410,6 +516,26 @@ export default function BaseRatePage() {
       kept = res.kept;
       clearError = res.error;
     }
+    // AUDIT1269-20261224: MOI luu/xoa gia goc (khong chi khi tick xoa sua tay) tu xep hang 550 ngay cua loai phong bi anh huong.
+    const affectedTypeIds = [...new Set([...news, ...edited, ...deletedPeriods].map((p) => p.roomTypeId).concat(changedGuardIds))];
+    const horizon = horizonDates(todayStr());
+    if (affectedTypeIds.length > 0) queueChannexDates(horizon, HOTEL_ID, { roomTypeIds: affectedTypeIds });
+    else if (clearOverrides) queueChannexDates(horizon, HOTEL_ID, { roomTypeIds: types.map((t) => t.id) });
+    // AUDIT1269-20261224: audit actor do writeAuditLog tu ghi; details du cu/moi + pham vi xep hang.
+    for (const tid of (affectedTypeIds.length > 0 ? affectedTypeIds : clearOverrides ? types.map((t) => t.id) : [])) {
+      await writeAuditLog({
+        hotelId: HOTEL_ID, accountId: ACCOUNT_ID, action: "price_updated", entityType: "rate_price", entityId: tid,
+        summary: `Lưu giá gốc ${types.find((t) => t.id === tid)?.name ?? tid}: ${news.filter((p) => p.roomTypeId === tid).length} mới, ${edited.filter((p) => p.roomTypeId === tid).length} sửa, ${deletedPeriods.filter((p) => p.roomTypeId === tid).length} xoá${changedGuardIds.includes(tid) ? ", đổi giá sàn/trần" : ""}; xếp hàng ${PRICE_HORIZON_DAYS} ngày`,
+        details: {
+          roomTypeId: tid, horizonDays: PRICE_HORIZON_DAYS, queuedFrom: horizon[0], queuedTo: horizon[horizon.length - 1],
+          newPeriods: news.filter((p) => p.roomTypeId === tid).map((p) => ({ from: p.from, to: p.to, price: p.price })),
+          editedPeriods: edited.filter((p) => p.roomTypeId === tid).map((p) => { const o = saved.find((x) => x.id === p.id); return { id: p.id, old: o ? { from: o.from, to: o.to, price: o.price } : null, next: { from: p.from, to: p.to, price: p.price } }; }),
+          deletedPeriods: deletedPeriods.filter((p) => p.roomTypeId === tid).map((p) => ({ id: p.id, from: p.from, to: p.to, price: p.price })),
+          guard: changedGuardIds.includes(tid) ? { old: savedGuards[tid] ?? {}, next: guards[tid] } : null,
+          clearOverrides, clearedOverrides: cleared, keptRestrictionDays: kept, clearOverridesError: clearError,
+        },
+      });
+    }
     await loadAll(true);
     setSaving(false);
     setClearOverrides(false);
@@ -420,8 +546,8 @@ export default function BaseRatePage() {
     if (deletedIds.length > 0) parts.push(`${deletedIds.length} giai đoạn đã xoá`);
     if (changedGuardIds.length > 0) parts.push(`khoảng giá an toàn cho ${changedGuardIds.length} loại phòng`);
     let toast = parts.length > 0
-      ? `Đã lưu thay đổi giá gốc (${parts.join(", ")}). Lịch giá và giá kênh OTA sẽ tự cập nhật.`
-      : "Đã áp dụng giá gốc hiện tại. Lịch giá và giá kênh OTA sẽ tự cập nhật.";
+      ? `Đã lưu thay đổi giá gốc (${parts.join(", ")}). Đã xếp hàng đồng bộ ${PRICE_HORIZON_DAYS} ngày tới cho loại phòng bị ảnh hưởng.`
+      : `Đã áp dụng giá gốc hiện tại. Đã xếp hàng đồng bộ ${PRICE_HORIZON_DAYS} ngày tới.`;
     if (clearOverrides) {
       if (clearError) toast += " Xoá giá sửa tay chưa xong — xem lỗi ở trên.";
       else {
@@ -441,6 +567,9 @@ export default function BaseRatePage() {
   const activePeriod = activeList.find((p) => p.from <= viewDate && viewDate <= p.to);
   const activeEditing = editId ? activeList.find((p) => p.id === editId) ?? null : null;
   const guard = activeType ? (guards[activeType.id] ?? {}) : {};
+  // AUDIT1269-20261224: phu gia cuon 550 ngay tung loai phong + sua tay cua tab dang xem.
+  const coverage = types.map((t) => ({ type: t, ...baseCoverage(periods, t.id, todayStr()) }));
+  const activeOverrides = activeType ? overrides.filter((o) => plans.find((pl) => pl.id === o.planId)?.roomTypeId === activeType.id) : [];
 
   if (loading) {
     return (
@@ -462,7 +591,7 @@ export default function BaseRatePage() {
         </div>
         <div className="flex flex-col items-end gap-1.5">
           <button
-            onClick={confirmSave}
+            onClick={() => void confirmSave()}
             disabled={!canPlans || ((!dirty && !clearOverrides) || saving || guardMinus.minusAttempt || addMinus.minusAttempt || editMinus.minusAttempt)}
             className="cb-btn-primary px-5 py-2.5 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50"
             title={plansReadOnly ? "Chỉ xem giá gốc — sửa cần Quản lý tòa/Admin (rates.plans)" : dirty || clearOverrides ? "Lưu các thay đổi vào cơ sở dữ liệu" : "Chưa có thay đổi nào để lưu"}
@@ -499,6 +628,16 @@ export default function BaseRatePage() {
         </div>
       )}
 
+      {coverage.some((c) => !c.ok) && (
+        <div className="mt-4 rounded-xl border border-warning/40 bg-warning-soft px-4 py-3 text-sm text-ink">
+          <b>Nhắc phủ giá {PRICE_HORIZON_DAYS} ngày tới:</b>
+          <ul className="mt-1 list-disc pl-5">
+            {coverage.filter((c) => !c.ok).map((c) => (
+              <li key={c.type.id}>{c.type.name}: đã phủ {c.coveredDays}/{PRICE_HORIZON_DAYS} ngày{c.coveredUntil ? ` (tới ${fmtDateFull(c.coveredUntil)})` : " (chưa có giá từ hôm nay)"} — còn thiếu {c.missingDays} ngày, cần bổ sung giai đoạn tới {fmtDateFull(c.horizonEnd)}.</li>
+            ))}
+          </ul>
+        </div>
+      )}
       <div className="mt-5 flex flex-wrap items-center gap-2 text-sm text-ink">
         <span className="font-semibold">Xem ngày</span>
         <DatePicker value={viewDate} onChange={(v) => setViewDate(v || todayStr())} />
@@ -662,6 +801,50 @@ export default function BaseRatePage() {
         </>
       ) : null}
 
+      {activeType && (
+        <div className="mt-4 overflow-hidden rounded-xl border border-line bg-surface shadow-card">
+          <div className="border-b border-[var(--nui-bg)] px-4 py-3">
+            <span className="text-[15px] font-bold text-ink">Giá sửa tay đang thắng công thức — {activeType.name}</span>
+            <span className="ml-2 text-xs text-[var(--cb-muted)]">{activeOverrides.length} ngày từ hôm nay. Xoá 1 dòng để ngày đó về giá công thức (giá gốc + % kênh).</span>
+          </div>
+          {activeOverrides.length === 0 ? (
+            <p className="px-4 py-3 text-sm text-[var(--cb-muted)]">Không có giá sửa tay nào từ hôm nay cho loại phòng này.</p>
+          ) : (
+            <div className="max-h-96 overflow-y-auto">
+            <table className="w-full text-sm text-ink">
+              <thead><tr className="text-left text-xs text-[var(--cb-muted)]">
+                <th className="px-4 py-2 font-semibold">Ngày</th><th className="px-4 py-2 font-semibold">Gói / kênh</th>
+                <th className="px-4 py-2 text-right font-semibold">Giá sửa tay</th><th className="px-4 py-2 text-right font-semibold">Giá công thức</th>
+                <th className="px-4 py-2 text-right font-semibold">Lệch</th><th className="w-40 px-4 py-2"></th>
+              </tr></thead>
+              <tbody>
+                {activeOverrides.map((o) => {
+                  const plan = plans.find((pl) => pl.id === o.planId);
+                  const formula = plan ? resolvePlanPrice(plan, o.date, plans, undefined, saved, currency) : undefined;
+                  const dev = formula !== undefined ? priceDeviationPct(formula, o.price) : null;
+                  const key = `${o.planId}|${o.date}`;
+                  return (
+                    <tr key={key} className="border-t border-[var(--nui-bg)]">
+                      <td className="px-4 py-2.5 tabular-nums">{fmtDateFull(o.date)}</td>
+                      <td className="px-4 py-2.5">{plan?.name ?? o.planId} <span className="text-xs text-[var(--cb-muted)]">({plan?.channelCode ?? ""})</span></td>
+                      <td className="px-4 py-2.5 text-right font-semibold tabular-nums">{fmt(o.price)}</td>
+                      <td className="px-4 py-2.5 text-right tabular-nums">{formula !== undefined ? fmt(formula) : "Chưa có giá gốc"}</td>
+                      <td className="px-4 py-2.5 text-right tabular-nums">{dev === null ? "—" : `${Math.round(dev)}%`}</td>
+                      <td className="px-4 py-2.5 text-right">
+                        <button disabled={!canPlans || deletingOverride === key} onClick={() => askDeleteOverride(o)} title={plansReadOnly ? "Chỉ xem — xoá giá sửa tay cần Quản lý tòa/Admin (rates.plans)" : "Xoá giá sửa tay, ngày này về giá công thức"} className="rounded-lg border border-line px-2.5 py-1 text-xs font-semibold text-ink hover:bg-danger-soft hover:text-danger disabled:cursor-not-allowed disabled:opacity-50">
+                          {deletingOverride === key ? "Đang xoá…" : "Xoá — về công thức"}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            </div>
+          )}
+        </div>
+      )}
+      {confirmReq && <ConfirmDialog message={confirmReq.message} confirmLabel="Vẫn thực hiện" onConfirm={confirmReq.onConfirm} onCancel={() => setConfirmReq(null)} />}
       <p className="mt-4 text-xs text-[var(--cb-muted)]">
         Thay đổi (thêm/sửa/xoá giai đoạn) chỉ lưu khi bấm <b>Xác nhận</b>. Lịch giá vẫn sửa được theo kiểu ghi đè khoảng ngày (giá sửa tay), nhưng không sửa được base rate ở đó — muốn đổi base rate thì sửa ở trang này.
       </p>
