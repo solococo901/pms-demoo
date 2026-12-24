@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1262-20261224 — cache quyen theo phien tab + doc session local + truy van song song, het loading lap lai.
 // AUDIT1261-20261224 — loi/timeout doc quyen khong con thanh staff/none gia; trang thai loi rieng + thu lai.
 // AUDIT1258-20261224 — chainHotelIds: toa duoc xem Bao cao chuoi (Admin moi toa; nguoi khac chi toa co vai chua reports.chain).
 // AUDIT1257-20261223 — permissionsForHotel dung chung: admin/grant/legacy FO, de cua vao khong tu suy quyen rieng.
@@ -25,19 +26,40 @@ async function withTimeout<T>(work: PromiseLike<T>): Promise<T> {
 async function retryOnce<T>(work: () => Promise<T>): Promise<T> {
   try { return await work(); } catch { return work(); }
 }
+const ACCESS_CACHE_KEY = "pms-hotel-access-v1";
+function readAccessCache(): { userId: string; access: HotelAccess } | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = window.sessionStorage.getItem(ACCESS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { userId?: string; access?: HotelAccess };
+    return parsed.userId && parsed.access ? { userId: parsed.userId, access: parsed.access } : null;
+  } catch { return null; }
+}
+function writeAccessCache(userId: string, access: HotelAccess) {
+  try { window.sessionStorage.setItem(ACCESS_CACHE_KEY, JSON.stringify({ userId, access })); } catch { /* cache la toi uu, khong phai khoa bao mat */ }
+}
+function clearAccessCacheStorage() {
+  try { window.sessionStorage.removeItem(ACCESS_CACHE_KEY); } catch { /* bo qua */ }
+}
+async function currentUserId(): Promise<string | null> {
+  const { data } = await supabase.auth.getSession();
+  return data.session?.user.id ?? null;
+}
 
 export function fetchCurrentRole(): Promise<UserRole> {
   if (inflight) return inflight;
   inflight = (async () => {
-    const { data, error } = await retryOnce(() => withTimeout(supabase.auth.getUser()));
-    if (error) throw error;
-    if (!data.user) { cached = null; cachedFor = null; return "staff" as UserRole; }
-    if (cached && cachedFor === data.user.id) return cached;
+    const userId = await currentUserId();
+    if (!userId) { cached = null; cachedFor = null; return "staff" as UserRole; }
+    if (cached && cachedFor === userId) return cached;
+    const stored = readAccessCache();
+    if (stored?.userId === userId) { cached = stored.access.globalRole; cachedFor = userId; return cached; }
     const { data: profile, error: profileError } = await retryOnce(() => withTimeout(
-      supabase.from("user_profiles").select("role").eq("user_id", data.user.id).maybeSingle()));
+      supabase.from("user_profiles").select("role").eq("user_id", userId).maybeSingle()));
     if (profileError) throw profileError;
     const role: UserRole = profile?.role === "admin" ? "admin" : "staff";
-    cached = role; cachedFor = data.user.id;
+    cached = role; cachedFor = userId;
     return role;
   })();
   inflight.then(() => { inflight = null; }, () => { inflight = null; });
@@ -45,13 +67,13 @@ export function fetchCurrentRole(): Promise<UserRole> {
 }
 
 export function useCurrentRole(): UserRole | null {
-  const [role, setRole] = useState<UserRole | null>(cached);
+  const [role, setRole] = useState<UserRole | null>(() => cached ?? readAccessCache()?.access.globalRole ?? null);
   useEffect(() => {
     let on = true;
     fetchCurrentRole().then((r) => { if (on) setRole(r); }).catch(() => { if (on) setRole(null); });
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event) => {
       if (event === "SIGNED_IN" || event === "SIGNED_OUT") {
-        cached = null; cachedFor = null; inflight = null; accessCache = null; accessFor = null;
+        cached = null; cachedFor = null; inflight = null; accessCache = null; accessFor = null; clearAccessCacheStorage();
         fetchCurrentRole().then((r) => { if (on) setRole(r); }).catch(() => { if (on) setRole(null); });
       }
     });
@@ -75,23 +97,33 @@ export type HotelAccess = {
 };
 let accessCache: HotelAccess | null = null;
 let accessFor: string | null = null;
+let accessRefreshAt = 0;
 
 async function fetchHotelAccessInner(force = false): Promise<HotelAccess> {
-  const globalRole = await fetchCurrentRole();
-  const { data, error } = await retryOnce(() => withTimeout(supabase.auth.getUser()));
-  if (error) throw error;
-  if (!data.user) return { globalRole, hotelRoles: {}, grants: {}, migrated: true };
-  if (!force && accessCache && accessFor === data.user.id) return accessCache;
+  const userId = await currentUserId();
+  if (!userId) return { globalRole: "staff", hotelRoles: {}, grants: {}, migrated: true };
+  if (!force && accessCache && accessFor === userId) return accessCache;
+  const stored = !force ? readAccessCache() : null;
+  if (stored?.userId === userId) {
+    accessCache = stored.access; accessFor = userId;
+    cached = stored.access.globalRole; cachedFor = userId;
+    // Lam moi nen de quyen vua doi duoc cap nhat, nhung khong bat giao dien cho.
+    if (Date.now() - accessRefreshAt > 30000) { accessRefreshAt = Date.now(); void fetchHotelAccessInner(true).catch(() => undefined); }
+    return accessCache;
+  }
+  const [globalRole, grantsResult] = await Promise.all([
+    fetchCurrentRole(),
+    retryOnce(() => withTimeout(supabase.from("user_hotel_roles").select("hotel_id, role, role_id").eq("user_id", userId))),
+  ]);
 
   // SQL 68 them role_id; chua chay thi doc cot cu va dung vai mau.
   let rows: Record<string, unknown>[] | null = null;
   let migrated = true;
-  const withRoleId = await retryOnce(() => withTimeout(
-    supabase.from("user_hotel_roles").select("hotel_id, role, role_id").eq("user_id", data.user.id)));
+  const withRoleId = grantsResult;
   if (withRoleId.error) {
     migrated = false;
     const legacy = await retryOnce(() => withTimeout(
-      supabase.from("user_hotel_roles").select("hotel_id, role").eq("user_id", data.user.id)));
+      supabase.from("user_hotel_roles").select("hotel_id, role").eq("user_id", userId)));
     if (legacy.error) throw legacy.error;
     rows = (legacy.data ?? []) as Record<string, unknown>[];
   } else rows = (withRoleId.data ?? []) as Record<string, unknown>[];
@@ -124,7 +156,8 @@ async function fetchHotelAccessInner(force = false): Promise<HotelAccess> {
     };
   }
   accessCache = { globalRole, hotelRoles, grants, migrated };
-  accessFor = data.user.id;
+  accessFor = userId;
+  writeAccessCache(userId, accessCache);
   return accessCache;
 }
 
@@ -141,7 +174,7 @@ export function fetchHotelAccess(force = false): Promise<HotelAccess> {
   }
   return work;
 }
-export function clearHotelAccessCache() { accessCache = null; accessFor = null; accessInflight = null; }
+export function clearHotelAccessCache() { accessCache = null; accessFor = null; accessInflight = null; clearAccessCacheStorage(); }
 
 // AUDIT1257-20261223: quyen hieu luc o 1 toa tu 1 lan fetchHotelAccess —
 // dung chung cho cua vao sau dang nhap, danh sach khach san, doi khach san.
@@ -174,14 +207,14 @@ export function useHotelRole(hotelId: string | undefined): UserRole | "none" | n
 }
 
 export function useHotelAccess(hotelId: string | undefined): HotelAccess | null {
-  const [state, setState] = useState<HotelAccess | null>(accessCache);
+  const [state, setState] = useState<HotelAccess | null>(() => accessCache ?? readAccessCache()?.access ?? null);
   useEffect(() => {
     let on = true;
     if (!hotelId) { setState(accessCache); return; }
     fetchHotelAccess().then((a) => { if (on) setState(a); }).catch(() => undefined);
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event) => {
       if (event === "SIGNED_IN" || event === "SIGNED_OUT") {
-        accessCache = null; accessFor = null;
+        accessCache = null; accessFor = null; clearAccessCacheStorage();
         fetchHotelAccess(true).then((a) => { if (on) setState(a); }).catch(() => undefined);
       }
     });

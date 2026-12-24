@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1267-20261224 — popup Lich phong cu giu nguyen, them 1 dong Xem nhanh mo BookingDrawer ben phai.
 // QUICKEDIT4-20261217 — bo file cuoi Quick Edit Cloudbeds; popup Quick Edit/Show Split/Un-assign.
 // QUICKEDIT3-20261217 — tach ky chi o Quick Edit (Add/Remove); popup giu Show Split + Un-assign.
 
@@ -68,6 +69,7 @@ export default function BookingPopup({
   splitInfo,
   onShowSplit,
   onQuickEdit,
+  onQuickView,
   canCheckOut = true,
 }: {
   reservation: Reservation;
@@ -93,6 +95,7 @@ export default function BookingPopup({
   splitInfo?: { label: string; total: number; balance: number };
   onShowSplit?: () => void;
   onQuickEdit?: () => void;
+  onQuickView?: () => void; // AUDIT1267: Xem nhanh (BookingDrawer ben phai)
   canCheckOut?: boolean;
 }) {
   const [tab, setTab] = useState<"info" | "notes" | "guestNotes">("info");
@@ -381,6 +384,9 @@ export default function BookingPopup({
                   <IconChevronRight className="h-4 w-4 shrink-0" />
                   Chi tiết đặt phòng
                 </Link>
+                {onQuickView && (
+                  <ActionLink label="Xem nhanh" onClick={onQuickView} />
+                )}
                 {onQuickEdit && (
                   <ActionLink label="Quick Edit" onClick={onQuickEdit} />
                 )}

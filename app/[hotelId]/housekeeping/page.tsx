@@ -1,4 +1,4 @@
-// AUDIT1257-20261223
+// AUDIT1266-20261224 — qua han tra van Dang o/Khach di o Buong phong, khop Dashboard Activity.
 "use client";
 // AUDIT1256-20261223 — Buong phong: Chua don/Dang don/Sach=housekeeping.update (hoac inspect); Ngung ban/mo ngung them availability.block; an ten khach neu khong guests.view.
 
@@ -192,7 +192,7 @@ export default function HousekeepingPage() {
         const roomNumber = roomOfStay[s.id];
         if (!roomNumber) return;
         const current =
-          (s.status === "in_house" && today <= s.checkOut) ||
+          (s.status === "in_house") || // AUDIT1266: qua han tra van dang o
           (s.status === "confirmed" && s.checkIn <= today && today < s.checkOut);
         const checkedOutToday = s.status === "checked_out" && (s.checkOut === today || checkoutDayByRes[s.id] === today);
         if (!current && !checkedOutToday) return;
@@ -201,7 +201,7 @@ export default function HousekeepingPage() {
         if (current) {
           const kind: MoveKind =
             s.status === "in_house"
-              ? s.checkOut === today
+              ? s.checkOut <= today
                 ? "departure"
                 : "stayover"
               : "arrival";
