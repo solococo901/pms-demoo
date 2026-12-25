@@ -1,5 +1,6 @@
+// AUDIT1278-20261225 — san/0 chan cung; tran + lech >30% hoi xac nhan o o gia/cap nhat nhanh/%/tao goi.
 "use client";
-// AUDIT1269-20261224 — bo trang thai/nut day Channex gay hieu nham (tu xep hang); doi % xep hang 550 ngay; chan gia <=0/duoi san/tren tran + xac nhan lech >30% moi duong sua gia; ra soat/xoa gia sua tay; lich su gia co nguoi lam tu audit_logs.
+// AUDIT1269-20261224 — bo trang thai/nut day Channex gay hieu nham (tu xep hang); doi % xep hang 550 ngay; chan gia <=0/duoi san, tren tran/lech >30% xac nhan moi duong sua gia; ra soat/xoa gia sua tay; lich su gia co nguoi lam tu audit_logs.
 // AUDIT1257-20261223 — vai chi xem gia (Ke toan/FO): o gia/o ton khong con cursor-pointer+hover nhu bam duoc roi im lang; banner chi-xem + bam vao toast giai thich quyen can co.
 // AUDIT1257-20261223 — FO Supervisor: han che tren o da co gia giu nguyen gia thi duoc; doi/xoa gia can rates.edit.
 // AUDIT1256-20261223 — Lich gia: sua gia rates.edit, %/tao goi rates.plans, dong ban/han che availability.stop_sell, day Channex channels.sync.
@@ -51,7 +52,7 @@ import { DatePicker, DateRangePicker } from "@/components/DatePicker";
 import { IconEdit, IconZap } from "@/components/icons";
 import { NEGATIVE_MONEY_ERROR, isNegativeMoneyText, moneyInputText, unsignedIntegerText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS2-20261217
 import ConfirmDialog from "@/components/ConfirmDialog"; // AUDIT1269-20261224
-import { PRICE_DEVIATION_CONFIRM_PCT, PRICE_HORIZON_DAYS, horizonDates, needsPriceDeviationConfirm, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1269-20261224
+import { PRICE_DEVIATION_CONFIRM_PCT, PRICE_HORIZON_DAYS, horizonDates, needsPriceDeviationConfirm, priceCeilingWarning, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1269-20261224
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 
@@ -475,7 +476,7 @@ export default function RatesCalendar() {
     return stored !== undefined && stored !== null && stored !== autoPriceForPlan(plan, date);
   }
 
-  // AUDIT1269-20261224: khoang gia an toan (san/tran) cua loai phong + thong bao chan de hieu.
+  // AUDIT1269-20261224: khoang gia an toan (san chan cung, tran canh bao) cua loai phong + thong bao chan de hieu.
   function guardForType(roomTypeId: string) {
     const t = roomTypesDb.find((x) => x.id === roomTypeId);
     return { min: t?.priceFloor, max: t?.priceCeiling };
@@ -486,11 +487,15 @@ export default function RatesCalendar() {
     if (!err) return null;
     if (!Number.isFinite(price) || price <= 0) return err;
     const typeName = roomTypesDb.find((t) => t.id === roomTypeId)?.name ?? roomTypeId;
-    if (guard.min !== undefined && price < guard.min)
-      return `Giá ${fmt(price)} ${currency} thấp hơn giá sàn ${fmt(guard.min)} ${currency} của ${typeName} — không lưu được. Muốn bán rẻ hơn hãy chỉnh giá sàn ở trang Giá gốc trước.`;
-    return `Giá ${fmt(price)} ${currency} cao hơn giá trần ${fmt(guard.max ?? price)} ${currency} của ${typeName} — không lưu được. Muốn bán cao hơn hãy chỉnh giá trần ở trang Giá gốc trước.`;
+    return `Giá ${fmt(price)} ${currency} thấp hơn giá sàn ${fmt(guard.min ?? price)} ${currency} của ${typeName} — không lưu được. Muốn bán rẻ hơn hãy chỉnh giá sàn ở trang Giá gốc trước.`;
   }
-  // Kiem tra gia kenh theo % moi tren tron 550 ngay toi: chan <=0/duoi san/tren tran,
+  function ceilingMessage(price: number, roomTypeId: string): string | null {
+    const guard = guardForType(roomTypeId);
+    if (!priceCeilingWarning(price, guard)) return null;
+    const typeName = roomTypesDb.find((t) => t.id === roomTypeId)?.name ?? roomTypeId;
+    return `Giá ${fmt(price)} ${currency} cao hơn giá trần ${fmt(guard.max ?? price)} ${currency} của ${typeName}. Đây có thể là giá lễ/Tết chủ đích — vẫn lưu giá này?`;
+  }
+  // Kiem tra gia kenh theo % moi tren tron 550 ngay toi: chan <=0/duoi san, tren tran canh bao,
   // lech hon nguong so voi gia hien tai (o sua tay giu nguyen, khong tinh) thi can xac nhan.
   // extraRoomTypeId: loai phong sap tao goi moi (chua co goi) — so lech voi gia goc.
   function validateChannelPct(channelCode: string, pct: number, extraRoomTypeId?: string): { error: string | null; deviation: string | null } {
@@ -506,6 +511,8 @@ export default function RatesCalendar() {
       targets.push({ plan: hypo, hypo, isNew: true });
     }
     let devCount = 0;
+    let ceilingCount = 0;
+    let ceilingWorst: { typeName: string; date: string; newPrice: number; max: number } | null = null;
     let worst: { pct: number; typeName: string; date: string; oldPrice: number; newPrice: number } | null = null;
     for (const { plan, hypo, isNew } of targets) {
       const typeName = roomTypesDb.find((t) => t.id === plan.roomTypeId)?.name ?? plan.roomTypeId;
@@ -515,6 +522,11 @@ export default function RatesCalendar() {
         if (newPrice === undefined) continue;
         const err = safetyMessage(newPrice, plan.roomTypeId);
         if (err) return { error: `${typeName} ngày ${date.split("-").reverse().join("/")}: giá ${chName} theo % mới là ${fmt(newPrice)} ${currency}. ${err}`, deviation: null };
+        const guard = guardForType(plan.roomTypeId);
+        if (priceCeilingWarning(newPrice, guard)) {
+          ceilingCount++;
+          if (!ceilingWorst || newPrice > ceilingWorst.newPrice) ceilingWorst = { typeName, date, newPrice, max: guard.max ?? newPrice };
+        }
         const oldPrice = isNew ? baseRatePrice(plan.roomTypeId, date) : priceForCell(plan, date);
         if (oldPrice !== undefined && needsPriceDeviationConfirm(oldPrice, newPrice)) {
           devCount++;
@@ -523,9 +535,10 @@ export default function RatesCalendar() {
         }
       }
     }
-    const deviation = worst
-      ? `Giá ${chName} sẽ lệch hơn ${PRICE_DEVIATION_CONFIRM_PCT}% so với ${extraRoomTypeId && targets.some((x) => x.isNew) ? "giá hiện tại/giá gốc" : "giá hiện tại"} ở ${devCount} ngày trong ${PRICE_HORIZON_DAYS} ngày tới (lệch nhất ${worst.pct.toFixed(1)}%: ${worst.typeName} ngày ${worst.date.split("-").reverse().join("/")} ${fmt(worst.oldPrice)} → ${fmt(worst.newPrice)} ${currency}). Vẫn áp dụng % này?`
-      : null;
+    const warnings: string[] = [];
+    if (worst) warnings.push(`Giá ${chName} sẽ lệch hơn ${PRICE_DEVIATION_CONFIRM_PCT}% so với ${extraRoomTypeId && targets.some((x) => x.isNew) ? "giá hiện tại/giá gốc" : "giá hiện tại"} ở ${devCount} ngày trong ${PRICE_HORIZON_DAYS} ngày tới (lệch nhất ${worst.pct.toFixed(1)}%: ${worst.typeName} ngày ${worst.date.split("-").reverse().join("/")} ${fmt(worst.oldPrice)} → ${fmt(worst.newPrice)} ${currency}).`);
+    if (ceilingWorst) warnings.push(`Giá ${chName} sẽ cao hơn giá trần ở ${ceilingCount} ngày (cao nhất: ${ceilingWorst.typeName} ngày ${ceilingWorst.date.split("-").reverse().join("/")} ${fmt(ceilingWorst.newPrice)} ${currency}, giá trần ${fmt(ceilingWorst.max)} ${currency}). Đây có thể là giá lễ/Tết chủ đích.`);
+    const deviation = warnings.length ? `${warnings.join("\n")}\nVẫn áp dụng % này?` : null;
     return { error: null, deviation };
   }
 
@@ -947,13 +960,17 @@ export default function RatesCalendar() {
       return;
     } else {
       if (plan) {
-        // AUDIT1269-20261224: chan <=0/duoi san/tren tran; lech >30% thi hoi xac nhan, huy thi giu o sua.
+        // AUDIT1269-20261224: chan <=0/duoi san; tren tran/lech >30% thi hoi xac nhan, huy thi giu o sua.
         const newPrice = Number(v);
         const safety = safetyMessage(newPrice, plan.roomTypeId);
         if (safety) { setEditError(safety); return; }
-        if (oldPrice !== undefined && needsPriceDeviationConfirm(oldPrice, newPrice)) {
-          const ok = await askDeviationConfirm(`Giá ${chName} · ${typeName} ngày ${editing.date.split("-").reverse().join("/")} lệch ${(priceDeviationPct(oldPrice, newPrice) ?? 0).toFixed(1)}% so với giá hiện tại (${fmt(oldPrice)} → ${fmt(newPrice)} ${currency}), hơn ngưỡng ${PRICE_DEVIATION_CONFIRM_PCT}%. Vẫn lưu giá này?`);
-          if (!ok) { setEditError("Đã huỷ lưu giá lệch lớn — giá cũ giữ nguyên."); return; }
+        const ceiling = ceilingMessage(newPrice, plan.roomTypeId);
+        const deviation = oldPrice !== undefined && needsPriceDeviationConfirm(oldPrice, newPrice)
+          ? `Giá ${chName} · ${typeName} ngày ${editing.date.split("-").reverse().join("/")} lệch ${(priceDeviationPct(oldPrice, newPrice) ?? 0).toFixed(1)}% so với giá hiện tại (${fmt(oldPrice)} → ${fmt(newPrice)} ${currency}), hơn ngưỡng ${PRICE_DEVIATION_CONFIRM_PCT}%.`
+          : null;
+        if (ceiling || deviation) {
+          const ok = await askDeviationConfirm(`${[ceiling, deviation].filter(Boolean).join("\n")}\nVẫn lưu giá này?`);
+          if (!ok) { setEditError("Đã huỷ lưu giá cần xác nhận — giá cũ giữ nguyên."); return; }
         }
         const saved = await setPrice(plan.id, editing.date, newPrice);
         if (!saved) { // CURR2-20261218: khong bao thanh cong gia, giu o sua de luu lai
@@ -1198,7 +1215,7 @@ export default function RatesCalendar() {
     if (pctError) { setCreatorError(pctError); return; }
     const chName = CHANNELS.find((c) => c.code === creator.channelCode)?.name ?? creator.channelCode;
     const typeName = roomTypesDb.find((t) => t.id === creator.roomTypeId)?.name ?? creator.roomTypeId;
-    // AUDIT1269-20261224: gia kenh sap tao cung phai qua san/tran + xac nhan lech (550 ngay).
+    // AUDIT1269-20261224: gia kenh sap tao cung phai qua san + xac nhan tran/lech (550 ngay).
     const validation = validateChannelPct(creator.channelCode, pct, creator.roomTypeId);
     if (validation.error) { setCreatorError(validation.error); return; }
     setCreatorSaving(true);
@@ -1235,7 +1252,7 @@ export default function RatesCalendar() {
     const pctError = markupErrorText(v);
     if (pctError) { setMarkupError(pctError); return; }
     if (v === markup.currentPct) return;
-    // AUDIT1269-20261224: chan san/tran/<=0 tren 550 ngay; lech >30% thi hoi xac nhan truoc khi doi %.
+    // AUDIT1269-20261224: chan san/<=0 tren 550 ngay; tren tran/lech >30% thi hoi xac nhan truoc khi doi %.
     const validation = validateChannelPct(markup.channelCode, v);
     if (validation.error) { setMarkupError(validation.error); return; }
     setMarkupSaving(true);
@@ -1346,16 +1363,21 @@ export default function RatesCalendar() {
         return;
       }
       const price = Number(v);
-      // AUDIT1269-20261224: chan <=0/duoi san/tren tran; lech >30% o bat ki ngay nao thi hoi xac nhan.
+      // AUDIT1269-20261224: chan <=0/duoi san; tren tran/lech >30% o bat ki ngay nao thi hoi xac nhan.
       const safety = safetyMessage(price, plan.roomTypeId);
       if (safety) { setQuError(safety); setQuSaving(false); return; }
       const devEntries = dates
         .map((d) => ({ date: d, oldPrice: snap.get(d)?.price }))
         .filter((x): x is { date: string; oldPrice: number } => x.oldPrice !== undefined && needsPriceDeviationConfirm(x.oldPrice, price));
-      if (devEntries.length > 0) {
-        const worst = devEntries.reduce((a, b) => ((priceDeviationPct(a.oldPrice, price) ?? 0) >= (priceDeviationPct(b.oldPrice, price) ?? 0) ? a : b));
-        const ok = await askDeviationConfirm(`Giá ${chName} · ${typeName} lệch hơn ${PRICE_DEVIATION_CONFIRM_PCT}% so với giá hiện tại ở ${devEntries.length}/${dates.length} ngày (lệch nhất ${(priceDeviationPct(worst.oldPrice, price) ?? 0).toFixed(1)}%: ngày ${worst.date.split("-").reverse().join("/")} ${fmt(worst.oldPrice)} → ${fmt(price)} ${currency}). Vẫn lưu giá này cho ${rangeLabel}?`);
-        if (!ok) { setQuError("Đã huỷ lưu giá lệch lớn — giá cũ giữ nguyên."); setQuSaving(false); return; }
+      const ceiling = ceilingMessage(price, plan.roomTypeId);
+      if (devEntries.length > 0 || ceiling) {
+        const worst = devEntries.length ? devEntries.reduce((a, b) => ((priceDeviationPct(a.oldPrice, price) ?? 0) >= (priceDeviationPct(b.oldPrice, price) ?? 0) ? a : b)) : null;
+        const warnings = [
+          ceiling,
+          worst ? `Giá ${chName} · ${typeName} lệch hơn ${PRICE_DEVIATION_CONFIRM_PCT}% so với giá hiện tại ở ${devEntries.length}/${dates.length} ngày (lệch nhất ${(priceDeviationPct(worst.oldPrice, price) ?? 0).toFixed(1)}%: ngày ${worst.date.split("-").reverse().join("/")} ${fmt(worst.oldPrice)} → ${fmt(price)} ${currency}).` : null,
+        ].filter(Boolean).join("\n");
+        const ok = await askDeviationConfirm(`${warnings}\nVẫn lưu giá này cho ${rangeLabel}?`);
+        if (!ok) { setQuError("Đã huỷ lưu giá cần xác nhận — giá cũ giữ nguyên."); setQuSaving(false); return; }
       }
       if (plan.derivedFromId) {
         setOverrides((prev) => {
@@ -2210,7 +2232,7 @@ export default function RatesCalendar() {
             )}
             {pctValidation?.error && <p className="rounded-lg bg-danger-soft px-3 py-2 text-xs font-medium text-danger">{pctValidation.error}</p>}
             {pctValidation?.deviation && <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs font-medium text-ink">{pctValidation.deviation} Bấm Xác nhận hệ thống sẽ hỏi lại trước khi áp dụng.</p>}
-            <p className="text-xs text-muted">Đổi % xong, giá của kênh này tính lại ngay theo % mới cho mọi loại phòng và gửi Channex trọn {PRICE_HORIZON_DAYS} ngày tới (ô giá sửa tay giữ nguyên). Giá theo % mới dưới giá sàn/trên giá trần hoặc bằng 0 sẽ bị chặn.</p>
+            <p className="text-xs text-muted">Đổi % xong, giá của kênh này tính lại ngay theo % mới cho mọi loại phòng và gửi Channex trọn {PRICE_HORIZON_DAYS} ngày tới (ô giá sửa tay giữ nguyên). Giá theo % mới dưới giá sàn hoặc bằng 0 sẽ bị chặn; trên giá trần hệ thống hỏi xác nhận.</p>
             {(pctError || markupError) && <p className="text-sm font-medium text-danger">{pctError || markupError}</p>}
           </div>
           <div className="mt-5 flex gap-3">
@@ -2301,7 +2323,7 @@ export default function RatesCalendar() {
             )}
             {pctValidation?.error && <p className="rounded-lg bg-danger-soft px-3 py-2 text-xs font-medium text-danger">{pctValidation.error}</p>}
             {pctValidation?.deviation && <p className="rounded-lg bg-warning-soft px-3 py-2 text-xs font-medium text-ink">{pctValidation.deviation} Bấm Tạo giá hệ thống sẽ hỏi lại trước khi áp dụng.</p>}
-            {isOta && <p className="text-xs text-muted">Đổi % ở đây sẽ đổi cho mọi loại phòng của kênh {chName} và gửi Channex trọn {PRICE_HORIZON_DAYS} ngày tới. Giá theo % dưới giá sàn/trên giá trần hoặc bằng 0 sẽ bị chặn.</p>}
+            {isOta && <p className="text-xs text-muted">Đổi % ở đây sẽ đổi cho mọi loại phòng của kênh {chName} và gửi Channex trọn {PRICE_HORIZON_DAYS} ngày tới. Giá theo % dưới giá sàn hoặc bằng 0 sẽ bị chặn; trên giá trần hệ thống hỏi xác nhận.</p>}
             {(isOta && pctError) || creatorError ? <p className="text-sm font-medium text-danger">{isOta && pctError ? pctError : creatorError}</p> : null}
           </div>
           <div className="mt-5 flex gap-3">

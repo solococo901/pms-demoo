@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1280-20261225 — nguon mac dinh khong xoa/ghi de (tranh loi khoa ngoai), mui gio hien + luu ben.
 // AUDIT1256-20261223 — Thong tin/tien ich/nguon/chinh sach can property.edit de sua; chi xem neu khong co.
 // AUDIT1255-20261222 — sua thong tin khach san ghi nhat ky.
 // AUDIT1242-20261222 — chi Street/City/Postal moi kich hoat tim toa do; State/Country chi la ngu canh, doi rieng khong lam ghim nhay.
@@ -262,6 +263,7 @@ const TREE_OTAS: { name: string; code: string; sort: number }[] = [
   { name: "Expedia", code: "expedia", sort: 50 },
 ];
 const PAY_TYPE_NAMES = ["Hình thức thu tiền: Khách sạn thu", "Hình thức thu tiền: Kênh thu"];
+const TIMEZONE_OPTIONS: [string, string][] = [["Asia/Ho_Chi_Minh","Việt Nam (UTC+7)"],["Asia/Bangkok","Bangkok (UTC+7)"],["Asia/Singapore","Singapore (UTC+8)"],["Asia/Jakarta","Jakarta (UTC+7)"],["Asia/Kuala_Lumpur","Kuala Lumpur (UTC+8)"],["Asia/Manila","Manila (UTC+8)"],["Asia/Tokyo","Tokyo (UTC+9)"],["Asia/Seoul","Seoul (UTC+9)"],["Asia/Shanghai","Thượng Hải (UTC+8)"],["Asia/Hong_Kong","Hồng Kông (UTC+8)"],["Asia/Dubai","Dubai (UTC+4)"],["Europe/London","London (UTC+0)"],["Europe/Paris","Paris (UTC+1)"],["America/New_York","New York (UTC-5)"],["America/Los_Angeles","Los Angeles (UTC-8)"],["Australia/Sydney","Sydney (UTC+11)"],["UTC","UTC"]];
 // Nhan link them moi duoi moi nhom ben thu ba.
 const GROUP_ADD_LABEL: Record<string, string> = {
   wholesaler: "bán buôn mới",
@@ -412,7 +414,7 @@ export default function PropertyPage() {
         city: row.city ?? undefined, ward: profile.ward, area: profile.area,
         phone: profile.phone ?? "", email: profile.email ?? "",
         starRating: row.star_rating ?? undefined,
-        businessType: profile.businessType, timezone: row.timezone ?? undefined,
+        businessType: profile.businessType, timezone: row.timezone ?? profile.timezone ?? "Asia/Ho_Chi_Minh",
         checkInTime: (row.check_in_time ?? "14:00").slice(0, 5),
         checkOutTime: (row.check_out_time ?? "12:00").slice(0, 5),
         latitude: row.latitude ?? undefined, longitude: row.longitude ?? undefined,
@@ -461,39 +463,50 @@ export default function PropertyPage() {
       // Cot moi chua co (chua chay SQL PROP4) thi bao ro, khong tu dong doi cay.
       const hasTreeCols = srcs.length === 0 || "is_group" in (srcs[0] ?? {});
       const canSeedSources = (await fetchHotelPermissions(id)).has("property.edit"); // AUDIT1256
-      if (!srcErr && hasTreeCols && canSeedSources && !srcs.some((x) => x.is_group) && row.account_id) {
-        // Xoa 9 dong mac dinh phang cu (is_default, chua co nhom); dong tu them giu lai.
-        await supabase.from("reservation_sources").delete().eq("hotel_id", id).eq("is_default", true).is("parent_id", null);
+      if (!srcErr && hasTreeCols && canSeedSources && row.account_id) {
+        // AUDIT1280: khong xoa dong mac dinh cu (co the dang duoc don/thue tham chieu -> loi khoa ngoai).
+        // Tai dung theo code, chi chen dong con thieu; cha phai ton tai truoc khi chen con.
         const base = { hotel_id: id, account_id: row.account_id, active: true };
-        // Chen nhom truoc de lay id lam parent_id cho dong con.
-        const gIns = await supabase.from("reservation_sources").insert(
-          TREE_GROUPS.map((g) => ({ ...base, name: g.name, code: g.code, kind: "third_party" as SourceKind, parent_id: null, is_default: true, is_group: true, sort_order: g.sort }))
-        ).select("id,code");
+        const byCode = new Map(srcs.map((x) => [x.code, x]));
+        let seedFailed = false;
+        const ensureSource = async (rowIn: Omit<ReservationSource, "id" | "hotel_id" | "account_id" | "active">) => {
+          const existing = byCode.get(rowIn.code);
+          if (existing) {
+            if (existing.parent_id !== rowIn.parent_id || existing.kind !== rowIn.kind || existing.is_group !== rowIn.is_group) {
+              const upd = await supabase.from("reservation_sources")
+                .update({ parent_id: rowIn.parent_id, kind: rowIn.kind, is_group: rowIn.is_group })
+                .eq("id", existing.id).eq("hotel_id", id);
+              if (!upd.error) Object.assign(existing, { parent_id: rowIn.parent_id, kind: rowIn.kind, is_group: rowIn.is_group });
+            }
+            return existing;
+          }
+          const ins = await supabase.from("reservation_sources").insert({ ...base, ...rowIn }).select("*").single();
+          if (ins.data) { const created = ins.data as ReservationSource; byCode.set(created.code, created); return created; }
+          // Tab khac vua chen truoc: doc lai dung dong do thay vi bao loi khoa/trung.
+          const again = await supabase.from("reservation_sources").select("*").eq("hotel_id", id).eq("code", rowIn.code).maybeSingle();
+          if (again.data) { const found = again.data as ReservationSource; byCode.set(found.code, found); return found; }
+          seedFailed = true;
+          return null;
+        };
         const groupIds: Record<string, string> = {};
-        (gIns.data ?? []).forEach((r: { id: string; code: string }) => { groupIds[r.code] = r.id; });
-        // Dong con mac dinh + 5 nguon chinh + 4 OTA (chen chung 1 lan).
-        const kids = [
-          ...TREE_GROUPS.map((g) => ({ ...base, name: g.child.name, code: g.child.code, kind: "third_party" as SourceKind, parent_id: groupIds[g.code] ?? null, is_default: true, is_group: false, sort_order: 10 })),
-          ...TREE_PRIMARY.map((x, i) => ({ ...base, name: x.name, code: x.code, kind: "primary" as SourceKind, parent_id: null, is_default: true, is_group: false, sort_order: (i + 1) * 10 })),
-          ...TREE_OTAS.map((o) => ({ ...base, name: o.name, code: o.code, kind: "third_party" as SourceKind, parent_id: groupIds["ota"] ?? null, is_default: false, is_group: false, sort_order: o.sort })),
-        ];
-        const kIns = await supabase.from("reservation_sources").insert(kids).select("id,code");
-        // Moi OTA co 2 dong hinh thuc thu tien (con cua OTA, chi sua ten).
-        const otaIds: Record<string, string> = {};
-        (kIns.data ?? []).forEach((r: { id: string; code: string }) => { otaIds[r.code] = r.id; });
-        const payRows: typeof kids = [];
-        TREE_OTAS.forEach((o) => {
-          const pid = otaIds[o.code];
-          if (!pid) return;
-          payRows.push(
-            { ...base, name: PAY_TYPE_NAMES[0], code: o.code + "-hotel-collect", kind: "third_party" as SourceKind, parent_id: pid, is_default: true, is_group: false, sort_order: 10 },
-            { ...base, name: PAY_TYPE_NAMES[1], code: o.code + "-channel-collect", kind: "third_party" as SourceKind, parent_id: pid, is_default: true, is_group: false, sort_order: 20 },
-          );
-        });
-        // Loi 23505 = tab khac chen truoc 1 buoc (unique hotel+code) — bo qua, doc lai la du.
-        const pIns = payRows.length > 0 ? await supabase.from("reservation_sources").insert(payRows) : null;
-        const seedErr = gIns.error ?? kIns.error ?? pIns?.error;
-        if (seedErr && seedErr.code !== "23505") showToast("Không tạo được nguồn mặc định: " + seedErr.message, "error");
+        for (const g of TREE_GROUPS) {
+          const group = await ensureSource({ name: g.name, code: g.code, kind: "third_party", parent_id: null, is_default: true, is_group: true, sort_order: g.sort });
+          if (group) groupIds[g.code] = group.id;
+        }
+        for (const g of TREE_GROUPS) {
+          if (groupIds[g.code]) await ensureSource({ name: g.child.name, code: g.child.code, kind: "third_party", parent_id: groupIds[g.code], is_default: true, is_group: false, sort_order: 10 });
+        }
+        for (const [i, x] of TREE_PRIMARY.entries()) {
+          await ensureSource({ name: x.name, code: x.code, kind: "primary", parent_id: null, is_default: true, is_group: false, sort_order: (i + 1) * 10 });
+        }
+        for (const o of TREE_OTAS) {
+          if (!groupIds["ota"]) break;
+          const ota = await ensureSource({ name: o.name, code: o.code, kind: "third_party", parent_id: groupIds["ota"], is_default: false, is_group: false, sort_order: o.sort });
+          if (!ota) continue;
+          await ensureSource({ name: PAY_TYPE_NAMES[0], code: o.code + "-hotel-collect", kind: "third_party", parent_id: ota.id, is_default: true, is_group: false, sort_order: 10 });
+          await ensureSource({ name: PAY_TYPE_NAMES[1], code: o.code + "-channel-collect", kind: "third_party", parent_id: ota.id, is_default: true, is_group: false, sort_order: 20 });
+        }
+        if (seedFailed) showToast("Chưa tạo đủ nguồn đặt mặc định — tải lại trang để thử lại, dữ liệu cũ vẫn giữ nguyên.", "error");
         const again = await supabase
           .from("reservation_sources").select("*").eq("hotel_id", id).order("sort_order").order("name");
         if (!again.error) srcs = (again.data ?? []) as ReservationSource[];
@@ -832,7 +845,7 @@ export default function PropertyPage() {
     }
     const profile = {
       nameEn: hotel.nameEn, country: hotel.country, ward: hotel.ward, area: hotel.area,
-      phone: hotel.phone, email: hotel.email, businessType: hotel.businessType,
+      phone: hotel.phone, email: hotel.email, businessType: hotel.businessType, timezone: hotel.timezone || "Asia/Ho_Chi_Minh",
       websiteUrl: hotel.websiteUrl, bookingEngineUrl: hotel.bookingEngineUrl, logoUrl: hotel.logoUrl,
       descriptionVi: hotel.descriptionVi, descriptionEn: hotel.descriptionEn, mapZoom: hotel.mapZoom,
       contactFirstName: extra.contactFirstName, contactLastName: extra.contactLastName,
@@ -850,7 +863,7 @@ export default function PropertyPage() {
     const { error } = await supabase.from("hotels").update({
       name: hotel.name, code: hotel.code || null, address: hotel.address || null, city: hotel.city || null,
       star_rating: hotel.starRating ?? null,
-      timezone: hotel.timezone || null,
+      timezone: hotel.timezone || "Asia/Ho_Chi_Minh",
       check_in_time: hotel.checkInTime, check_out_time: hotel.checkOutTime,
       latitude: latitudeToSave, longitude: longitudeToSave,
       profile,
@@ -862,7 +875,7 @@ export default function PropertyPage() {
       // AUDIT1255: ghi nhat ky nguoi + viec (SĐT/gio nhan phong...).
       void writeAuditLog({ hotelId: id, accountId, action: "property_updated", entityType: "hotel", entityId: id,
         summary: `Sửa thông tin khách sạn ${hotel.name} · SĐT ${hotel.phone} · nhận phòng ${hotel.checkInTime} · trả phòng ${hotel.checkOutTime}`,
-        details: { name: hotel.name, phone: hotel.phone, email: hotel.email, address: hotel.address, city: hotel.city ?? null, checkInTime: hotel.checkInTime, checkOutTime: hotel.checkOutTime, timezone: hotel.timezone ?? null } });
+        details: { name: hotel.name, phone: hotel.phone, email: hotel.email, address: hotel.address, city: hotel.city ?? null, checkInTime: hotel.checkInTime, checkOutTime: hotel.checkOutTime, timezone: hotel.timezone || "Asia/Ho_Chi_Minh" } });
     }
   };
 
@@ -1329,6 +1342,12 @@ export default function PropertyPage() {
             </BoxField>
             <BoxField label="Website">
               <input disabled={!canEdit} className={boxInputCls} value={hotel.websiteUrl ?? ""} placeholder="https://..." maxLength={100} onChange={(e) => setHotel({ ...hotel, websiteUrl: e.target.value })} />
+            </BoxField>
+            <BoxField label="Múi giờ khách sạn" required>
+              <select disabled={!canEdit} className={`${boxInputCls} cursor-pointer`} value={hotel.timezone ?? "Asia/Ho_Chi_Minh"} onChange={(e) => setHotel({ ...hotel, timezone: e.target.value })}>
+                {TIMEZONE_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l} — {v}</option>)}
+                {hotel.timezone && !TIMEZONE_OPTIONS.some(([v]) => v === hotel.timezone) && <option value={hotel.timezone}>{hotel.timezone}</option>}
+              </select>
             </BoxField>
           </div>
 

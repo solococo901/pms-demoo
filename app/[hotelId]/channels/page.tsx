@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1280-20261225 — the Website/Front Desk bao du/thieu goi theo loai co phong that.
+// AUDIT1279-20261225 — kenh chi "da ket noi/dang ban" khi co property, du goi moi loai co phong va da dong bo that.
 // AUDIT1273-20261225 — the OTA tai lai trang thai khi thiet lap/dong bo Channex xong, khong con hien "Chua ket noi" cu.
 // AUDIT1256-20261223 — Kenh ban: tat/bat ban can availability.stop_sell; kiem tra ket noi can channels.edit.
 // AUDIT1222-20261221 — kiem tra ket noi gui token + hotelId; ma tai khoan lay tu toa, bo ma demo.
@@ -59,6 +61,8 @@ export default function ChannelsPage() {
   const [channexProps, setChannexProps] = useState<{ id: string; title: string }[]>([]);
   const [loading, setLoading] = useState(true);
   const [connected, setConnected] = useState<Record<string, boolean>>({});
+  const [partial, setPartial] = useState<Record<string, string>>({});
+  const [directPackages, setDirectPackages] = useState<Record<string, { mapped: number; total: number }>>({});
   const [offBlocks, setOffBlocks] = useState<OffBlock[]>([]);
   const [roomTypeIds, setRoomTypeIds] = useState<string[]>([]);
   const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
@@ -93,17 +97,32 @@ export default function ChannelsPage() {
 
   // ----- LOAD real channel state from Supabase -----
   const loadChannelState = useCallback(async () => {
-      const [plansRes, blocksRes, typesRes, connRes] = await Promise.all([
-        supabase.from("rate_plans").select("channel_code, channex_id").eq("hotel_id", HOTEL_ID),
+      const [plansRes, blocksRes, typesRes, connRes, roomsRes] = await Promise.all([
+        supabase.from("rate_plans").select("channel_code, channex_id, room_type_id, active").eq("hotel_id", HOTEL_ID),
         supabase.from("inventory_blocks").select("id, scope, channel_code, room_type_id, reason").eq("hotel_id", HOTEL_ID),
         supabase.from("room_types").select("id").eq("hotel_id", HOTEL_ID),
-        supabase.from("channel_connections").select("settings").eq("hotel_id", HOTEL_ID).eq("provider", "channex").maybeSingle(),
+        supabase.from("channel_connections").select("settings, external_property_id").eq("hotel_id", HOTEL_ID).eq("provider", "channex").maybeSingle(),
+        supabase.from("rooms").select("room_type_id").eq("hotel_id", HOTEL_ID),
       ]);
+      const roomTypeSet = new Set((roomsRes.data ?? []).map((r) => r.room_type_id));
+      const sellableIds = (typesRes.data ?? []).map((t) => t.id).filter((tid) => roomTypeSet.has(tid));
       const conn: Record<string, boolean> = {};
-      for (const p of plansRes.data ?? []) {
-        if (p.channex_id) conn[p.channel_code] = true;
+      const part: Record<string, string> = {};
+      for (const c of CHANNELS.filter((x) => x.type === "ota")) {
+        const mapped = sellableIds.filter((tid) => (plansRes.data ?? []).some((p) => p.channel_code === c.code && p.room_type_id === tid && p.channex_id)).length;
+        conn[c.code] = !!connRes.data?.external_property_id && sellableIds.length > 0 && mapped === sellableIds.length;
+        if (mapped > 0 && !conn[c.code]) part[c.code] = `Kết nối một phần ${mapped}/${sellableIds.length} loại`;
       }
+      const direct: Record<string, { mapped: number; total: number }> = {};
+      for (const c of CHANNELS.filter((x) => x.type !== "ota")) {
+        direct[c.code] = {
+          total: sellableIds.length,
+          mapped: sellableIds.filter((tid) => (plansRes.data ?? []).some((p: any) => p.channel_code === c.code && p.room_type_id === tid && p.active !== false)).length,
+        };
+      }
+      setDirectPackages(direct);
       setConnected(conn);
+      setPartial(part);
       setOffBlocks(
         (blocksRes.data ?? [])
           .filter((b) => b.scope === "channel" && b.reason === OFF_REASON)
@@ -138,7 +157,7 @@ export default function ChannelsPage() {
   };
 
   const isOff = (code: string) => offBlocks.some((b) => b.channelCode === code);
-  const isSelling = (code: string) => !!connected[code] && !isOff(code);
+  const isSelling = (code: string) => !!connected[code] && !isOff(code) && !!syncTimeFor(code);
 
   // Tat ban = tao block dong ban theo kenh cho moi loai phong (365 ngay), bat lai = xoa cac block do.
   async function setSelling(code: string, sell: boolean) {
@@ -253,6 +272,8 @@ export default function ChannelsPage() {
           {CHANNELS.map((c) => {
             const isOta = c.type === "ota";
             if (!isOta) {
+              const pkg = directPackages[c.code] ?? { mapped: 0, total: 0 };
+              const ready = pkg.total > 0 && pkg.mapped === pkg.total;
               return (
                 <div key={c.code} className="cb-card p-5">
                   <div className="flex items-start justify-between">
@@ -262,12 +283,16 @@ export default function ChannelsPage() {
                         {c.type === "direct" ? "Kênh trực tiếp" : "Tại quầy"}
                       </div>
                     </div>
-                    <span className="rounded-full bg-[var(--nui-bg)] px-2.5 py-1 text-[11px] font-medium text-muted">
-                      Trong PMS
+                    <span className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${ready ? "bg-success-soft text-success" : "bg-warning-soft text-warning"}`}>
+                      {pkg.total === 0 ? "Chưa có loại có phòng" : ready ? `Đủ gói ${pkg.mapped}/${pkg.total} loại` : `Thiếu gói ${pkg.mapped}/${pkg.total} loại`}
                     </span>
                   </div>
                   <p className="mt-4 text-sm text-muted">
-                    Bán trực tiếp trong PMS — không qua Channex, không cần kết nối.
+                    {ready
+                      ? "Bán trực tiếp trong PMS — không qua Channex, không cần kết nối."
+                      : pkg.total === 0
+                        ? "Tạo loại phòng và phòng vật lý trước; gói trực tiếp sẽ tự có theo loại phòng."
+                        : "Còn loại có phòng chưa có gói đang bật — tạo/bật gói ở Lịch giá trước khi bán kênh này."}
                   </p>
                 </div>
               );
@@ -282,7 +307,7 @@ export default function ChannelsPage() {
                     <div className="text-xs text-muted">OTA — qua Channex</div>
                   </div>
                   <span className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${conn ? "bg-success-soft text-success" : "bg-danger-soft text-danger"}`}>
-                    {conn ? "Đã kết nối" : "Chưa kết nối"}
+                    {conn ? "Đã kết nối" : partial[c.code] ?? "Chưa kết nối"}
                   </span>
                 </div>
 
@@ -315,7 +340,7 @@ export default function ChannelsPage() {
                 )}
                 {conn && !on && (
                   <p className="mt-4 rounded-lg bg-warning-soft px-3 py-2 text-[13px] text-warning">
-                    Đang tắt bán trên kênh này (đã đẩy stop-sell lên Channex).
+                    {isOff(c.code) ? "Đang tắt bán trên kênh này (đã đẩy stop-sell lên Channex)." : "Đã nối đủ gói nhưng chưa đồng bộ lần nào — bấm Đồng bộ ngay ở thẻ phía trên rồi mới tính là đang bán."}
                   </p>
                 )}
               </div>
@@ -325,7 +350,7 @@ export default function ChannelsPage() {
       )}
 
       <p className="mt-4 text-xs text-muted">
-        Trạng thái kênh đọc từ dữ liệu thật: đã kết nối = có gói giá trên Channex; tắt bán = đóng bán trên kênh đó (đẩy stop-sell lên Channex).
+        Trạng thái kênh đọc từ dữ liệu thật: đã kết nối = có property Channex và đủ gói cho mọi loại có phòng; đang bán = đã kết nối, không tắt bán và đã đồng bộ thật ít nhất một lần.
         Tắt/bật xong nên bấm “Đồng bộ ngay” ở thẻ phía trên để đẩy ngay, nếu không hàng đợi tự đẩy dần trong vài phút.
       </p>
     </div>

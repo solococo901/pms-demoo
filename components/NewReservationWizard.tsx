@@ -1,3 +1,4 @@
+// AUDIT1278-20261225 — sua gia tung dem: san/0 chan cung; tran + lech >30% xac nhan.
 // AUDIT1272-20261225 — Create New Reservation tu Lich phong mo Availability, giu san ngay/loai/phong/gia.
 // AUDIT1269-20261224 — an toan gia dong bo: chan gia sai, tu xep hang Channex, xac nhan lech/ghi de.
 // AUDIT1256-20261223 — create/edit_rate/assign/folio.charge/email/restriction/past theo quyen toa.
@@ -89,6 +90,7 @@ import { useToast } from "@/components/Toast";
 import { formatMoney, roundMoney } from "@/lib/money"; // CURR3-20261218
 import { emailApi } from "@/lib/email-client";
 import { useHotelPermissions } from "@/lib/current-role"; // AUDIT1256-20261223
+import { PRICE_DEVIATION_CONFIRM_PCT, needsPriceDeviationConfirm, priceCeilingWarning, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1278
 
 type WizardProps = {
   hotelId: string;
@@ -600,17 +602,27 @@ export default function NewReservationWizard({
     setEditingTypeId(o.type.id);
   }
   // Kiem tra roi luu gia sua: moi dem phai co gia la so >= 0.
-  function applyRateEdit(o: (typeof offers)[number]) {
+  async function applyRateEdit(o: (typeof offers)[number]) {
     if (!canEditRate) return setError("Sửa giá từng đêm cần quyền của FO Supervisor/Quản lý/Admin."); // AUDIT1256
     if (!o.bd) return;
     if (minus.minusAttempt) return setError(NEGATIVE_MONEY_ERROR);
     const rates: Record<string, number> = {};
+    const warnings: string[] = [];
     for (const n of o.bd.perNight) {
       const raw = editDraft[n.date];
       if (raw == null || raw.trim() === "") return setError(`Chưa nhập giá đêm ${fmtDate(n.date)}.`);
-      const v = Number(raw);
-      if (!Number.isFinite(v) || v < 0) return setError(`Giá đêm ${fmtDate(n.date)} chưa đúng — nhập số tiền từ 0 trở lên.`);
+      const v = parseMoneyInput(raw, currency);
+      const safety = priceSafetyError(v, { min: o.type.priceFloor, max: o.type.priceCeiling });
+      if (safety) return setError(`Giá đêm ${fmtDate(n.date)}: ${safety}`);
+      if (priceCeilingWarning(v, { max: o.type.priceCeiling }))
+        warnings.push(`Đêm ${fmtDate(n.date)}: ${money(v)} cao hơn giá trần ${money(o.type.priceCeiling ?? v)} của ${o.type.name}.`);
+      if (n.price != null && needsPriceDeviationConfirm(n.price, v))
+        warnings.push(`Đêm ${fmtDate(n.date)}: ${money(n.price)} → ${money(v)} (lệch ${Math.round(priceDeviationPct(n.price, v) ?? 0)}%, hơn ${PRICE_DEVIATION_CONFIRM_PCT}%).`);
       rates[n.date] = v;
+    }
+    if (warnings.length && !(await askConfirm(`Giá sửa tay cần xác nhận:\n${warnings.join("\n")}\nVẫn áp dụng giá này?`, "Vẫn áp dụng"))) {
+      setError("Đã huỷ áp dụng giá cần xác nhận — giá cũ giữ nguyên.");
+      return;
     }
     setRateEdits((prev) => ({ ...prev, [o.type.id]: rates }));
     setEditingTypeId(null);
@@ -1356,7 +1368,7 @@ const collector = effectiveCollector; // AUDIT1232
                                     <div className="flex shrink-0 flex-wrap gap-2">
                                       <button type="button" onClick={() => { minus.reset(); setRateEdits((prev) => { const next = { ...prev }; delete next[o.type.id]; return next; }); setEditingTypeId(null); }} className="cb-btn-ghost h-9 px-3 text-xs">Về giá gốc</button>
                                       <button type="button" onClick={() => { minus.reset(); setEditingTypeId(null); }} className="cb-btn-ghost h-9 px-4 text-xs">Hủy</button>
-                                      <button type="button" onClick={() => applyRateEdit(o)} disabled={!canEditRate || minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))} title={permTitle(canEditRate, "sửa giá của đơn")} className="cb-btn-primary h-9 px-4 text-xs disabled:cursor-not-allowed disabled:opacity-50">Áp dụng giá</button>
+                                      <button type="button" onClick={() => void applyRateEdit(o)} disabled={!canEditRate || minus.minusAttempt || Object.values(editDraft).some((v) => isNegativeMoneyText(v))} title={permTitle(canEditRate, "sửa giá của đơn")} className="cb-btn-primary h-9 px-4 text-xs disabled:cursor-not-allowed disabled:opacity-50">Áp dụng giá</button>
                                     </div>
                                   </div>
                                   <div className="grid gap-px border-b border-line bg-line sm:grid-cols-3">

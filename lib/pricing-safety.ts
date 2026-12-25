@@ -1,4 +1,4 @@
-// AUDIT1269-20261224 — luat an toan gia dung chung moi man hinh sua gia.
+// AUDIT1278-20261225 — san/0 chan cung, tran chi canh bao xac nhan, lech >30% xac nhan.
 export const PRICE_HORIZON_DAYS = 550;
 export const PRICE_DEVIATION_CONFIRM_PCT = 30;
 
@@ -7,8 +7,12 @@ export type PriceGuard = { min?: number; max?: number };
 export function priceSafetyError(price: number, guard?: PriceGuard): string | null {
   if (!Number.isFinite(price) || price <= 0) return "Giá phải lớn hơn 0. Muốn ngừng bán hãy dùng Đóng bán, không nhập giá 0.";
   if (guard?.min !== undefined && price < guard.min) return `Giá thấp hơn giá sàn ${guard.min}.`;
-  if (guard?.max !== undefined && price > guard.max) return `Giá cao hơn giá trần ${guard.max}.`;
   return null;
+}
+
+export function priceCeilingWarning(price: number, guard?: PriceGuard): string | null {
+  if (!Number.isFinite(price) || guard?.max === undefined || !Number.isFinite(guard.max) || guard.max <= 0 || price <= guard.max) return null;
+  return `Giá cao hơn giá trần ${guard.max}.`;
 }
 
 export function priceDeviationPct(oldPrice: number | undefined, newPrice: number): number | null {

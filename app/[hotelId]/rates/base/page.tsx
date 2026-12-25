@@ -1,5 +1,6 @@
+// AUDIT1278-20261225 — gia goc: san/0 chan cung; tran + lech >30% xac nhan khi luu.
 "use client";
-// AUDIT1269-20261224 — luu/xoa gia goc tu xep 550 ngay, chan gia <=0/san-tran, xac nhan lech >30%, nhac phu gia, ra soat gia sua tay.
+// AUDIT1269-20261224 — luu/xoa gia goc tu xep 550 ngay, chan gia <=0/san, xac nhan tran/lech >30%, nhac phu gia, ra soat gia sua tay.
 // AUDIT1257-20261223 — vai chi xem (Ke toan/FO): banner giai thich + nut Xac nhan disabled co ly do, khong de o gia disabled im lang.
 // AUDIT1256-20261223 — Gia goc/giai doan/gia san-tran can rates.plans (Quan ly toa/Admin); FO/Supervisor chi xem.
 // NOMINUS3-20261217 — thu nhap dau tru o gia goc/gia san-tran thi o do + khoa luu toi khi xoa trong o.
@@ -26,7 +27,7 @@ import { queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
 import { DatePicker } from "@/components/DatePicker";
 import ConfirmDialog from "@/components/ConfirmDialog"; // AUDIT1269-20261224
-import { PRICE_HORIZON_DAYS, baseCoverage, horizonDates, needsPriceDeviationConfirm, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1269-20261224
+import { PRICE_HORIZON_DAYS, baseCoverage, horizonDates, needsPriceDeviationConfirm, priceCeilingWarning, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1269-20261224
 import { formatMoney } from "@/lib/money";
 import { NEGATIVE_MONEY_ERROR, formatMoneyInput, isNegativeMoneyText, moneyInputText, useMinusAttempt } from "@/lib/money-input"; // NOMINUS3-20261217
 
@@ -213,7 +214,7 @@ export default function BaseRatePage() {
     if (addTo < addFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
     const price = Number(parsePriceInput(addPrice, currency));
     if (addMinus.minusAttempt || isNegativeMoneyText(addPrice)) { setErr(NEGATIVE_MONEY_ERROR); return; } // NOMINUS3-20261217
-    const addSafety = !addPrice ? "Nhập giá cho giai đoạn." : priceSafetyError(price, guards[typeId]); // AUDIT1269-20261224: chan <=0 + san/tran
+    const addSafety = !addPrice ? "Nhập giá cho giai đoạn." : priceSafetyError(price, guards[typeId]); // AUDIT1269-20261224: chan <=0 + san (tran xac nhan luc luu)
     if (addSafety) { setErr(addSafety); return; }
     // Chan giai doan trung nhau cua cung loai phong.
     const overlap = periods.some((p) => p.roomTypeId === typeId && !(addTo < p.from || addFrom > p.to));
@@ -242,7 +243,7 @@ export default function BaseRatePage() {
     if (editTo < editFrom) { setErr("Ngày kết thúc phải sau ngày bắt đầu."); return; }
     const price = Number(parsePriceInput(editPrice, currency));
     if (editMinus.minusAttempt || isNegativeMoneyText(editPrice)) { setErr(NEGATIVE_MONEY_ERROR); return; } // NOMINUS3-20261217
-    const editSafety = !editPrice ? "Nhập giá cho giai đoạn." : priceSafetyError(price, guards[typeId]); // AUDIT1269-20261224: chan <=0 + san/tran
+    const editSafety = !editPrice ? "Nhập giá cho giai đoạn." : priceSafetyError(price, guards[typeId]); // AUDIT1269-20261224: chan <=0 + san (tran xac nhan luc luu)
     if (editSafety) { setErr(editSafety); return; }
     // Chan trung ngay voi giai doan KHAC cua cung loai phong (tru chinh no).
     const overlap = periods.some((p) => p.roomTypeId === typeId && p.id !== editId && !(editTo < p.from || editFrom > p.to));
@@ -421,7 +422,7 @@ export default function BaseRatePage() {
         return;
       }
     }
-    // AUDIT1269-20261224: san/tran <=0 va moi gia giai doan <=0/ngoai san-tran deu chan truoc khi luu.
+    // AUDIT1269-20261224: san/tran <=0 va moi gia giai doan <=0/duoi san deu chan truoc khi luu.
     for (const tid of Object.keys(guards)) {
       const g = guards[tid];
       if ((g.min !== undefined && g.min <= 0) || (g.max !== undefined && g.max <= 0)) {
@@ -450,7 +451,7 @@ export default function BaseRatePage() {
     // Giai doan da luu nhung bi sua (doi ngay/gia) — doi chieu voi ban da luu.
     const edited = periods.filter((p) => !p.id.startsWith("tmp-") && saved.some((s) => s.id === p.id && (s.from !== p.from || s.to !== p.to || s.price !== p.price)));
     const editedOld = saved.filter((s) => edited.some((p) => p.id === s.id));
-    // AUDIT1269-20261224: lech >30% so gia cu (sua giai doan, them giai doan de len gia cu, doi san/tran) phai xac nhan rieng.
+    // AUDIT1269-20261224: lech >30%/tren tran phai xac nhan rieng.
     if (!confirmedDeviation) {
       const deviations: string[] = [];
       for (const p of edited) {
@@ -463,8 +464,15 @@ export default function BaseRatePage() {
         if (oldPrice > 0 && needsPriceDeviationConfirm(oldPrice, p.price))
           deviations.push(`"${types.find((t) => t.id === p.roomTypeId)?.name ?? p.roomTypeId}" giai đoạn mới ${fmtDate(p.from)} – ${fmtDate(p.to)}: ${fmt(oldPrice)} -> ${fmt(p.price)} ${currency} (lệch ${Math.round(priceDeviationPct(oldPrice, p.price) ?? 0)}%)`);
       }
+      for (const p of [...edited, ...news]) {
+        if (priceCeilingWarning(p.price, guards[p.roomTypeId]))
+          deviations.push(`"${types.find((t) => t.id === p.roomTypeId)?.name ?? p.roomTypeId}" ${fmtDate(p.from)} – ${fmtDate(p.to)}: giá ${fmt(p.price)} ${currency} cao hơn giá trần ${fmt(guards[p.roomTypeId]?.max ?? p.price)} ${currency}`);
+      }
       for (const tid of changedGuardIds) {
         const oldG = savedGuards[tid] ?? {}; const newG = guards[tid];
+        const over = periods.filter((p) => p.roomTypeId === tid && priceCeilingWarning(p.price, newG));
+        if (over.length && !edited.some((p) => p.roomTypeId === tid) && !news.some((p) => p.roomTypeId === tid))
+          deviations.push(`Giá trần "${types.find((t) => t.id === tid)?.name ?? tid}" mới thấp hơn giá gốc ở ${over.length} giai đoạn (cao nhất ${fmt(Math.max(...over.map((p) => p.price)))} ${currency}, trần ${fmt(newG.max ?? 0)} ${currency})`);
         if (oldG.min !== undefined && newG.min !== undefined && needsPriceDeviationConfirm(oldG.min, newG.min))
           deviations.push(`Giá sàn "${types.find((t) => t.id === tid)?.name ?? tid}": ${fmt(oldG.min)} -> ${fmt(newG.min)} ${currency}`);
         if (oldG.max !== undefined && newG.max !== undefined && needsPriceDeviationConfirm(oldG.max, newG.max))
@@ -473,7 +481,7 @@ export default function BaseRatePage() {
       if (deviations.length > 0) {
         setSaving(false);
         setConfirmReq({
-          message: `Giá lệch hơn 30% so với giá cũ:\n${deviations.join("\n")}\n\nVẫn lưu và xếp hàng đồng bộ ${PRICE_HORIZON_DAYS} ngày tới?`,
+          message: `Giá cần xác nhận (lệch hơn 30% hoặc trên giá trần):\n${deviations.join("\n")}\n\nVẫn lưu và xếp hàng đồng bộ ${PRICE_HORIZON_DAYS} ngày tới?`,
           onConfirm: () => { setConfirmReq(null); void confirmSave(true); },
         });
         return;
@@ -710,7 +718,7 @@ export default function BaseRatePage() {
               <div className="border-t border-[var(--nui-bg)] px-4 py-3">
                 <div className="text-sm font-bold text-ink">Khoảng giá an toàn</div>
                 <p className="mt-1 text-xs text-[var(--cb-muted)]">
-                  Rào chắn: giá ở các gói giá theo kênh không được thấp hơn giá sàn hoặc cao hơn giá trần — chống gõ nhầm giá {formatMoney(0, currency)} hoặc thừa một số 0. Để trống 1 ô nghĩa là không giới hạn phía đó.
+                  Giá sàn chặn cứng để chống gõ thiếu số 0/bán lỗ; giá trần chỉ cảnh báo và bắt xác nhận vì lễ/Tết có thể bán cao chủ đích. Giá {formatMoney(0, currency)} luôn bị chặn. Để trống 1 ô nghĩa là không giới hạn phía đó.
                 </p>
                 <div className="mt-2 flex flex-wrap items-center gap-3 text-sm text-ink">
                   <label className="flex items-center gap-2 font-medium">

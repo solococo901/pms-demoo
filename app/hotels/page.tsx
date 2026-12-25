@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1279-20261225 — tao khach san chon tien te + mui gio ngay tu dau, bao thanh cong ro, khoa bam dup.
 // AUDIT1258-20261224 — nut Bao cao chuoi (/chain) khi Admin hoac duoc cap reports.chain; vai chi co reports.chain bam Truy cap thi vao /chain.
 // AUDIT1257-20261223 — Truy cap vao dung trang theo vai (landingRouteForPermissions); vai khong co trang nao thi toast giai thich, khong vao bua housekeeping.
 // AUDIT1256-20261223 — chi hien toa duoc gan, vao dung trang theo vai.
@@ -34,7 +35,8 @@ export default function HotelsPage() {
   const [showForm, setShowForm] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [enteringId, setEnteringId] = useState<string | null>(null);
-  const [form, setForm] = useState({ name: "", code: "", address: "", phone: "", email: "" });
+  const [form, setForm] = useState({ name: "", code: "", address: "", phone: "", email: "", currency: "VND", timezone: "Asia/Ho_Chi_Minh" });
+  const [creating, setCreating] = useState(false);
   const [access, setAccess] = useState<HotelAccess | null>(null);
 
   useEffect(() => {
@@ -100,6 +102,7 @@ export default function HotelsPage() {
   }
 
   async function addHotel() {
+    if (creating) return;
     if (!form.name.trim()) { showToast("Chưa nhập tên khách sạn.", "error"); return; }
     const id = form.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
     if (!id) { showToast("Tên khách sạn cần có ít nhất một chữ cái hoặc số.", "error"); return; }
@@ -110,6 +113,7 @@ export default function HotelsPage() {
       showToast("Mã này đã dùng cho khách sạn khác.", "error");
       return;
     }
+    setCreating(true);
     const { error } = await supabase.from("hotels").insert({
       id,
       account_id: ACCOUNT_ID,
@@ -117,9 +121,11 @@ export default function HotelsPage() {
       name: form.name.trim(),
       address: form.address.trim() || null,
       city: null,
+      currency: form.currency,
+      timezone: form.timezone,
       profile: { phone: form.phone.trim(), email: form.email.trim() },
     });
-    if (error) { showToast("Tạo khách sạn trong cơ sở dữ liệu không thành công: " + error.message, "error"); return; }
+    if (error) { setCreating(false); showToast("Tạo khách sạn không thành công: " + error.message, "error"); return; }
     const { error: connError } = await supabase.from("channel_connections").upsert({
       id: `conn-${id}-channex`,
       hotel_id: id,
@@ -136,8 +142,10 @@ export default function HotelsPage() {
       ...p,
       { id, code: code || undefined, name: form.name.trim(), address: form.address.trim() || "—" },
     ]);
-    setForm({ name: "", code: "", address: "", phone: "", email: "" });
+    setForm({ name: "", code: "", address: "", phone: "", email: "", currency: "VND", timezone: "Asia/Ho_Chi_Minh" });
     setShowForm(false);
+    setCreating(false);
+    if (!connError) showToast(`Đã tạo khách sạn "${form.name.trim()}" (${form.currency}, ${form.timezone}). Bấm Quản lí để khai báo loại phòng.`, "success");
   }
 
   const q = query.trim().toLowerCase();
@@ -233,6 +241,17 @@ export default function HotelsPage() {
               placeholder="Số điện thoại"
               className="rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary"
             />
+            <label className="text-sm text-ink">Tiền tệ chính
+              <select value={form.currency} onChange={(e) => setForm({ ...form, currency: e.target.value })} className="mt-1 block w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary">
+                <option value="VND">VND — Việt Nam đồng</option>
+                <option value="USD">USD — Đô la Mỹ</option>
+              </select>
+            </label>
+            <label className="text-sm text-ink">Múi giờ khách sạn
+              <select value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })} className="mt-1 block w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-primary">
+                {[["Asia/Ho_Chi_Minh","Việt Nam (UTC+7)"],["Asia/Bangkok","Bangkok (UTC+7)"],["Asia/Singapore","Singapore (UTC+8)"],["Asia/Jakarta","Jakarta (UTC+7)"],["Asia/Kuala_Lumpur","Kuala Lumpur (UTC+8)"],["Asia/Manila","Manila (UTC+8)"],["Asia/Tokyo","Tokyo (UTC+9)"],["Asia/Seoul","Seoul (UTC+9)"],["Asia/Shanghai","Thượng Hải (UTC+8)"],["Asia/Hong_Kong","Hồng Kông (UTC+8)"],["Asia/Dubai","Dubai (UTC+4)"],["Europe/London","London (UTC+0)"],["Europe/Paris","Paris (UTC+1)"],["America/New_York","New York (UTC-5)"],["America/Los_Angeles","Los Angeles (UTC-8)"],["Australia/Sydney","Sydney (UTC+11)"],["UTC","UTC"]].map(([v,l]) => <option key={v} value={v}>{l}</option>)}
+              </select>
+            </label>
             <input
               value={form.email}
               onChange={(e) => setForm({ ...form, email: e.target.value })}
@@ -241,8 +260,8 @@ export default function HotelsPage() {
             />
           </div>
           <div className="mt-4 flex items-center gap-3">
-            <button onClick={addHotel} className="cb-btn-primary px-4 py-2 text-sm">
-              Tạo khách sạn
+            <button onClick={addHotel} disabled={creating} className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-50">
+              {creating ? "Đang tạo…" : "Tạo khách sạn"}
             </button>
             <button onClick={() => setShowForm(false)} className="cb-btn-ghost px-4 py-2 text-sm">
               Huỷ

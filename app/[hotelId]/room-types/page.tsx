@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1279-20261225 — ban sao ma theo khach san; goi Website/Front Desk tu tao khong chan xoa loai phong.
 // AUDIT1256-20261223 — Loai phong/phong/tien ich can property.edit de sua; luu tu dong chi chay khi co quyen.
 
 // ACCOM3 — app/[hotelId]/room-types/page.tsx (Accommodations — tab Types + Amenities)
@@ -129,7 +130,7 @@ export default function HotelRoomTypesPage() {
         supabase.from("hotels").select("id, name, code, star_rating").eq("id", id).single(),
         supabase.from("room_types").select("*").eq("hotel_id", id),
         supabase.from("rooms").select("*").eq("hotel_id", id),
-        supabase.from("rate_plans").select("room_type_id").eq("hotel_id", id),
+        supabase.from("rate_plans").select("room_type_id, channel_code, channex_id").eq("hotel_id", id),
         supabase.from("reservations").select("id, status").eq("hotel_id", id)
           .not("status", "in", '("cancelled","checked_out")'),
       ]);
@@ -172,7 +173,7 @@ export default function HotelRoomTypesPage() {
         housekeepingStatus: (r.housekeeping_status ?? "clean") as Room["housekeepingStatus"],
         doorlockId: r.doorlock_id ?? undefined,
       })));
-      setPlanTypeIds(new Set((planTypesRes.data ?? []).map((p) => p.room_type_id)));
+      setPlanTypeIds(new Set((planTypesRes.data ?? []).filter((p) => !["website", "frontdesk"].includes(p.channel_code) || p.channex_id).map((p) => p.room_type_id)));
 
       const resRows = resRes.data ?? [];
       if (resRows.length > 0) {
@@ -215,6 +216,7 @@ export default function HotelRoomTypesPage() {
       const keepT = new Set(roomTypes.map((x) => x.id));
       for (const d of dbTypes ?? []) {
         if (!keepT.has(d.id)) {
+          await supabase.from("rate_plans").delete().eq("hotel_id", id).eq("room_type_id", d.id).in("channel_code", ["website", "frontdesk"]).is("channex_id", null);
           const { error } = await supabase.from("room_types").delete().eq("id", d.id);
           if (error) { setDbError("Không xoá được loại phòng trong kho: " + error.message); setSaveState("error"); return; }
         }
@@ -250,7 +252,7 @@ export default function HotelRoomTypesPage() {
 
   function copyRoomType(t: RoomType) {
     if (!canEdit) return;
-    let baseId = slugifyTypeName(t.name + " ban sao");
+    let baseId = `${id}--${slugifyTypeName(t.name + " ban sao")}`;
     let newId = baseId;
     let n = 2;
     while (roomTypes.some((x) => x.id === newId)) { newId = `${baseId}-${n}`; n++; }

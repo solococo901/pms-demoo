@@ -1,7 +1,8 @@
+// AUDIT1278-20261225 — bulk: san/0 chan cung; tran + lech >30% tick xac nhan trong bang xem truoc.
 "use client";
 // AUDIT1277-20261225 — nut copy chep o dau tien da nhap trong khoang dang hien (khong chi Thu 2), chi chep sang cac thu dang hien; doi khoang/kenh/tab xoa nhap an con sot.
 // AUDIT1276-20261225 — chip loai phong la button that, khong long trong button cha; X bo chon bang chuot/phim.
-// AUDIT1269-20261224 — xac nhan tung ngay gia cu->moi truoc khi ap dung, danh dau ghi de gia sua tay, chan gia <=0/san/tran, lech >30% phai tick xac nhan rieng, audit old/new/nguoi lam, xep hang Channex du moi o; han che giu nguyen.
+// AUDIT1269-20261224 — xac nhan tung ngay gia cu->moi truoc khi ap dung, danh dau ghi de gia sua tay, chan gia <=0/san, tren tran/lech >30% phai tick xac nhan rieng, audit old/new/nguoi lam, xep hang Channex du moi o; han che giu nguyen.
 // AUDIT1257-20261223 — vai chi xem mo thang URL hang loat (Ke toan): banner giai thich tung tab can quyen gi, o nhap da disabled khong con im lang.
 // AUDIT1257-20261223 — FO Supervisor KHONG sua gia hang loat: tab Gia khoa, moi duong ghi gia/hoan tac/tao goi deu chan theo rates.edit/rates.plans.
 // AUDIT1256-20261223 — Hang loat: Gia can rates.edit, Han che/dong ban can availability.stop_sell, Phong trong (chan phong) can availability.block.
@@ -49,7 +50,7 @@ import {
 import { holdOn, isActiveBooking, isHoldLive, validateBlock } from "@/lib/booking-rules";
 import { supabase } from "@/lib/supabase";
 import { writeAuditLog } from "@/lib/audit-log";
-import { PRICE_DEVIATION_CONFIRM_PCT, needsPriceDeviationConfirm, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1269
+import { PRICE_DEVIATION_CONFIRM_PCT, needsPriceDeviationConfirm, priceCeilingWarning, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1269
 import { currentHotelId } from "@/lib/current-hotel";
 import { beginChannexQueueBatch, endChannexQueueBatch, queueChannexDates, rangeDates } from "@/lib/channex-outbox";
 import { DateRangePicker } from "@/components/DatePicker";
@@ -116,7 +117,7 @@ type StagedOp =
   | { kind: "availability"; range: { from: string; to: string }; targets: AvailTarget[]; shortfalls: { typeId: string; date: string; wanted: number; got: number }[]; availKind: "out_of_order" | "out_of_service" };
 
 // AUDIT1269: 1 dong xem truoc gia tung ngay truoc khi ap dung.
-type PricePreviewRow = { channel: string; channelName: string; typeId: string; typeName: string; date: string; oldPrice?: number; newPrice: number; manualOverride: boolean; deviationPct: number | null; needsDeviation: boolean; unchanged: boolean; error: string | null };
+type PricePreviewRow = { channel: string; channelName: string; typeId: string; typeName: string; date: string; oldPrice?: number; newPrice: number; manualOverride: boolean; deviationPct: number | null; needsDeviation: boolean; overCeiling: boolean; ceiling?: number; unchanged: boolean; error: string | null };
 const inputCls = "rounded-lg border border-line px-2 py-2 text-ink outline-none focus:border-primary";
 const DOW_ORDER = [1, 2, 3, 4, 5, 6, 0]; // T2..CN
 
@@ -623,7 +624,7 @@ export default function BulkRatesPage() {
             : "";
 
   const targetsCurrent = targets; const channelCurrent = channel; const rangeCurrent = range; // CHANCERT5
-  // AUDIT1269: san/tran lay tu loai phong (priceFloor/priceCeiling);
+  // AUDIT1278: san chan cung, tran canh bao; lay tu loai phong (priceFloor/priceCeiling);
   // san/tran = 0 hoac chua dat thi khong ap (chi chan gia <= 0).
   function priceBlockError(typeId: string, value: number): string | null {
     const t = roomTypesDb.find((x) => x.id === typeId);
@@ -631,8 +632,7 @@ export default function BulkRatesPage() {
     const max = t?.priceCeiling && t.priceCeiling > 0 ? t.priceCeiling : undefined;
     if (!priceSafetyError(value, { min, max })) return null;
     if (!Number.isFinite(value) || value <= 0) return "Giá phải lớn hơn 0. Muốn ngừng bán hãy dùng Đóng bán, không nhập giá 0.";
-    if (min !== undefined && value < min) return `Giá ${fmt(value, currency)} thấp hơn giá sàn ${fmt(min, currency)} của loại phòng này — không lưu được.`;
-    return `Giá ${fmt(value, currency)} cao hơn giá trần ${fmt(max ?? 0, currency)} của loại phòng này — không lưu được.`;
+    return `Giá ${fmt(value, currency)} thấp hơn giá sàn ${fmt(min ?? 0, currency)} của loại phòng này — không lưu được.`;
   }
   // AUDIT1269: dung danh sach tung ngay gia cu -> gia moi cho ca dot
   // (gom moi kenh/loai phong da xep + phan dang nhap). O trung nhau
@@ -657,6 +657,8 @@ export default function BulkRatesPage() {
           date: t.date, oldPrice, newPrice: t.value, manualOverride,
           deviationPct: priceDeviationPct(oldPrice, t.value),
           needsDeviation: needsPriceDeviationConfirm(oldPrice, t.value),
+          overCeiling: !!priceCeilingWarning(t.value, { max: roomTypesDb.find((x) => x.id === t.typeId)?.priceCeiling }),
+          ceiling: roomTypesDb.find((x) => x.id === t.typeId)?.priceCeiling,
           unchanged: oldPrice !== undefined && oldPrice === t.value,
           error: priceBlockError(t.typeId, t.value),
         });
@@ -673,7 +675,7 @@ export default function BulkRatesPage() {
     if (!batch && bulkError) { showToast(bulkError, "error"); return false; }
     if (targets.length === 0 || (!batch && saving)) return false;
     // AUDIT1269: chan ca dot truoc khi ghi bat ki o nao neu co gia
-    // <=0/san/tran (ke ca dot da xep tu truoc khi doi san/tran).
+    // <=0/san (ke ca dot da xep tu truoc khi doi san).
     for (const t of targets) {
       const err = priceBlockError(t.typeId, t.value);
       if (err) {
@@ -1638,6 +1640,8 @@ export default function BulkRatesPage() {
         const rows = priceConfirm.rows;
         const manualCount = rows.filter((r) => r.manualOverride).length;
         const deviationRows = rows.filter((r) => r.needsDeviation);
+        const ceilingRows = rows.filter((r) => r.overCeiling);
+        const confirmRows = rows.filter((r) => r.needsDeviation || r.overCeiling);
         const otherOps = priceConfirm.ops.filter((op) => op.kind !== "price");
         return (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Xác nhận cập nhật giá hàng loạt" onClick={(e) => { if (e.target === e.currentTarget && !saving) setPriceConfirm(null); }}>
@@ -1649,6 +1653,7 @@ export default function BulkRatesPage() {
                 {" · "}{[...new Set(rows.map((r) => r.typeName))].join(", ")}
                 {manualCount > 0 && <> · <b className="text-warning">{manualCount} ô ghi đè giá sửa tay</b></>}
                 {deviationRows.length > 0 && <> · <b className="text-danger">{deviationRows.length} ô lệch &gt;{PRICE_DEVIATION_CONFIRM_PCT}%</b></>}
+                {ceilingRows.length > 0 && <> · <b className="text-warning">{ceilingRows.length} ô trên giá trần</b></>}
               </p>
               <p className="mt-1 text-sm text-muted">Hạn chế hiện có trên các ô này (đóng bán, số đêm tối thiểu/tối đa, CTA/CTD) được giữ nguyên — đợt này chỉ đổi giá.</p>
               {otherOps.length > 0 && (
@@ -1658,10 +1663,10 @@ export default function BulkRatesPage() {
                     : `Chặn phòng · ${op.range.from} ~ ${op.range.to} (${op.targets.length} lượt)`).join("; ")}.
                 </p>
               )}
-              {deviationRows.length > 0 && (
+              {confirmRows.length > 0 && (
                 <label className="mt-3 flex cursor-pointer items-start gap-2 rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger">
                   <input type="checkbox" className="mt-0.5" checked={deviationAck} onChange={(e) => setDeviationAck(e.target.checked)} />
-                  Tôi đã kiểm tra {deviationRows.length} ô giá lệch hơn {PRICE_DEVIATION_CONFIRM_PCT}% so với giá cũ (dòng đánh dấu đỏ dưới đây) và vẫn muốn áp dụng.
+                  Tôi đã kiểm tra {confirmRows.length} ô cần xác nhận{deviationRows.length ? ` (${deviationRows.length} ô lệch hơn ${PRICE_DEVIATION_CONFIRM_PCT}%` : ""}{deviationRows.length && ceilingRows.length ? ", " : ""}{ceilingRows.length ? `${ceilingRows.length} ô trên giá trần` : ""}{deviationRows.length ? ")" : ""} và vẫn muốn áp dụng.
                 </label>
               )}
               <div className="mt-3 max-h-[50vh] overflow-auto rounded-lg border border-line">
@@ -1677,7 +1682,7 @@ export default function BulkRatesPage() {
                   </thead>
                   <tbody>
                     {rows.map((r, i) => (
-                      <tr key={`${r.channel}|${r.typeId}|${r.date}|${i}`} className={`border-t border-line ${r.needsDeviation ? "bg-danger-soft" : ""}`}>
+                      <tr key={`${r.channel}|${r.typeId}|${r.date}|${i}`} className={`border-t border-line ${r.needsDeviation ? "bg-danger-soft" : r.overCeiling ? "bg-warning-soft" : ""}`}>
                         <td className="whitespace-nowrap px-3 py-1.5 tabular-nums">{r.date} ({WEEKDAYS[dayParts(r.date).dow]})</td>
                         <td className="whitespace-nowrap px-3 py-1.5">{r.channelName}</td>
                         <td className="px-3 py-1.5">{r.typeName}</td>
@@ -1687,6 +1692,7 @@ export default function BulkRatesPage() {
                         <td className="px-3 py-1.5">
                           {r.manualOverride && <span className="mr-1 rounded-full bg-warning-soft px-2 py-0.5 text-xs font-bold text-warning">Ghi đè giá sửa tay</span>}
                           {r.needsDeviation && r.deviationPct !== null && <span className="mr-1 rounded-full bg-danger px-2 py-0.5 text-xs font-bold text-white">Lệch {Math.round(r.deviationPct)}%</span>}
+                          {r.overCeiling && <span className="mr-1 rounded-full bg-warning-soft px-2 py-0.5 text-xs font-bold text-warning">Trên trần{r.ceiling ? ` ${fmt(r.ceiling, currency)}` : ""}</span>}
                           {r.unchanged && <span className="text-xs text-muted">Không đổi</span>}
                         </td>
                       </tr>
@@ -1698,7 +1704,7 @@ export default function BulkRatesPage() {
                 <button onClick={() => setPriceConfirm(null)} disabled={saving} className="cb-btn-ghost px-4 py-2 text-sm disabled:opacity-50">Hủy, chưa áp dụng</button>
                 <button
                   onClick={() => { const ops = priceConfirm.ops; setPriceConfirm(null); void applyBulkOps(ops); }}
-                  disabled={saving || (deviationRows.length > 0 && !deviationAck)}
+                  disabled={saving || (confirmRows.length > 0 && !deviationAck)}
                   className="cb-btn-primary px-5 py-2 text-sm disabled:opacity-50"
                 >
                   Xác nhận áp dụng {rows.length} ô giá{otherOps.length > 0 ? " + phần còn lại của đợt" : ""}

@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1279-20261225 — ma loai phong gan theo khach san (trung ten khac toa khong con loi), tu tao goi Website + Front Desk.
 // AUDIT1274-20261225 — tao loai phong xong chuyen dung trang chi tiet /hotels/[id]/room-types/[typeId] (truoc day thieu /hotels nen 404).
 // NEGMONEY1-20261217 — so khach/dien tich/so giuong am hoac 0: bao loi + chan luu/them.
 // NOMINUS2-20261217 — thu go dau tru thi o do + khoa luu/them toi khi xoa trong o.
@@ -603,8 +604,9 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
     const numErr = numericError();
     if (numErr) { setDbError(numErr); showToast(numErr, "error"); return; }
     if (!type.name.trim()) { showToast("Chưa nhập tên loại phòng.", "error"); return; }
-    const newId = slugifyTypeName(type.name);
-    if (allTypes.some((t) => t.id === newId)) { showToast("Loại phòng này đã tồn tại ở khách sạn này.", "error"); return; }
+    const slug = slugifyTypeName(type.name);
+    if (allTypes.some((t) => slugifyTypeName(t.name) === slug)) { showToast("Loại phòng này đã tồn tại ở khách sạn này.", "error"); return; }
+    const newId = `${id}--${slug}`;
     const code = (type.code ?? "").trim().toUpperCase() || autoCodeFromName(type.name);
     if (allCodes.some((c) => (c.code ?? "").toUpperCase() === code)) { showToast(`Mã "${code}" đã có — đổi mã khác.`, "error"); return; }
     const size = type.sizeM2;
@@ -631,8 +633,27 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
         adultsIncluded: type.adultsIncluded ?? null, childrenIncluded: type.childrenIncluded ?? null,
       },
     });
-    if (error) { setDbError(error.message); return; }
-    showToast(`Đã tạo loại phòng "${type.name.trim()}" — thêm phòng vật lý ở tab Units.`, "success");
+    if (error) { setDbError("Không tạo được loại phòng. Kiểm tra tên/mã rồi thử lại."); showToast("Không tạo được loại phòng — xem thông báo trên trang.", "error"); return; }
+    // Tu tao goi Website (goc) + Front Desk (ke thua gia goc) de dat phong duoc ngay.
+    const { data: existingPlans } = await supabase.from("rate_plans").select("id, channel_code").eq("hotel_id", id).eq("room_type_id", newId);
+    let websitePlanId = (existingPlans ?? []).find((p) => p.channel_code === "website")?.id as string | undefined;
+    if (!websitePlanId) {
+      websitePlanId = `plan-web-${newId}`;
+      const { error: webErr } = await supabase.from("rate_plans").insert({
+        id: websitePlanId, hotel_id: id, account_id: ACCOUNT_ID, room_type_id: newId,
+        channel_code: "website", name: "Website", cancellation_policy: "flexible",
+        meal_plan: "room_only", policy_id: null, derived_from_id: null, formula_id: null,
+      });
+      if (webErr) websitePlanId = undefined;
+    }
+    if (websitePlanId && !(existingPlans ?? []).some((p) => p.channel_code === "frontdesk")) {
+      await supabase.from("rate_plans").insert({
+        id: `plan-fd-${newId}`, hotel_id: id, account_id: ACCOUNT_ID, room_type_id: newId,
+        channel_code: "frontdesk", name: "Front Desk", cancellation_policy: "flexible",
+        meal_plan: "room_only", policy_id: null, derived_from_id: websitePlanId, formula_id: null,
+      });
+    }
+    showToast(`Đã tạo loại phòng "${type.name.trim()}" kèm gói Website + Front Desk — thêm phòng vật lý ở tab Units.`, "success");
     router.push(`/hotels/${id}/room-types/${newId}`);
   };
 

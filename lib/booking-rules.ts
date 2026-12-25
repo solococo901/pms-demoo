@@ -1,4 +1,4 @@
-// AUDIT1269-20261224 — gia dem <=0/sai/ngoai san-tran khong ban duoc o tao/sua/gia han (dem cu da chot khong bi chan nguoc).
+// AUDIT1278-20261225 — gia dem <=0/sai/duoi san khong ban duoc; tren tran van ban sau canh bao o man nhap o tao/sua/gia han (dem cu da chot khong bi chan nguoc).
 // AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
 // AUDIT1252-20261222 — Courtesy Hold chi trung khi cung phong; phong khac cung ngay van giu duoc.
 // AUDIT1251-20261222 — chan phong ca 2 loai (Blocked Dates/Phòng hỏng + Out of Service/Tạm đóng) deu tru ton + chan gan/nhan/giu nhu Cloudbeds.
@@ -459,7 +459,7 @@ export function validateStay(
 export type PriceBreakdown = {
   perNight: { date: string; price: number | null }[];
   unpriced: string[];
-  // AUDIT1269: dem CO gia nhung gia khong ban duoc (<=0/NaN/ngoai san-tran),
+  // AUDIT1278: dem CO gia nhung gia khong ban duoc (<=0/NaN/duoi san; tren tran van ban),
   // la tap con cua unpriced. Optional de cac cho dung breakdown tu gia da
   // chot (split-stay) khong phai khai lai.
   invalid?: string[];
@@ -468,7 +468,7 @@ export type PriceBreakdown = {
   grandTotal: number;
 };
 
-// AUDIT1269: 1 dem chi ban duoc khi gia huu han, > 0 va trong san/tran
+// AUDIT1278: 1 dem chi ban duoc khi gia huu han, > 0 va khong duoi san
 // (neu noi goi truyen san/tran cua loai phong). San/tran hong cung chan.
 export function isSellableNightPrice(price: number | undefined, guard?: PriceGuard): price is number {
   if (price === undefined) return false;
@@ -478,7 +478,7 @@ export function isSellableNightPrice(price: number | undefined, guard?: PriceGua
 }
 
 /** Gia that tung dem + phu thu them khach. Dem chua co gia hoac gia khong
- * ban duoc (<=0/NaN/ngoai san-tran) -> price null, vao unpriced (gia sai
+ * ban duoc (<=0/NaN/duoi san) -> price null, vao unpriced (gia sai
  * con vao invalid) de moi noi kiem tra ban deu chan, ke ca khi dem khac/
  * phu thu lam tong > 0. */
 export function priceBreakdown(
@@ -513,7 +513,7 @@ export function priceBreakdown(
 
 /** Ap gia tung dem da sua tay cua 1 don len bang gia tinh tu goi.
  * Chi doi nhung dem co trong ban do — dem moi khi gia han/doi ngay
- * van tinh theo gia goi. AUDIT1269: gia sua tay <=0/NaN/ngoai san-tran
+ * van tinh theo gia goi. AUDIT1278: gia sua tay <=0/NaN/duoi san
  * la dem khong ban duoc (price null + invalid), khong am tham giu gia
  * goi de ban tiep voi gia khac gia da nhap. */
 export function applyNightlyRates(bd: PriceBreakdown, nightlyRates?: Record<string, number> | null, priceGuard?: PriceGuard, exemptPriceDates?: string[]): PriceBreakdown {
@@ -748,7 +748,7 @@ export function validateCreate(
     input.priceGuard,
     input.exemptPriceDates,
   );
-  // AUDIT1269: dem moi thieu gia/gia <=0/sai/ngoai san-tran deu chan, ke
+  // AUDIT1269: dem moi thieu gia/gia <=0/sai/duoi san deu chan, ke
   // ca khi phu thu/dich vu/dem khac lam tong > 0. Dem da chot cua don cu
   // (validateEdit danh dau) da duoc priceBreakdown/applyNightlyRates giu
   // gia cu va khong dua vao unpriced; dem cu ma mat gia han (khong co so
@@ -759,7 +759,7 @@ export function validateCreate(
     return {
       ...fail(
         blockingInvalid.length > 0
-          ? `Giá đêm ${blockingInvalid.map(fmtDateShort).join(", ")} không bán được (giá phải lớn hơn 0 và nằm trong khoảng giá sàn/trần) — sửa giá ở Lịch giá rồi tạo lại đơn. Muốn ngừng bán hãy dùng Đóng bán, không nhập giá 0.`
+          ? `Giá đêm ${blockingInvalid.map(fmtDateShort).join(", ")} không bán được (giá phải lớn hơn 0 và không thấp hơn giá sàn) — sửa giá ở Lịch giá rồi tạo lại đơn. Muốn ngừng bán hãy dùng Đóng bán, không nhập giá 0.`
           : `Chưa có giá đêm ${blockingUnpriced.map(fmtDateShort).join(", ")} — nhập giá ở Lịch giá rồi tạo lại đơn.`,
       ),
       breakdown,
@@ -1002,11 +1002,11 @@ export function validateExtend(
     opts?.currency,
     opts?.priceGuard,
   );
-  // AUDIT1269: dem them thieu gia/gia <=0/sai/ngoai san-tran deu chan.
+  // AUDIT1269: dem them thieu gia/gia <=0/sai/duoi san deu chan.
   if (breakdown.unpriced.length > 0)
     return fail(
       (breakdown.invalid ?? []).length > 0
-        ? `Giá đêm ${(breakdown.invalid ?? []).map(fmtDateShort).join(", ")} không bán được (giá phải lớn hơn 0 và nằm trong khoảng giá sàn/trần) — sửa giá ở Lịch giá rồi gia hạn. Muốn ngừng bán hãy dùng Đóng bán, không nhập giá 0.`
+        ? `Giá đêm ${(breakdown.invalid ?? []).map(fmtDateShort).join(", ")} không bán được (giá phải lớn hơn 0 và không thấp hơn giá sàn) — sửa giá ở Lịch giá rồi gia hạn. Muốn ngừng bán hãy dùng Đóng bán, không nhập giá 0.`
         : `Chưa có giá đêm ${breakdown.unpriced.map(fmtDateShort).join(", ")} — nhập giá ở Lịch giá rồi gia hạn.`,
     );
   // Min/max stay tinh tren ca ky o (tu ngay den doan dau), khong rieng doan cuoi.

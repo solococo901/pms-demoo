@@ -1,4 +1,4 @@
-// AUDIT1269-20261224 — gia thieu/sai/ngoai san-tran thi stop_sell, van gui ton + restrictions; loi tai moi bang deu nem, phan trang het.
+// AUDIT1278-20261225 — gia thieu/sai/duoi san thi stop_sell; tren tran van gui ban, van gui ton + restrictions; loi tai moi bang deu nem, phan trang het.
 // AUDIT1251-20261222 — ton Channex tru ca Blocked Dates lan Out of Service.
 // CHANCERT5-20261221 — dedupe theo nen da gui tich luy tung truong + nhan sending ket.
 // CHANCERT4-20261221 — gop tung truong moi khoa, khong mat luu cu; dedupe tung truong da gui.
@@ -36,8 +36,8 @@ import { priceSafetyError, type PriceGuard } from "@/lib/pricing-safety";
 
 const OTA_CHANNELS = ["booking_com", "expedia", "airbnb", "agoda"];
 
-// AUDIT1269: gia ban duoc tren Channex phai co that, huu han, > 0 va nam
-// trong san/tran cua loai phong. San/tran hong (NaN/am) cung coi la khong
+// AUDIT1278: gia ban duoc tren Channex phai co that, huu han, > 0 va
+// khong duoi san cua loai phong; tren tran van gui. San/tran hong (NaN/am) cung coi la khong
 // ban duoc — dong ban con hon gui gia sai len kenh.
 export function isChannexSellablePrice(price: number | undefined, guard?: PriceGuard): price is number {
   if (price === undefined) return false;
@@ -392,7 +392,7 @@ export async function computeChannexValues(
     for (const date of uniqueDates) {
       const v: RestrictionValue = { rate_plan_id: channexId, date };
       // AUDIT1269: tinh gia hieu luc cho MOI goi OTA ke ca goi Channex tu
-      // suy gia — gia thieu/sai/ngoai san-tran thi dong ban dem do (duoi),
+      // suy gia — gia thieu/sai/duoi san thi dong ban dem do (duoi),
       // khong gui gia sai; ton + restrictions van gui nhu cu. Goi suy ra
       // tren Channex gia dung van khong gui rate (Channex tu suy, giu nguyen
       // payload chung nhan), chi them stop_sell khi gia khong ban duoc.

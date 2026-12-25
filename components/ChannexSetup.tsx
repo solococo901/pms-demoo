@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1279-20261225 — chi loai co phong vat ly moi tinh thiet lap; 0 loai/0 phong khong bao du.
 // AUDIT1256-20261223 — Thiet lap/mapping Channex can channels.edit (Admin); vai khac chi xem trang thai.
 // AUDIT1222-20261221 — gui token dang nhap + hotelId cho route setup; ma tai khoan lay tu toa, bo ma demo.
 // CHANPART2-20261219 — goi OTA thieu: gia khoi tao > 0 + ten rieng tung loai phong.
@@ -135,7 +136,10 @@ export default function ChannexSetup() {
 
   useEffect(() => { load(); }, [load]);
 
-  const missingTypes = types.filter((t) => !t.channexId);
+  const sellableTypes = types.filter((t) => t.roomCount > 0);
+  const zeroRoomTypes = types.filter((t) => t.roomCount === 0);
+  const sellableTypeIds = new Set(sellableTypes.map((t) => t.id));
+  const missingTypes = sellableTypes.filter((t) => !t.channexId);
   // Gói chuan OTA suy ra tu gia Website thi tao tren Channex dang DOC LAP (PMS tu tinh gia roi gui len),
   // khong phai gói ke thua — vi Channex khong suy gia tu gói Website duoc (gói Website khong phai gói OTA tren Channex).
   // Chi gói suy ra tu gói OTA (vd gói khong hoan huy suy ra tu gói linh hoat cung kenh) moi la gói ke thua.
@@ -146,15 +150,16 @@ export default function ChannexSetup() {
     return pc !== undefined && !OTA_CHANNELS.includes(pc);
   };
   const missingPlans = plans.filter((p) => {
+    if (!sellableTypeIds.has(p.roomTypeId)) return false;
     if (p.channexId) return false;
     if (!p.derived) return true;
     return isWebsiteDerived(p);
   });
-  const derivedMissing = plans.filter((p) => p.derived && !p.channexId && !isWebsiteDerived(p));
+  const derivedMissing = plans.filter((p) => sellableTypeIds.has(p.roomTypeId) && p.derived && !p.channexId && !isWebsiteDerived(p));
   // CHANPART1: loai phong moi chua co goi PMS cua kenh nao thi Channex cung
   // khong co goi do — phai tao goi PMS truoc, khong chi tao phan da co.
-  const missingPmsPlanCount = types.reduce((n, ty) => n + OTA_CHANNELS.filter((code) => !plans.some((pl) => pl.channelCode === code && pl.roomTypeId === ty.id)).length, 0);
-  const nothingToDo = !!propertyId && missingTypes.length === 0 && missingPlans.length === 0 && derivedMissing.length === 0 && missingPmsPlanCount === 0;
+  const missingPmsPlanCount = sellableTypes.reduce((n, ty) => n + OTA_CHANNELS.filter((code) => !plans.some((pl) => pl.channelCode === code && pl.roomTypeId === ty.id)).length, 0);
+  const nothingToDo = !!propertyId && sellableTypes.length > 0 && missingTypes.length === 0 && missingPlans.length === 0 && derivedMissing.length === 0 && missingPmsPlanCount === 0;
   const orphanMapping = !propertyId && (types.some((t) => !!t.channexId) || plans.some((p) => !!p.channexId));
 
   // CHANPART1: tao goi chuan PMS con thieu (moi loai phong x 4 kenh OTA),
@@ -175,7 +180,7 @@ export default function ChannexSetup() {
       return hotelPayload.currency === "VND" ? "500000.00" : "100.00";
     };
     // AUDIT1222: ma tai khoan that cua toa (bo ma demo ghi thang).
-    const needsPlanInsert = types.some((ty) =>
+    const needsPlanInsert = sellableTypes.some((ty) =>
       !rows.some((r) => r.channel_code === "website" && r.room_type_id === ty.id) ||
       OTA_CHANNELS.some((code) => !rows.some((r) => r.channel_code === code && r.room_type_id === ty.id)));
     const accountId = needsPlanInsert ? await hotelAccountId(HOTEL_ID) : null;
@@ -183,7 +188,7 @@ export default function ChannexSetup() {
       return { newPlans, errors: ["Không đọc được tài khoản của khách sạn nên chưa tạo gói giá còn thiếu. Đăng nhập lại rồi thử lại."] };
     }
     const websiteByType = new Map<string, string>();
-    for (const ty of types) {
+    for (const ty of sellableTypes) {
       const web = rows.find((r) => r.channel_code === "website" && r.room_type_id === ty.id);
       if (web) { websiteByType.set(ty.id, web.id); continue; }
       const id = `plan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -196,7 +201,7 @@ export default function ChannexSetup() {
       if (error) errors.push(`Gói Website ${ty.name}: ${error.message}`);
       else websiteByType.set(ty.id, id);
     }
-    for (const ty of types) {
+    for (const ty of sellableTypes) {
       for (const code of OTA_CHANNELS) {
         if (rows.some((r) => r.channel_code === code && r.room_type_id === ty.id)) continue;
         const webId = websiteByType.get(ty.id);
@@ -419,7 +424,7 @@ export default function ChannexSetup() {
               {types.map((t) => (
                 <li key={t.id} className="flex items-center justify-between rounded-lg bg-primary-soft px-3 py-1.5 text-sm">
                   <span className="text-ink">{t.name} ({t.roomCount} phòng)</span>
-                  {statusText(!!t.channexId)}
+                  {t.roomCount === 0 ? <span className="font-medium text-warning">○ Chưa có phòng — chưa đưa lên Channex</span> : statusText(!!t.channexId)}
                 </li>
               ))}
             </ul>
@@ -432,11 +437,11 @@ export default function ChannexSetup() {
             <p className="mt-1 pl-8 text-xs text-muted">Mỗi kênh cần 1 gói giá trên Channex thì PMS mới gửi giá lên được. Giá gói này do PMS tự tính từ giá gốc.</p>
             <ul className="mt-2 space-y-1.5 pl-8">
               {OTA_CHANNELS.map((code) => {
-                const ps = plans.filter((p) => p.channelCode === code);
+                const ps = plans.filter((p) => p.channelCode === code && sellableTypeIds.has(p.roomTypeId));
                 const withId = ps.filter((p) => !!p.channexId).length;
                 const done = ps.length > 0 && withId === ps.length;
-                const note = ps.length < types.length
-                  ? `○ Còn thiếu gói cho ${types.length - ps.length} loại phòng — bấm nút dưới để tạo`
+                const note = ps.length < sellableTypes.length
+                  ? `○ Còn thiếu gói cho ${sellableTypes.length - ps.length} loại phòng — bấm nút dưới để tạo`
                   : ps.length === 0
                   ? "○ Chưa có gói giá — nhập giá ở Lịch giá trước"
                   : withId > 0 && withId < ps.length
@@ -454,12 +459,13 @@ export default function ChannexSetup() {
           <div className="mt-4 flex items-center gap-3">
             <button
               onClick={runAllMissing}
-              disabled={!canEdit || (busy || nothingToDo || orphanMapping)}
+              disabled={!canEdit || (busy || nothingToDo || orphanMapping || sellableTypes.length === 0)}
               className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-60"
             >
-              {busy ? "Đang tạo trên Channex..." : nothingToDo ? "Đã thiết lập đủ" : "Tạo phần còn thiếu trên Channex"}
+              {busy ? "Đang tạo trên Channex..." : nothingToDo ? "Đã thiết lập đủ" : sellableTypes.length === 0 ? "Chưa có loại phòng có phòng để thiết lập" : "Tạo phần còn thiếu trên Channex"}
             </button>
-            {nothingToDo && <span className="text-sm text-success">Đã đủ — giá và tồn phòng đã có thể gửi lên Channex.</span>}
+            {nothingToDo && <span className="text-sm text-success">Đã đủ cho {sellableTypes.length} loại có phòng — giá và tồn có thể gửi lên Channex.</span>}
+            {zeroRoomTypes.length > 0 && <span className="text-sm text-warning">{zeroRoomTypes.length} loại chưa có phòng ({zeroRoomTypes.map((t) => t.name).join(", ")}) chưa đưa lên Channex.</span>}
             {orphanMapping && <span className="text-sm text-danger">Loại phòng/gói giá đã có mã Channex nhưng PMS chưa nhớ mã property. Không bấm tạo nữa để tránh sinh property trùng; cần gắn lại đúng property cũ.</span>}
           </div>
           {msg && <p className="mt-3 rounded-lg bg-success-soft px-3 py-2 text-sm text-success">{msg}</p>}

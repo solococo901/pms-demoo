@@ -1,5 +1,6 @@
+// AUDIT1278-20261225 — gia kenh %: san/0 chan cung; tran + lech >30% xac nhan khi luu.
 "use client";
-// AUDIT1269-20261224 — luu % tu xep 550 ngay, chan gia kenh <=0/san-tran, xac nhan lech >30%, nhac phu gia goc.
+// AUDIT1269-20261224 — luu % tu xep 550 ngay, chan gia kenh <=0/san, xac nhan tran/lech >30%, nhac phu gia goc.
 // AUDIT1257-20261223 — vai chi xem (Ke toan/FO): banner giai thich + nut Xac nhan disabled co ly do, khong de o % disabled im lang.
 // AUDIT1256-20261223 — Cach tinh gia kenh/% can rates.plans (Quan ly toa/Admin); FO/Supervisor chi xem.
 // REG40FIX-20261216 — go -100 khong bi bien thanh +100; % <=-100 chan luu.
@@ -27,7 +28,7 @@ import { queueChannexDates } from "@/lib/channex-outbox";
 import { writeAuditLog } from "@/lib/audit-log";
 import { formatMoneyExact } from "@/lib/money"; // CURR3-20261218
 import ConfirmDialog from "@/components/ConfirmDialog"; // AUDIT1269-20261224
-import { PRICE_HORIZON_DAYS, baseCoverage, horizonDates, needsPriceDeviationConfirm, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1269-20261224
+import { PRICE_HORIZON_DAYS, baseCoverage, horizonDates, needsPriceDeviationConfirm, priceCeilingWarning, priceDeviationPct, priceSafetyError } from "@/lib/pricing-safety"; // AUDIT1269-20261224
 
 const ACCOUNT_ID = "11111111-1111-1111-1111-111111111111";
 // Website dung dau, roi cac kenh OTA.
@@ -269,7 +270,7 @@ export default function OtaPage() {
         return;
       }
     }
-    // AUDIT1269-20261224: gia kenh sau % phai >0 va trong san/tran o moi giai doan tu hom nay; lech >30% phai xac nhan.
+    // AUDIT1269-20261224: gia kenh sau % phai >0 va khong duoi san; tren tran/lech >30% phai xac nhan.
     const deviations: string[] = [];
     for (const t of types) {
       const d = drafts[t.id]; const sv = saved[t.id];
@@ -277,6 +278,7 @@ export default function OtaPage() {
       const futurePeriods = periods.filter((pd) => pd.roomTypeId === t.id && pd.to >= todayStr() && pd.price > 0);
       const samples = futurePeriods.length > 0 ? futurePeriods : (basePriceOn(periods, t.id, viewDate) > 0 ? [{ id: "", roomTypeId: t.id, from: viewDate, to: viewDate, price: basePriceOn(periods, t.id, viewDate) }] : []);
       let worst: { from: string; oldPrice: number; newPrice: number; pct: number } | null = null;
+      let ceilingWorst: { from: string; newPrice: number; max: number } | null = null;
       for (const pd of samples) {
         const newPrice = channelPrice(pd.price, d.mode, d.pct, currency);
         const safety = priceSafetyError(newPrice, { min: t.minPrice, max: t.maxPrice });
@@ -284,6 +286,8 @@ export default function OtaPage() {
           setErr(`${chName} — "${t.name}" từ ${fmtDate(pd.from)}: giá kênh ${fmt(newPrice, currency)} ${currency}. ${safety}`);
           setSaving(false); return;
         }
+        if (priceCeilingWarning(newPrice, { max: t.maxPrice }) && (!ceilingWorst || newPrice > ceilingWorst.newPrice))
+          ceilingWorst = { from: pd.from, newPrice, max: t.maxPrice ?? newPrice };
         const oldPrice = channelPrice(pd.price, sv?.mode ?? "inherit", sv?.pct ?? 0, currency);
         if (needsPriceDeviationConfirm(oldPrice, newPrice)) {
           const pct = priceDeviationPct(oldPrice, newPrice) ?? 0;
@@ -291,11 +295,12 @@ export default function OtaPage() {
         }
       }
       if (worst) deviations.push(`"${t.name}" (${chName}) từ ${fmtDate(worst.from)}: ${fmt(worst.oldPrice, currency)} -> ${fmt(worst.newPrice, currency)} ${currency} (lệch ${Math.round(worst.pct)}%)`);
+      if (ceilingWorst) deviations.push(`"${t.name}" (${chName}) từ ${fmtDate(ceilingWorst.from)}: giá kênh ${fmt(ceilingWorst.newPrice, currency)} ${currency} cao hơn giá trần ${fmt(ceilingWorst.max, currency)} ${currency}`);
     }
     if (!confirmedDeviation && deviations.length > 0) {
       setSaving(false);
       setConfirmReq({
-        message: `Giá kênh lệch hơn 30% so với cách tính cũ:\n${deviations.join("\n")}\n\nVẫn lưu và xếp hàng đồng bộ ${PRICE_HORIZON_DAYS} ngày tới?`,
+        message: `Giá kênh cần xác nhận (lệch hơn 30% hoặc trên giá trần):\n${deviations.join("\n")}\n\nVẫn lưu và xếp hàng đồng bộ ${PRICE_HORIZON_DAYS} ngày tới?`,
         onConfirm: () => { setConfirmReq(null); void confirmSave(true); },
       });
       return;
