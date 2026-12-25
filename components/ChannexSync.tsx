@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1273-20261225 — dong bo xong bao trang Kenh ban tai lai the OTA + gio dong bo.
 // AUDIT1256-20261223 — Dong bo Channex can channels.sync (FO Supervisor tro len); FO chi xem.
 
 // AUDIT1222-20261221 — gui token dang nhap + hotelId cho route sync; ma tai khoan lay tu toa, bo ma demo.
@@ -92,7 +93,11 @@ export default function ChannexSync() {
           );
         }
         // Ghi dau thoi gian theo tung kenh da ket noi (CHANSYNC19).
-        void connectedChannelCodes(HOTEL_ID).then((codes) => stampSyncTimes(HOTEL_ID, codes));
+        try {
+          const codes = await connectedChannelCodes(HOTEL_ID);
+          await stampSyncTimes(HOTEL_ID, codes);
+        } catch { /* dong bo da xong, chi loi ghi gio */ }
+        window.dispatchEvent(new Event("channex-sync-complete"));
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Đồng bộ thất bại.");

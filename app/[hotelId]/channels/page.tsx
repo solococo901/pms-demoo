@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1273-20261225 — the OTA tai lai trang thai khi thiet lap/dong bo Channex xong, khong con hien "Chua ket noi" cu.
 // AUDIT1256-20261223 — Kenh ban: tat/bat ban can availability.stop_sell; kiem tra ket noi can channels.edit.
 // AUDIT1222-20261221 — kiem tra ket noi gui token + hotelId; ma tai khoan lay tu toa, bo ma demo.
 // HEALTHPAGE1-20261221 — the Suc khoe he thong len dau trang Kenh ban.
@@ -10,7 +11,7 @@
 // Moi o kenh hien trang thai THAT doc tu DB; doi sang token toi gian 2026-11-21.
 // Da ket noi = co goi gia mang channex_id; tat ban = tao block dong ban theo kenh.
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useHotelPermissions } from "@/lib/current-role";
 import { useParams } from "next/navigation";
 import { CHANNELS } from "@/lib/mock-data";
@@ -91,8 +92,7 @@ export default function ChannelsPage() {
   }
 
   // ----- LOAD real channel state from Supabase -----
-  useEffect(() => {
-    (async () => {
+  const loadChannelState = useCallback(async () => {
       const [plansRes, blocksRes, typesRes, connRes] = await Promise.all([
         supabase.from("rate_plans").select("channel_code, channex_id").eq("hotel_id", HOTEL_ID),
         supabase.from("inventory_blocks").select("id, scope, channel_code, room_type_id, reason").eq("hotel_id", HOTEL_ID),
@@ -114,8 +114,19 @@ export default function ChannelsPage() {
       setLastSyncAt(settings.last_sync_at ?? null);
       setLastSyncByChannel((settings.last_sync_by_channel ?? {}) as Record<string, string>);
       setLoading(false);
-    })();
   }, [HOTEL_ID]);
+
+  useEffect(() => { void loadChannelState(); }, [loadChannelState]);
+  // Thiet lap/dong bo Channex o the phia tren xong thi tai lai the OTA ngay.
+  useEffect(() => {
+    const reload = () => { void loadChannelState(); };
+    window.addEventListener("channex-setup-complete", reload);
+    window.addEventListener("channex-sync-complete", reload);
+    return () => {
+      window.removeEventListener("channex-setup-complete", reload);
+      window.removeEventListener("channex-sync-complete", reload);
+    };
+  }, [loadChannelState]);
 
   // Gio dong bo rieng tung kenh (CHANSYNC19): kenh co trong ban do thi
   // dung gio cua no; kenh chua tung duoc dong bo thi "chưa từng". Du

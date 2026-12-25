@@ -1,4 +1,6 @@
 "use client";
+// AUDIT1277-20261225 — nut copy chep o dau tien da nhap trong khoang dang hien (khong chi Thu 2), chi chep sang cac thu dang hien; doi khoang/kenh/tab xoa nhap an con sot.
+// AUDIT1276-20261225 — chip loai phong la button that, khong long trong button cha; X bo chon bang chuot/phim.
 // AUDIT1269-20261224 — xac nhan tung ngay gia cu->moi truoc khi ap dung, danh dau ghi de gia sua tay, chan gia <=0/san/tran, lech >30% phai tick xac nhan rieng, audit old/new/nguoi lam, xep hang Channex du moi o; han che giu nguyen.
 // AUDIT1257-20261223 — vai chi xem mo thang URL hang loat (Ke toan): banner giai thich tung tab can quyen gi, o nhap da disabled khong con im lang.
 // AUDIT1257-20261223 — FO Supervisor KHONG sua gia hang loat: tab Gia khoa, moi duong ghi gia/hoan tac/tao goi deu chan theo rates.edit/rates.plans.
@@ -22,7 +24,7 @@
 // Khong the card: loai phong + ten loai sat trai, cac o theo thu trong khoang chum phai; Master hien cong thuc suy ra; nut nhanh 30/90/180 ngay, 1 nam, 500 ngay; o nhap hien dau cham ngan cach hang nghin khi go.
 // Gia goc = gia Website; kenh khac suy ra theo % hoa hong, nhap tay la override (xoa de ve lai gia suy ra).
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useHotelPermissions } from "@/lib/current-role";
 import Link from "next/link";
 import { useParams } from "next/navigation";
@@ -780,15 +782,40 @@ export default function BulkRatesPage() {
     });
   }
 
-  function copyMonday(typeId: string) {
-    if (!canRatesEdit) return;
-    const mon = (values[`${typeId}|1`] ?? "").trim();
-    if (!mon) return;
-    setValues((prev) => {
+  // AUDIT1277: cac thu co that trong khoang dang chon, theo thu tu cot hien.
+  function visibleDowList(): number[] {
+    if (!range.from || !range.to || range.to < range.from) return DOW_ORDER;
+    const set = new Set<number>();
+    for (const date of rangeDates(range.from, range.to)) set.add(dayParts(date).dow);
+    return DOW_ORDER.filter((dow) => set.has(dow));
+  }
+  // O nguon copy = o dau tien da nhap trong cac cot dang hien. Khoang
+  // bat dau Thu 4 thi chep tu Thu 4, khong doi o Thu 2 dang bi an.
+  function copySourceValue(map: Record<string, string>, typeId: string): string {
+    for (const dow of visibleDowList()) {
+      const v = (map[`${typeId}|${dow}`] ?? "").trim();
+      if (v) return v;
+    }
+    return "";
+  }
+  function copyFirstEntered(
+    map: Record<string, string>,
+    setMap: Dispatch<SetStateAction<Record<string, string>>>,
+    typeId: string,
+  ) {
+    const source = copySourceValue(map, typeId);
+    if (!source) return;
+    const dows = visibleDowList();
+    setMap((prev) => {
       const next = { ...prev };
-      for (const dow of [2, 3, 4, 5, 6, 0]) next[`${typeId}|${dow}`] = mon;
+      for (const dow of dows) next[`${typeId}|${dow}`] = source;
       return next;
     });
+  }
+
+  function copyMonday(typeId: string) {
+    if (!canRatesEdit) return;
+    copyFirstEntered(values, setValues, typeId);
   }
 
   // Chon nhanh khoang ngay: bat dau tu ngay bat dau dang chon, keo dai N ngay (khong can bam lich).
@@ -913,13 +940,7 @@ export default function BulkRatesPage() {
   // Chep so phong Thu 2 sang cac ngay con lai (giong copyRestrMonday).
   function copyAvailMonday(typeId: string) {
     if (!canBlock) return;
-    const mon = (availValues[`${typeId}|1`] ?? "").trim();
-    if (!mon) return;
-    setAvailValues((prev) => {
-      const next = { ...prev };
-      for (const dow of [2, 3, 4, 5, 6, 0]) next[`${typeId}|${dow}`] = mon;
-      return next;
-    });
+    copyFirstEntered(availValues, setAvailValues, typeId);
   }
 
   // Doi tab / doi che do thi xoa gia tri da nhap o tab/che do cu de khong luu nham.
@@ -942,25 +963,13 @@ export default function BulkRatesPage() {
   // Chep so dem toi thieu Thu 2 sang cac ngay con lai (giong copyMonday cua tab Gia).
   function copyRestrMonday(typeId: string) {
     if (!canStopSell) return;
-    const mon = (restrValues[`${typeId}|1`] ?? "").trim();
-    if (!mon) return;
-    setRestrValues((prev) => {
-      const next = { ...prev };
-      for (const dow of [2, 3, 4, 5, 6, 0]) next[`${typeId}|${dow}`] = mon;
-      return next;
-    });
+    copyFirstEntered(restrValues, setRestrValues, typeId);
   }
 
   // Chep so dem toi da Thu 2 sang cac ngay con lai (giong copyRestrMonday).
   function copyMaxMonday(typeId: string) {
     if (!canStopSell) return;
-    const mon = (maxValues[`${typeId}|1`] ?? "").trim();
-    if (!mon) return;
-    setMaxValues((prev) => {
-      const next = { ...prev };
-      for (const dow of [2, 3, 4, 5, 6, 0]) next[`${typeId}|${dow}`] = mon;
-      return next;
-    });
+    copyFirstEntered(maxValues, setMaxValues, typeId);
   }
 
   // Chon nhanh cho CTA/CTD (giong setStopQuick): bat cho cac ngay
@@ -994,12 +1003,7 @@ export default function BulkRatesPage() {
 
   // Chi hien cac cot thu co that trong khoang ngay da chon
   // (vd khoang 27–29/11 chi co T6, T7, CN — khong hien T2–T5).
-  const visibleDows = useMemo(() => {
-    if (!range.from || !range.to || range.to < range.from) return DOW_ORDER;
-    const set = new Set<number>();
-    for (const date of rangeDates(range.from, range.to)) set.add(dayParts(date).dow);
-    return DOW_ORDER.filter((dow) => set.has(dow));
-  }, [range.from, range.to]);
+  const visibleDows = useMemo(() => visibleDowList(), [range.from, range.to]); // AUDIT1277
 
   // So o han che se luu (de mo/khoa nut Cap nhat): min-stay = o da nhap so >= 1;
   // stop-sell = ngay ma o chon muon doi khac trang thai hien tai (chi tinh o da chon Dong/Mo, "Giu nguyen" thi bo qua).
@@ -1548,7 +1552,8 @@ export default function BulkRatesPage() {
   function stageCurrent(): boolean {
     if (bulkError) { showToast(bulkError, "error"); return false; }
     const op = currentOp();
-    if (op) { setStagedOps((prev) => [...prev, op]); clearCurrentInputs(); }
+    if (op) setStagedOps((prev) => [...prev, op]);
+    clearCurrentInputs(); // AUDIT1277
     priceMinus.reset(); restrMinus.reset(); availMinus.reset();
     return true;
   }
@@ -1725,7 +1730,7 @@ export default function BulkRatesPage() {
       {/* Loai phong — thanh chon rong het chieu ngang, chip nam trong thanh */}
       <div className="relative mt-4">
         <label className="mb-1 block text-xs font-bold text-muted">Loại phòng *</label>
-        <button onClick={() => setShowTypeFilter((v) => !v)} className="flex min-h-10 w-full flex-wrap items-center gap-1.5 rounded-lg border border-line bg-surface px-2 py-1.5 text-left text-sm">
+        <div onClick={() => setShowTypeFilter((v) => !v)} className="relative z-30 flex min-h-10 w-full cursor-pointer flex-wrap items-center gap-1.5 rounded-lg border border-line bg-surface px-2 py-1.5 text-left text-sm">
           {selectedTypes.length === 0 ? (
             <span className="text-muted">Chưa có loại phòng</span>
           ) : (
@@ -1733,21 +1738,31 @@ export default function BulkRatesPage() {
               {shownChips.map((t) => (
                 <span key={t.id} className="inline-flex items-center gap-1 rounded-full bg-primary px-2.5 py-1 text-xs font-semibold text-white">
                   {t.name}
-                  <span
-                    role="button"
-                    onClick={(e) => { e.stopPropagation(); toggleType(t.id); }}
-                    className="cursor-pointer font-bold hover:opacity-70"
+                  <button
+                    type="button"
+                    aria-label={`Bỏ chọn ${t.name}`}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => { e.preventDefault(); e.stopPropagation(); toggleType(t.id); }}
+                    className="cursor-pointer rounded-full px-1 font-bold leading-none transition hover:bg-white/25 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                     title="Bỏ loại phòng này"
                   >
                     ✕
-                  </span>
+                  </button>
                 </span>
               ))}
               {extraChips > 0 && <span className="text-xs text-muted">(+{extraChips})</span>}
             </>
           )}
-          <span className="ml-auto text-muted">▾</span>
-        </button>
+          <button
+            type="button"
+            aria-label={showTypeFilter ? "Đóng danh sách loại phòng" : "Mở danh sách loại phòng"}
+            aria-expanded={showTypeFilter}
+            onClick={(e) => { e.stopPropagation(); setShowTypeFilter((v) => !v); }}
+            className="ml-auto min-h-7 flex-1 cursor-pointer rounded-md px-2 text-right text-muted transition hover:bg-primary-soft hover:text-ink active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            ▾
+          </button>
+        </div>
         {showTypeFilter && (
           <>
             <div className="fixed inset-0 z-20" onClick={() => setShowTypeFilter(false)} />
@@ -1763,7 +1778,7 @@ export default function BulkRatesPage() {
                 </label>
               ))}
               <button
-                onClick={() => { setTypeIds([]); setShowTypeFilter(false); }}
+                onClick={() => { if (!stageCurrent()) return; setTypeIds([]); setShowTypeFilter(false); }}
                 className="mt-1 w-full rounded-lg px-2 py-1.5 text-left text-sm font-semibold text-primary hover:bg-primary-soft"
               >
                 Chọn tất cả
@@ -1883,9 +1898,9 @@ export default function BulkRatesPage() {
               <div className="flex items-start gap-2">
                 <button
                   onClick={() => copyMonday(type.id)}
-                  disabled={!canRatesEdit || (saving || !(values[`${type.id}|1`] ?? "").trim())}
+                  disabled={!canRatesEdit || (saving || !copySourceValue(values, type.id))}
                   className="mt-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded bg-primary text-white disabled:opacity-40"
-                  title="Chép giá Thứ 2 sang các ngày còn lại trong hàng này"
+                  title="Chép ô giá đầu tiên đã nhập sang các ngày còn lại trong khoảng đang chọn"
                 >
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
                     <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
@@ -1939,9 +1954,9 @@ export default function BulkRatesPage() {
                   <div className="flex items-start gap-2">
                     <button
                       onClick={() => copyRestrMonday(type.id)}
-                      disabled={!canStopSell || (saving || !(restrValues[`${type.id}|1`] ?? "").trim())}
+                      disabled={!canStopSell || (saving || !copySourceValue(restrValues, type.id))}
                       className="mt-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded bg-primary text-white disabled:opacity-40"
-                      title="Chép số đêm Thứ 2 sang các ngày còn lại trong hàng này"
+                      title="Chép ô đầu tiên đã nhập sang các ngày còn lại trong khoảng đang chọn"
                     >
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
                         <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
@@ -1983,9 +1998,9 @@ export default function BulkRatesPage() {
                   <div className="flex items-start gap-2">
                     <button
                       onClick={() => copyMaxMonday(type.id)}
-                      disabled={!canStopSell || (saving || !(maxValues[`${type.id}|1`] ?? "").trim())}
+                      disabled={!canStopSell || (saving || !copySourceValue(maxValues, type.id))}
                       className="mt-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded bg-primary text-white disabled:opacity-40"
-                      title="Chép số đêm Thứ 2 sang các ngày còn lại trong hàng này"
+                      title="Chép ô đầu tiên đã nhập sang các ngày còn lại trong khoảng đang chọn"
                     >
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
                         <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
@@ -2113,9 +2128,9 @@ export default function BulkRatesPage() {
               <div className="flex items-start gap-2">
                 <button
                   onClick={() => copyAvailMonday(type.id)}
-                  disabled={!canBlock || (saving || !(availValues[`${type.id}|1`] ?? "").trim())}
+                  disabled={!canBlock || (saving || !copySourceValue(availValues, type.id))}
                   className="mt-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded bg-primary text-white disabled:opacity-40"
-                  title="Chép số phòng Thứ 2 sang các ngày còn lại trong hàng này"
+                  title="Chép ô đầu tiên đã nhập sang các ngày còn lại trong khoảng đang chọn"
                 >
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
                     <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />

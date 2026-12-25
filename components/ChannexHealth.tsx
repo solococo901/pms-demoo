@@ -181,7 +181,14 @@ export default function ChannexHealth() {
   useEffect(() => {
     void load();
     const t = setInterval(() => void load(), 60000);
-    return () => clearInterval(t);
+    const reload = () => { void load(); }; // AUDIT1273-20261225
+    window.addEventListener("channex-setup-complete", reload);
+    window.addEventListener("channex-sync-complete", reload);
+    return () => {
+      clearInterval(t);
+      window.removeEventListener("channex-setup-complete", reload);
+      window.removeEventListener("channex-sync-complete", reload);
+    };
   }, [load]);
 
   const cfg = config && config !== "unknown" ? config : null;

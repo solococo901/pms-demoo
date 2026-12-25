@@ -1,3 +1,4 @@
+// AUDIT1271-20261225 — keo tuong lai khong nhay ve hom nay: dieu huong xoa loc ngay chua gan cu.
 // AUDIT1268-20261224 — Xem nhanh tat popup cu ngay, chi con BookingDrawer phai; dong drawer khong mo lai popup cu.
 // AUDIT1256-20261223 — Lich phong theo quyen toa: view/create/assign/move/block/hold/checkin/out/cancel/override.
 // AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
@@ -141,6 +142,8 @@ const fmtStayDay = (iso: string) => {
 const overlaps = (aIn: string, aOut: string, bIn: string, bOut: string) => aIn < bOut && bIn < aOut;
 
 const WINDOW = 20; // so ngay hien tren truc — cot rong hon de doc ten don
+const DATE_BUFFER = 14; // AUDIT1270: ngay dem 2 phia de keo pixel khong lo khoang trang
+const MIN_DAY_W = 68;
 
 const HK_DOT: Record<string, string> = {
   clean: "bg-success",
@@ -312,7 +315,74 @@ export default function StaffCalendar() {
   const [quickEditInitialSplit, setQuickEditInitialSplit] = useState<{ roomTypeId: string; roomNumber?: string; fromDate: string; dragAudit?: DragAuditContext } | undefined>(undefined); // FREEZE2 + AUDIT1243
   const [showBlockForm, setShowBlockForm] = useState(false);
   const [startDate, setStartDate] = useState(addDays(TODAY, -2));
+  const [assignDate, setAssignDate] = useState<string | null>(null); // AUDIT1271: khai som de dieu huong xoa loc cu
   useEffect(() => { cellPressRef.current = null; setCellSel(null); }, [startDate]);
+  // AUDIT1270: keo hang ngay theo pixel; chi doi startDate khi snap xong.
+  const dateViewportRef = useRef<HTMLDivElement | null>(null);
+  const [dateViewportW, setDateViewportW] = useState(0);
+  const [dateDragOffset, setDateDragOffset] = useState(0);
+  const [dateSnapping, setDateSnapping] = useState(false);
+  const dateDragRef = useRef<{ pointerId: number; startX: number; offset: number; current: number; moved: boolean } | null>(null);
+  const dateSnapTimerRef = useRef<number | null>(null);
+  const suppressDateClickRef = useRef(false);
+  const dayColW = Math.max(MIN_DAY_W, dateViewportW > 0 ? dateViewportW / WINDOW : MIN_DAY_W);
+  useEffect(() => {
+    const el = dateViewportRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setDateViewportW(el.clientWidth));
+    ro.observe(el); setDateViewportW(el.clientWidth);
+    return () => ro.disconnect();
+  }, [perm.loading]); // AUDIT1271: viewport chi co sau khi tai quyen xong
+  useEffect(() => () => { if (dateSnapTimerRef.current) window.clearTimeout(dateSnapTimerRef.current); }, []);
+  // AUDIT1271: moi dieu huong cua so (keo/< > /Hom nay/nhay ngay) xoa loc
+  // ngay chua gan cu + dong popup neo cu; neu khong effect loc se keo
+  // cua so nguoc ve ngay cu (hom nay) ngay sau khi keo sang tuong lai.
+  const navigateCalendar = (next: string | ((d: string) => string)) => {
+    setAssignDate(null);
+    setSelectedId(null); setPopupAnchor(null); setQuickViewId(null);
+    setSelectedBlockId(null); setBlockAnchor(null);
+    setSelectedHoldId(null); setHoldAnchor(null);
+    cellPressRef.current = null; setCellSel(null);
+    setStartDate(next as never);
+  };
+  const finishDateDrag = (offset: number) => {
+    const shiftDays = -Math.round(offset / dayColW);
+    const snapped = -shiftDays * dayColW;
+    setDateSnapping(true); setDateDragOffset(snapped);
+    if (dateSnapTimerRef.current) window.clearTimeout(dateSnapTimerRef.current);
+    dateSnapTimerRef.current = window.setTimeout(() => {
+      if (shiftDays !== 0) navigateCalendar((d) => addDays(d, shiftDays));
+      setDateSnapping(false); setDateDragOffset(0);
+    }, 190);
+  };
+  const dateRowDragProps = {
+    onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || dateSnapping) return;
+      dateDragRef.current = { pointerId: e.pointerId, startX: e.clientX, offset: dateDragOffset, current: dateDragOffset, moved: false };
+      e.currentTarget.setPointerCapture(e.pointerId);
+    },
+    onPointerMove: (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dateDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      const raw = drag.offset + e.clientX - drag.startX;
+      const limit = (DATE_BUFFER - 1) * dayColW;
+      const next = Math.max(-limit, Math.min(limit, raw));
+      if (Math.abs(next - drag.offset) > 4) {
+        if (!drag.moved) { setSelectedId(null); setPopupAnchor(null); setQuickViewId(null); setSelectedBlockId(null); setBlockAnchor(null); setSelectedHoldId(null); setHoldAnchor(null); setCellSel(null); }
+        drag.moved = true;
+      }
+      drag.current = next; setDateDragOffset(next);
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dateDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      dateDragRef.current = null;
+      suppressDateClickRef.current = drag.moved;
+      if (drag.moved) finishDateDrag(drag.current); // AUDIT1271: offset ref, khong doc state cu khi vuot nhanh
+      else setDateDragOffset(0);
+    },
+    onPointerCancel: () => { const drag = dateDragRef.current; dateDragRef.current = null; finishDateDrag(drag?.current ?? 0); },
+  };
   const [todayStr, setTodayStr] = useState<string>(TODAY);
 
   // block form state
@@ -369,9 +439,10 @@ export default function StaffCalendar() {
     return () => window.removeEventListener("keydown", key);
   }, [showBlockForm, showHoldForm, selectedBlockId, selectedHoldId]);
 
+  const renderStart = addDays(startDate, -DATE_BUFFER); // AUDIT1270
   const days = useMemo(
-    () => Array.from({ length: WINDOW }, (_, i) => addDays(startDate, i)),
-    [startDate]
+    () => Array.from({ length: WINDOW + DATE_BUFFER * 2 }, (_, i) => addDays(renderStart, i)),
+    [renderStart]
   );
 
   // Ngay hom nay that theo gio dia phuong (tinh o client, sau
@@ -951,7 +1022,7 @@ export default function StaffCalendar() {
     });
     setShownSplitId(selected.splitStayId);
     const wholeSpan = diffDays(first.checkIn, last.checkOut);
-    setStartDate(addDays(wholeSpan <= WINDOW - 2 ? first.checkIn : target.checkIn, -2));
+    navigateCalendar(addDays(wholeSpan <= WINDOW - 2 ? first.checkIn : target.checkIn, -2)); // AUDIT1271
     // AUDIT1265: drawer chuyen ngay sang doan dich; lich cuon toi thanh doan do.
     selectedIdRef.current = target.id;
     setSelectedId(target.id);
@@ -998,7 +1069,6 @@ export default function StaffCalendar() {
   const assigningBooking = reservations.find((r) => r.id === assigningId) ?? null;
   // Ngay dang loc o panel Assignments (bam cot ngay tren lich de chon;
   // null = hien tat ca). Panel chi hien don chua gan DEN vao ngay do.
-  const [assignDate, setAssignDate] = useState<string | null>(null);
   // So ghi chu theo don (cham vang tren thanh) + loc loai phong tren
   // lich + dong/mo panel Assignments (kieu Cloudbeds thu duoc panel)
   const [notesCount, setNotesCount] = useState<Record<string, number>>({});
@@ -1014,7 +1084,7 @@ export default function StaffCalendar() {
   // Vi tri popup lich mini (fixed theo viewport de khong bi panel cuon cat)
   const dateBtnRef = useRef<HTMLButtonElement | null>(null);
   const [calAnchor, setCalAnchor] = useState<{ top: number; left: number; width: number } | null>(null);
-  const effMonth = calMonth ?? assignDate?.slice(0, 7) ?? days[0].slice(0, 7);
+  const effMonth = calMonth ?? assignDate?.slice(0, 7) ?? days[DATE_BUFFER].slice(0, 7);
   const calCells = useMemo(() => {
     const [y, m] = effMonth.split("-").map(Number);
     const first = new Date(y, m - 1, 1);
@@ -1029,12 +1099,19 @@ export default function StaffCalendar() {
   // ngoai cua so hien tai thi nhay cua so ve bat dau tu ngay do (de cac
   // dem o sau ngay den van nhin thay duoc). Ngay da nam trong cua so hoac
   // xoa loc thi khong nhay.
+  const prevAssignDateRef = useRef<string | null>(null);
   useEffect(() => {
+    // AUDIT1271: chi nhay cua so khi NGUOI DUNG chon ngay loc moi.
+    // Truoc day effect chay ca khi startDate doi (keo/< >) nen loc cu
+    // ngoai cua so keo lich nguoc ve ngay cu/hom nay.
+    if (assignDate === prevAssignDateRef.current) return;
+    prevAssignDateRef.current = assignDate;
     if (!assignDate) return;
     if (assignDate < startDate || assignDate > addDays(startDate, WINDOW - 1)) {
       setStartDate(addDays(assignDate, -2));
     }
-  }, [assignDate, startDate]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assignDate]);
   const visibleUnassigned = assignDate
     ? unassigned.filter((r) => r.checkIn === assignDate)
     : unassigned;
@@ -1403,7 +1480,7 @@ export default function StaffCalendar() {
     if (channelTypeErr && !channelTypeErr.ok) { showToast(channelTypeErr.error ?? "Đơn kênh không đổi loại phòng trong PMS được.", "error"); return; }
     if (res.status === "in_house" && dropRoom && dropRoom.roomTypeId !== res.roomTypeId) { // CASE27FIX2-20261214: keo lui sang loai khac cung Tach ky tu ngay som nhat
       const earliest = todayStr > addDays(res.checkIn, 1) ? todayStr : addDays(res.checkIn, 1);
-      const dropDate = addDays(startDate, dayIndex);
+      const dropDate = addDays(renderStart, dayIndex);
       const splitDate = shift > 0 ? dropDate : earliest;
       if (splitDate < earliest) {
         showToast(
@@ -1803,7 +1880,7 @@ export default function StaffCalendar() {
     }
     return map;
   }, [groups, days, basePeriods, rack]);
-  const overbookedCells = useMemo(() => groups.flatMap((g) => days.map((day, i) => ({ typeName: g.name, day, detail: availabilityByType[g.typeId]?.[i] })).filter((x) => (x.detail?.overbooked ?? 0) > 0)), [groups, days, availabilityByType]);
+  const overbookedCells = useMemo(() => groups.flatMap((g) => days.slice(DATE_BUFFER, DATE_BUFFER + WINDOW).map((day, i) => ({ typeName: g.name, day, detail: availabilityByType[g.typeId]?.[i + DATE_BUFFER] })).filter((x) => (x.detail?.overbooked ?? 0) > 0)), [groups, days, availabilityByType]);
 
   // Dong ban theo loai phong + ngay (tu inventory_blocks) — chi de HIEN tren luoi,
   // khong doi cach tinh phong trong (le tan van ban truc tiep duoc).
@@ -1915,14 +1992,16 @@ export default function StaffCalendar() {
     return (
       <div
         key={`${keyPrefix}${d}`}
+        {...dateRowDragProps}
         onClick={() => {
+          if (suppressDateClickRef.current) { suppressDateClickRef.current = false; return; }
           const next = assignDate === d ? null : d;
           setAssignDate(next);
           setCalMonth(null);
           if (next) setPanelOpen(true);
         }}
         title={unCount > 0 ? `Xem ${unCount} đơn chưa gán đến ngày ${d}` : "Không có đơn chưa gán đến ngày này"}
-        className={`flex h-18 cursor-pointer flex-col items-center justify-center border-b border-l border-[var(--nui-bg)] px-1 text-center ${d === assignDate ? "bg-warning-soft" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}
+        className={`flex h-18 cursor-grab select-none flex-col active:cursor-grabbing items-center justify-center touch-pan-y border-b border-l border-[var(--nui-bg)] px-1 text-center ${d === assignDate ? "bg-warning-soft" : d === todayStr ? "bg-success-soft" : "bg-surface"}`}
       >
         <div className={`mx-auto w-fit rounded-full px-2 py-0.5 text-[10px] font-bold ${unCount > 0 ? "bg-primary text-white" : "bg-line text-muted"}`}>
           {unCount}
@@ -2310,7 +2389,7 @@ export default function StaffCalendar() {
         <div className="min-w-0 flex-1">
           <div className="flex items-start gap-0 bg-surface">
             {/* ===== ASIDE (cot Phong) — thu tu: 4 icon, Hom nay, All Room Types, loai phong, phong ===== */}
-            <div className="w-[232px] shrink-0 bg-surface">
+            <div className="relative z-20 w-[232px] shrink-0 bg-surface shadow-[8px_0_14px_-12px_rgba(15,35,60,0.45)]">
               {/* 1. 4 icon */}
               <div className="flex h-8 items-center gap-1 border-b border-[var(--nui-bg)] bg-surface px-2">
                 <button onClick={() => { setPanelOpen((v) => !v); setCalOpen(false); }} title="Mở/đóng panel đơn chưa xếp phòng" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-line bg-surface text-ink hover:bg-surface-muted">
@@ -2325,7 +2404,7 @@ export default function StaffCalendar() {
                       <div className="fixed inset-0 z-40" onClick={() => setJumpOpen(false)} />
                       <div className="absolute left-0 top-10 z-50 rounded-xl border border-line bg-surface p-3 shadow-2xl">
                         <div className="mb-2 text-xs font-bold text-muted">Nhảy tới ngày</div>
-                        <DatePicker value={startDate} onChange={(d) => { setStartDate(addDays(d, -2)); setJumpOpen(false); }} />
+                        <DatePicker value={startDate} onChange={(d) => { navigateCalendar(addDays(d, -2)); setJumpOpen(false); }} />
                       </div>
                     </>
                   )}
@@ -2352,9 +2431,9 @@ export default function StaffCalendar() {
               </div>
               {/* 2. Hom nay */}
               <div className="flex h-8 items-center gap-1 border-b border-[var(--nui-bg)] bg-surface px-2">
-                <button onClick={() => setStartDate((d) => addDays(d, -7))} className="rounded-full border border-line bg-surface px-2 py-1 text-sm font-semibold text-ink">‹</button>
-                <button onClick={() => setStartDate(addDays(todayStr, -2))} className="rounded-full border border-line bg-surface px-3 py-1 text-sm font-bold text-primary">Hôm nay</button>
-                <button onClick={() => setStartDate((d) => addDays(d, 7))} className="rounded-full border border-line bg-surface px-2 py-1 text-sm font-semibold text-ink">›</button>
+                <button onClick={() => navigateCalendar((d) => addDays(d, -7))} className="rounded-full border border-line bg-surface px-2 py-1 text-sm font-semibold text-ink">‹</button>
+                <button onClick={() => navigateCalendar(addDays(todayStr, -2))} className="rounded-full border border-line bg-surface px-3 py-1 text-sm font-bold text-primary">Hôm nay</button>
+                <button onClick={() => navigateCalendar((d) => addDays(d, 7))} className="rounded-full border border-line bg-surface px-2 py-1 text-sm font-semibold text-ink">›</button>
               </div>
               {/* 3. All Room Types */}
               <div className="flex h-8 items-center gap-1 border-b border-[var(--nui-bg)] bg-surface px-2">
@@ -2402,19 +2481,23 @@ export default function StaffCalendar() {
               </div>
             </div>
             {/* ===== VUNG NGAY (cuon ngang) ===== */}
-            <div className="min-w-0 flex-1 overflow-x-auto bg-surface">
+            <div ref={dateViewportRef} className="min-w-0 flex-1 overflow-hidden bg-surface">
               <div
-                className="grid"
+                className="grid will-change-transform"
                 style={{
-                  gridTemplateColumns: `repeat(${days.length}, minmax(68px, 1fr))`,
-                  minWidth: `${days.length * 68}px`,
+                  gridTemplateColumns: `repeat(${days.length}, ${dayColW}px)`,
+                  width: `${days.length * dayColW}px`,
+                  transform: `translate3d(${-DATE_BUFFER * dayColW + dateDragOffset}px, 0, 0)`,
+                  transition: dateSnapping ? "transform 190ms cubic-bezier(0.22, 1, 0.36, 1)" : "none",
                 }}
               >
                 {/* thang */}
                 {monthRuns.map((m, i) => (
                   <div
                     key={i}
-                    className="flex h-8 items-center border-l border-[var(--nui-bg)] bg-surface px-1.5 text-[11px] font-bold tracking-wide text-ink"
+                    {...dateRowDragProps}
+                    title="Kéo ngang để xem ngày khác"
+                    className="flex h-8 cursor-grab touch-pan-y select-none items-center border-l active:cursor-grabbing border-[var(--nui-bg)] bg-surface px-1.5 text-[11px] font-bold tracking-wide text-ink"
                     style={{ gridColumn: `span ${m.span}` }}
                   >
                     {m.label}
@@ -2536,8 +2619,8 @@ export default function StaffCalendar() {
                             {blocks
                               .filter((b) => b.roomNumber === room.number)
                               .map((b) => {
-                                const startIdx = diffDays(startDate, b.from);
-                                const endIdx = diffDays(startDate, b.to) + 1;
+                                const startIdx = diffDays(renderStart, b.from);
+                                const endIdx = diffDays(renderStart, b.to) + 1;
                                 const visibleStart = Math.max(0, startIdx);
                                 const visibleEnd = Math.min(days.length, endIdx);
                                 if (visibleStart !== dayIndex || visibleEnd <= visibleStart) return null;
@@ -2565,8 +2648,8 @@ export default function StaffCalendar() {
                             {holds
                               .filter((h) => h.roomNumber === room.number)
                               .map((h) => {
-                                const startIdx = diffDays(startDate, h.from);
-                                const endIdx = diffDays(startDate, h.to) + 1;
+                                const startIdx = diffDays(renderStart, h.from);
+                                const endIdx = diffDays(renderStart, h.to) + 1;
                                 const visibleStart = Math.max(0, startIdx);
                                 const visibleEnd = Math.min(days.length, endIdx);
                                 if (visibleStart !== dayIndex || visibleEnd <= visibleStart) return null;
@@ -2595,9 +2678,9 @@ export default function StaffCalendar() {
                               // CALENDAR1LANE1-20261215: an lich su da tra; chi ve don dang o/sap den.
                               .filter((r) => r.roomNumbers.includes(room.number) && !["cancelled", "no_show", "checked_out"].includes(r.status))
                               .map((r) => {
-                                const startIdx = diffDays(startDate, r.checkIn);
+                                const startIdx = diffDays(renderStart, r.checkIn);
                                 const displayCheckOut = r.checkOut;
-                                const endIdx = diffDays(startDate, displayCheckOut);
+                                const endIdx = diffDays(renderStart, displayCheckOut);
                                 const visibleStart = Math.max(0, startIdx);
                                 const visibleEnd = Math.min(days.length, endIdx);
                                 // Don tra phong dung ngay dau cua so lich van hien nua o tra phong (khach o den trua ngay do) — chi doi voi don (ngay di khong bao gom), khong doi voi lan chan/giữ (ngay cuoi bao gom).
@@ -2659,7 +2742,7 @@ export default function StaffCalendar() {
                               const gShift = dragging.roomNumber === null || gRoomOnly ? 0 : dragOver.dayIndex - dragging.grabIndex;
                               // Diem bat dau moi = ngay den goc + do dich chuyen (giong handleDrop),
                               // keo tu panel chua gan thi do dich = 0 (giu ngay goc).
-                              const ghostStartIdx = diffDays(startDate, ghostRes.checkIn) + gShift;
+                              const ghostStartIdx = diffDays(renderStart, ghostRes.checkIn) + gShift;
                               const ghostEndIdx = ghostStartIdx + ghostNights;
                               const gStart = Math.max(0, ghostStartIdx);
                               const gEnd = Math.min(days.length, ghostEndIdx);
@@ -2672,7 +2755,7 @@ export default function StaffCalendar() {
                               // SPLIT1: keo don dang o sang loai khac se mo Tach ky,
                               // khong qua validateDrop — bong xanh/do theo luat tach.
                               const gEarliest = todayStr > addDays(ghostRes.checkIn, 1) ? todayStr : addDays(ghostRes.checkIn, 1);
-                              const gSplitDate = gShift > 0 ? addDays(startDate, dayIndex) : gEarliest;
+                              const gSplitDate = gShift > 0 ? addDays(renderStart, dayIndex) : gEarliest;
                               const gSplitDrag = ghostRes.status === "in_house" && room.roomTypeId !== ghostRes.roomTypeId; // CASE27FIX2-20261214
                               const gOk = gSplitDrag
                                 ? gSplitDate > ghostRes.checkIn && gSplitDate >= gEarliest && gSplitDate < ghostRes.checkOut && !isChannelBooking(ghostRes) && ghostRes.roomNumbers.length <= 1

@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1274-20261225 — tao loai phong xong chuyen dung trang chi tiet /hotels/[id]/room-types/[typeId] (truoc day thieu /hotels nen 404).
 // NEGMONEY1-20261217 — so khach/dien tich/so giuong am hoac 0: bao loi + chan luu/them.
 // NOMINUS2-20261217 — thu go dau tru thi o do + khoa luu/them toi khi xoa trong o.
 
@@ -632,7 +633,7 @@ export default function RoomTypeDetailPage({ params }: { params: Promise<{ id: s
     });
     if (error) { setDbError(error.message); return; }
     showToast(`Đã tạo loại phòng "${type.name.trim()}" — thêm phòng vật lý ở tab Units.`, "success");
-    router.push(`/${id}/room-types/${newId}`);
+    router.push(`/hotels/${id}/room-types/${newId}`);
   };
 
   const typePlans = allPlans.filter((pl) => pl.roomTypeId === typeId);

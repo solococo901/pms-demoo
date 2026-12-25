@@ -1,3 +1,4 @@
+// AUDIT1272-20261225 — Create New Reservation tu Lich phong mo Availability, giu san ngay/loai/phong/gia.
 // AUDIT1269-20261224 — an toan gia dong bo: chan gia sai, tu xep hang Channex, xac nhan lech/ghi de.
 // AUDIT1256-20261223 — create/edit_rate/assign/folio.charge/email/restriction/past theo quyen toa.
 // AUDIT1255-20261222 — dong bo gia/dong ban/in/VAT/kiem dem/tien/nhat ky.
@@ -283,9 +284,13 @@ export default function NewReservationWizard({
         try {
           const cal = JSON.parse(calJson) as { roomNumber?: string; roomTypeId?: string; checkIn?: string; checkOut?: string };
           if (cal.checkIn && cal.checkOut && cal.checkOut > cal.checkIn) {
+            setSource("frontdesk");
+            setBookSourceCode("front-desk");
             setCheckIn(cal.checkIn);
             setCheckOut(cal.checkOut);
             setSearched(true);
+            setStep(1);
+            setMaxStep(1);
             if (cal.roomTypeId) setTypeFilter(cal.roomTypeId);
             const room = cal.roomNumber ? rooms.find((r) => r.number === cal.roomNumber) : undefined;
             const plan = room ? standardPlanFor("frontdesk", room.roomTypeId) : undefined;
@@ -293,8 +298,6 @@ export default function NewReservationWizard({
               const bd = priceBreakdown(plan, ratePlans, cal.checkIn, cal.checkOut, 1, 0, priceOverrides, baseRatePeriods, currency);
               if (bd && bd.unpriced.length === 0) {
                 setCart([{ key: `ci-${Date.now()}`, roomTypeId: room.roomTypeId, planId: plan.id, adults: 1, children: 0, roomNumber: room.number, status: dflt }]);
-                setStep(2);
-                setMaxStep(2);
               }
             }
           }
