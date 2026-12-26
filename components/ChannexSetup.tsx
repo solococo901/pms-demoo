@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1281-20261226 — buoc 4 webhook theo property; cau truc du ma webhook thieu van sua duoc.
 // AUDIT1279-20261225 — chi loai co phong vat ly moi tinh thiet lap; 0 loai/0 phong khong bao du.
 // AUDIT1256-20261223 — Thiet lap/mapping Channex can channels.edit (Admin); vai khac chi xem trang thai.
 // AUDIT1222-20261221 — gui token dang nhap + hotelId cho route setup; ma tai khoan lay tu toa, bo ma demo.
@@ -31,6 +32,15 @@ type TypeRow = {
   id: string; name: string; channexId: string | null;
   maxAdults: number; maxChildren: number; maxInfants: number; roomCount: number;
 };
+type WebhookStatus = {
+  configured: boolean;
+  scope: "property" | "global" | null;
+  isActive: boolean;
+  sendData: boolean;
+  missingEvents: string[];
+  action?: string;
+  error: string | null;
+};
 type PlanRow = {
   id: string; name: string; channelCode: string; roomTypeId: string;
   channexId: string | null; derived: boolean; mealPlan: string;
@@ -55,6 +65,25 @@ export default function ChannexSetup() {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [errors, setErrors] = useState<string[]>([]);
+  const [webhook, setWebhook] = useState<WebhookStatus | null>(null);
+  const [webhookError, setWebhookError] = useState("");
+
+  const loadWebhook = useCallback(async (pid: string | null) => {
+    if (!pid) { setWebhook(null); setWebhookError(""); return; }
+    try {
+      const res = await fetch(`/api/channex/webhook-config?hotelId=${encodeURIComponent(HOTEL_ID)}`, {
+        headers: { ...(await sessionAuthHeaders()) },
+        cache: "no-store",
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) throw new Error(data?.error ?? "Không kiểm tra được webhook của tòa này.");
+      setWebhook(data.webhook as WebhookStatus);
+      setWebhookError("");
+    } catch (e) {
+      setWebhook(null);
+      setWebhookError(e instanceof Error ? e.message : "Không kiểm tra được webhook của tòa này.");
+    }
+  }, [HOTEL_ID]);
 
   const load = useCallback(async () => {
     const [connRes, hotelRes, typesRes, roomsRes, plansRes] = await Promise.all([
@@ -64,7 +93,9 @@ export default function ChannexSetup() {
       supabase.from("rooms").select("room_type_id").eq("hotel_id", HOTEL_ID),
       supabase.from("rate_plans").select("*").eq("hotel_id", HOTEL_ID),
     ]);
-    if (connRes.data) setPropertyId(connRes.data.external_property_id ?? null);
+    const pid = connRes.data?.external_property_id ?? null;
+    setPropertyId(pid);
+    await loadWebhook(pid);
     if (hotelRes.data) {
       const h = hotelRes.data;
       setHotelName(h.name);
@@ -132,7 +163,7 @@ export default function ChannexSetup() {
       parentPmsId: p.derived_from_id ?? null, formulaId: p.formula_id ?? null,
     })));
     setLoading(false);
-  }, []);
+  }, [HOTEL_ID, loadWebhook]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -159,7 +190,8 @@ export default function ChannexSetup() {
   // CHANPART1: loai phong moi chua co goi PMS cua kenh nao thi Channex cung
   // khong co goi do — phai tao goi PMS truoc, khong chi tao phan da co.
   const missingPmsPlanCount = sellableTypes.reduce((n, ty) => n + OTA_CHANNELS.filter((code) => !plans.some((pl) => pl.channelCode === code && pl.roomTypeId === ty.id)).length, 0);
-  const nothingToDo = !!propertyId && sellableTypes.length > 0 && missingTypes.length === 0 && missingPlans.length === 0 && derivedMissing.length === 0 && missingPmsPlanCount === 0;
+  const structureNothingToDo = !!propertyId && sellableTypes.length > 0 && missingTypes.length === 0 && missingPlans.length === 0 && derivedMissing.length === 0 && missingPmsPlanCount === 0;
+  const nothingToDo = structureNothingToDo && webhook?.configured === true;
   const orphanMapping = !propertyId && (types.some((t) => !!t.channexId) || plans.some((p) => !!p.channexId));
 
   // CHANPART1: tao goi chuan PMS con thieu (moi loai phong x 4 kenh OTA),
@@ -372,6 +404,25 @@ export default function ChannexSetup() {
       const derived = await runDerivedCore(setup.propertyId);
       allCreated.push(...derived.created);
       allErrors.push(...derived.errors);
+      // AUDIT1281: ke ca cau truc da du, van kiem tra/bat webhook cua dung
+      // property. Day la cho sua cac toa da tao truoc khi co buoc nay.
+      try {
+        const res = await fetch("/api/channex/webhook-config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(await sessionAuthHeaders()) },
+          body: JSON.stringify({ hotelId: HOTEL_ID }),
+        });
+        const data = await res.json().catch(() => null);
+        const wh = data?.webhook as WebhookStatus | undefined;
+        if (wh) setWebhook(wh);
+        if (!res.ok || !wh?.configured) {
+          allErrors.push(`Nhận đơn tự động chưa bật cho tòa này: ${wh?.error ?? data?.error ?? "webhook chưa đúng cấu hình."}`);
+        } else if (wh.action === "created" || wh.action === "updated") {
+          allCreated.push("Nhận đơn tự động cho đơn mới/sửa/hủy");
+        }
+      } catch (e) {
+        allErrors.push(`Nhận đơn tự động chưa bật cho tòa này: ${e instanceof Error ? e.message : String(e)}`);
+      }
     }
     await load();
     window.dispatchEvent(new Event("channex-setup-complete"));
@@ -382,7 +433,7 @@ export default function ChannexSetup() {
     } else if (allCreated.length > 0) {
       setMsg(`Đã tạo được một phần: ${allCreated.join(", ")} — còn lỗi ở dưới, xem rồi báo tôi.`);
     } else if (allErrors.length === 0) {
-      setMsg("Không còn mục nào thiếu để tạo.");
+      setMsg("Đã đủ cấu trúc và nhận đơn tự động cho tòa này.");
     } else {
       setMsg("Chưa tạo được mục còn thiếu — xem lỗi ở dưới.");
     }
@@ -456,15 +507,30 @@ export default function ChannexSetup() {
               })}
             </ul>
           </div>
+          <div className="mt-4">
+            <div className="flex items-center gap-2">
+              {stepNum(4)}
+              <span className="font-semibold text-ink">Nhận đơn tự động</span>
+              <span className="ml-auto text-sm">
+                {!propertyId ? statusText(false, "○ Chưa có khách sạn trên Channex")
+                  : webhook?.configured ? statusText(true, webhook.scope === "global" ? "✓ Đã có (toàn tài khoản)" : "✓ Đã có (riêng tòa này)")
+                  : statusText(false, "○ Chưa bật cho tòa này")}
+              </span>
+            </div>
+            <p className="mt-1 pl-8 text-xs text-muted">
+              Channex phải gọi PMS khi có đơn mới, đơn sửa và đơn hủy của đúng tòa này. Có khóa bí mật trên máy chủ thôi chưa đủ nếu tòa chưa được gắn webhook.
+              {webhookError ? ` ${webhookError}` : webhook?.error ? ` ${webhook.error}` : ""}
+            </p>
+          </div>
           <div className="mt-4 flex items-center gap-3">
             <button
               onClick={runAllMissing}
               disabled={!canEdit || (busy || nothingToDo || orphanMapping || sellableTypes.length === 0)}
               className="cb-btn-primary px-4 py-2 text-sm disabled:opacity-60"
             >
-              {busy ? "Đang tạo trên Channex..." : nothingToDo ? "Đã thiết lập đủ" : sellableTypes.length === 0 ? "Chưa có loại phòng có phòng để thiết lập" : "Tạo phần còn thiếu trên Channex"}
+              {busy ? "Đang tạo trên Channex..." : nothingToDo ? "Đã thiết lập đủ" : sellableTypes.length === 0 ? "Chưa có loại phòng có phòng để thiết lập" : structureNothingToDo ? "Bật nhận đơn tự động cho tòa này" : "Tạo phần còn thiếu trên Channex"}
             </button>
-            {nothingToDo && <span className="text-sm text-success">Đã đủ cho {sellableTypes.length} loại có phòng — giá và tồn có thể gửi lên Channex.</span>}
+            {nothingToDo && <span className="text-sm text-success">Đã đủ cho {sellableTypes.length} loại có phòng — giá/tồn gửi lên và đơn mới/sửa/hủy tự về PMS.</span>}
             {zeroRoomTypes.length > 0 && <span className="text-sm text-warning">{zeroRoomTypes.length} loại chưa có phòng ({zeroRoomTypes.map((t) => t.name).join(", ")}) chưa đưa lên Channex.</span>}
             {orphanMapping && <span className="text-sm text-danger">Loại phòng/gói giá đã có mã Channex nhưng PMS chưa nhớ mã property. Không bấm tạo nữa để tránh sinh property trùng; cần gắn lại đúng property cũ.</span>}
           </div>

@@ -1,3 +1,4 @@
+// AUDIT1281-20261226 — webhook phai dung cho dung toa, khong chi co khoa tren may chu.
 // AUDIT1256-20261223 — Suc khoe chi xem; link Kiem dem/Cai dat/Nhat ky theo quyen xem tuong ung.
 // WEBHOOK1-20261221 — trang thai webhook Vercel.
 // CHANCERT3-20261221 — hien 10 luot gui gan nhat kem ma task lam bang chung.
@@ -16,6 +17,7 @@ import { useParams } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { currentHotelId } from "@/lib/current-hotel";
 import { useToast } from "@/components/Toast";
+import { sessionAuthHeaders } from "@/lib/current-account";
 
 type ServerConfig = {
   channexApiKey: boolean;
@@ -54,6 +56,12 @@ type Health = {
   emailUnknown: boolean;
   lastActivityAt: string | null;
   syncRuns: { kind: string; taskIds: string[]; values: number; calls: number; status: string; at: string }[];
+};
+
+type WebhookCoverage = {
+  configured: boolean;
+  scope: "property" | "global" | null;
+  error: string | null;
 };
 
 type Tone = "green" | "yellow" | "red";
@@ -95,6 +103,7 @@ export default function ChannexHealth() {
   const { showToast } = useToast();
   const [health, setHealth] = useState<Health | null>(null);
   const [config, setConfig] = useState<ServerConfig | "unknown">("unknown");
+  const [webhook, setWebhook] = useState<WebhookCoverage | "unknown" | null>(null);
   const [busy, setBusy] = useState(false);
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
 
@@ -145,6 +154,20 @@ export default function ChannexHealth() {
         .eq("hotel_id", HOTEL_ID).order("created_at", { ascending: false }).order("kind", { ascending: true }).limit(20),
     ]);
     const settings = (conn.data?.settings ?? {}) as Record<string, unknown>;
+    if (conn.data?.external_property_id) {
+      try {
+        const res = await fetch(`/api/channex/webhook-config?hotelId=${encodeURIComponent(HOTEL_ID)}`, {
+          headers: { ...(await sessionAuthHeaders()) },
+          cache: "no-store",
+        });
+        const body = await res.json().catch(() => null);
+        setWebhook(res.ok && body?.webhook ? (body.webhook as WebhookCoverage) : "unknown");
+      } catch {
+        setWebhook("unknown");
+      }
+    } else {
+      setWebhook(null);
+    }
     setHealth({
       hotelName: (hotel.data?.name as string | undefined) ?? HOTEL_ID,
       businessDate: (hotel.data?.business_date as string | null | undefined) ?? null,
@@ -194,7 +217,10 @@ export default function ChannexHealth() {
   const cfg = config && config !== "unknown" ? config : null;
   const configUnknown = config === "unknown";
   const configCritical = !!cfg && (!cfg.channexApiKey || !cfg.serviceRoleKey);
-  const autoMissing = !!cfg && (!cfg.cronSecret || (!cfg.webhookSecret && !cfg.webhookHmacSecret));
+  const serverAutoMissing = !!cfg && (!cfg.cronSecret || (!cfg.webhookSecret && !cfg.webhookHmacSecret));
+  const webhookMissing = !!health?.connected && webhook !== null && webhook !== "unknown" && !webhook.configured;
+  const webhookUnknown = !!health?.connected && webhook === "unknown";
+  const autoMissing = serverAutoMissing || webhookMissing || webhookUnknown;
   const smtpMissing = !!cfg && cfg.smtpConfigured === false;
   const smtpUnknown = !!cfg && cfg.smtpConfigured === undefined;
   const emailNeverSent = !!health && !health.lastEmailSentAt && !health.emailUnknown;
@@ -217,8 +243,12 @@ export default function ChannexHealth() {
     todos.push({ tone: "red", text: `Có ${channexProblems} việc kênh cần xử lý tay (gửi lỗi hẳn / đơn kênh cảnh báo) — xem dòng cảnh báo bên dưới, lỗi kênh ảnh hưởng trực tiếp giá, tồn và đơn.` });
   if (nightOverdue)
     todos.push({ tone: "red", text: `Kiểm đêm quá hạn: ngày làm việc đang ${fmtDate(health?.businessDate ?? null)}, hôm nay ${fmtDate(today)} — vào Kiểm đêm chạy chốt ngày.` });
-  if (autoMissing)
-    todos.push({ tone: "yellow", text: "Kéo đơn tay được, tự động chưa bật: máy chủ còn thiếu khóa webhook/cron trên Vercel/VPS. Đóng tab PMS thì đơn chưa tự về, kiểm đêm chưa tự chạy 2 giờ sáng." });
+  if (webhookMissing)
+    todos.push({ tone: "red", text: `Đơn kênh của tòa này chưa tự về: ${webhook && typeof webhook === "object" ? webhook.error ?? "webhook chưa đúng cấu hình" : "webhook chưa đúng cấu hình"}. Bấm “Bật nhận đơn tự động cho tòa này” ở thẻ Thiết lập Channex; trước mắt vẫn kéo tay được.` });
+  if (webhookUnknown)
+    todos.push({ tone: "yellow", text: "Chưa kiểm tra được webhook riêng của tòa này trên Channex nên chưa khẳng định đơn mới/sửa/hủy tự về." });
+  if (serverAutoMissing)
+    todos.push({ tone: "yellow", text: "Kéo đơn tay được, tự động chưa đủ: máy chủ còn thiếu khóa webhook/cron trên Vercel/VPS. Kiểm đêm chưa tự chạy 2 giờ sáng." });
   if (configUnknown)
     todos.push({ tone: "yellow", text: "Chưa đọc được cấu hình máy chủ (/api/health) nên chưa khẳng định tự động hoá đã sẵn sàng." });
   if (health?.needsSql)
@@ -327,14 +357,21 @@ export default function ChannexHealth() {
               ]
             )}
             {section(
-              configCritical ? "red" : autoMissing || configUnknown ? "yellow" : "green",
+              configCritical || webhookMissing ? "red" : autoMissing || configUnknown ? "yellow" : "green",
               "Tự động hoá máy chủ",
               [
                 configUnknown
                   ? "Chưa đọc được cấu hình máy chủ."
                   : `Khóa Channex: ${cfg?.channexApiKey ? "đã có" : "thiếu"} (${cfg?.channexEnv ?? "staging"}). Khóa máy chủ: ${cfg?.serviceRoleKey ? "đã có" : "thiếu"}.`,
-                configUnknown ? "" : `Webhook: ${cfg?.webhookSecret || cfg?.webhookHmacSecret ? "đã cấu hình" : "chưa cấu hình"}. Lịch tự động (cron): ${cfg?.cronSecret ? "đã cấu hình" : "chưa cấu hình"}.`,
-                autoMissing ? "Đóng tab PMS thì đơn chưa tự về (chờ VPS + HTTPS)." : configUnknown ? "" : "Đóng tab PMS vẫn tự nhận đơn và gửi giá/tồn.",
+                !health.connected
+                  ? "Webhook: tòa này chưa gắn property Channex."
+                  : webhook === "unknown" || webhook === null
+                    ? "Webhook của tòa này: chưa kiểm tra được trên Channex."
+                    : webhook.configured
+                      ? `Webhook của tòa này: đã bật (${webhook.scope === "global" ? "toàn tài khoản" : "riêng tòa này"}) cho đơn mới/sửa/hủy.`
+                      : `Webhook của tòa này: chưa bật đúng — ${webhook.error ?? "chưa có webhook bao phủ tòa này"}.`,
+                configUnknown ? "" : `Khóa webhook trên máy chủ: ${cfg?.webhookSecret || cfg?.webhookHmacSecret ? "đã có" : "chưa có"}. Lịch tự động (cron): ${cfg?.cronSecret ? "đã cấu hình" : "chưa cấu hình"}.`,
+                webhookMissing ? "Đóng tab PMS thì đơn của tòa này chưa tự về; kéo tay vẫn được." : autoMissing ? "Đơn tự về còn phụ thuộc cấu hình máy chủ/cron ở trên." : configUnknown ? "" : "Đóng tab PMS vẫn tự nhận đơn; gửi giá/tồn và kéo bù chạy theo lịch máy chủ.",
               ].filter(Boolean)
             )}
             {section(
@@ -345,7 +382,7 @@ export default function ChannexHealth() {
                 health.lastAuditRunAt
                   ? `Lần chốt gần nhất: ${relTime(health.lastAuditRunAt)}${health.lastAuditRunAuto ? " (tự động)" : " (chạy tay)"}.`
                   : "Chưa có lần chốt kiểm đêm nào được ghi lại.",
-                autoMissing ? "Chưa tự chạy 2 giờ sáng vì máy chủ chưa có lịch tự động." : "Tự chạy 2 giờ sáng theo giờ tòa khi máy chủ đã cấu hình.",
+                serverAutoMissing ? "Chưa tự chạy 2 giờ sáng vì máy chủ chưa có lịch tự động." : "Tự chạy 2 giờ sáng theo giờ tòa khi máy chủ đã cấu hình.",
               ],
               perms.can("night_audit.view") ? `/${HOTEL_ID}/night-audit` : undefined,
               perms.can("night_audit.view") ? "Mở Kiểm đêm" : undefined

@@ -1,3 +1,4 @@
+// AUDIT1281-20261226 — thiet lap xong phai bat webhook don moi/sua/huy cho dung property.
 // AUDIT1256-20261223 — quyen channels.edit theo vai o toa.
 // AUDIT1222-20261221 — bat buoc dang nhap + quyen toa; loai phong/goi gia
 // phai thuoc toa do; property da luu thi dung ma da luu (khong tao trung,
@@ -20,6 +21,7 @@
 
 import { NextResponse } from "next/server";
 import { loadChannexMappingIds, requireChannexHotel } from "@/lib/channex-auth-server";
+import { ensureChannexWebhookForProperty } from "@/lib/channex-webhook-config";
 
 type SetupBody = {
   hotelId?: string;
@@ -203,5 +205,19 @@ export async function POST(req: Request) {
     }
   }
 
-  return NextResponse.json({ ok: true, env, propertyId, roomTypeIds, ratePlanIds, errors });
+  // AUDIT1281: property moi khong tu co webhook. Thieu buoc nay thi don
+  // CRS/OTA chi nam tren Channex, PMS khong duoc goi nen khong tu ve.
+  let webhook = null;
+  if (propertyId) {
+    try {
+      webhook = await ensureChannexWebhookForProperty(propertyId, new URL(req.url).origin);
+      if (!webhook.configured) {
+        errors.push(`Nhận đơn tự động chưa bật cho tòa này: ${webhook.error ?? "webhook chưa đúng cấu hình."}`);
+      }
+    } catch (e) {
+      errors.push(`Nhận đơn tự động chưa bật cho tòa này: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  return NextResponse.json({ ok: true, env, propertyId, roomTypeIds, ratePlanIds, webhook, errors });
 }
