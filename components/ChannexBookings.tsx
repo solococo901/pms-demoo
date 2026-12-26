@@ -1,4 +1,5 @@
 "use client";
+// AUDIT1281-20261226 — don test phai tu ve qua webhook; keo tay chi la du phong.
 // AUDIT1256-20261223 — Keo don can channels.sync; tao don test can channels.edit (Admin).
 // AUDIT1222-20261221 — gui token dang nhap + hotelId cho route test-booking.
 // MVP1A-20261218 — keo don chay phia may chu (bo xu ly chung webhook/keo bu); trinh duyet chi bam nut + hien ket qua.
@@ -135,7 +136,7 @@ export default function ChannexBookings() {
             " — Nếu lỗi nhắc tới app/quyền, vào staging.channex.io, mở khách sạn → mục Apps và cài app «Booking CRS», rồi thử lại."
         );
       setMessage(
-        `Đã tạo đơn test ${TEST_VARIANTS[variant].label} trên Channex (mã OTA ${code}, ở ${d1} → ${d3}). Đợi vài giây rồi bấm «Kéo đơn mới về PMS».`
+        `Đã tạo đơn test ${TEST_VARIANTS[variant].label} trên Channex (mã OTA ${code}, ở ${d1} → ${d3}). Không bấm kéo tay vội: đợi khoảng 1–2 phút rồi kiểm tra trang Đặt phòng để chứng minh webhook tự đưa đơn về. Nếu chưa về, xem bước Nhận đơn tự động ở thẻ Thiết lập Channex; nút kéo tay chỉ là dự phòng.`
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : "Tạo đơn test thất bại");
